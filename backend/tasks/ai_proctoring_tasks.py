@@ -314,16 +314,16 @@ def analyze_frame(
         rel_yaw = round(raw_yaw - baseline_yaw, 2)
         yaw_angle = abs(rel_yaw)
         gaze_deviated = bool(result.get("gaze", {}).get("is_deviated", False))
-        head_on_screen = (yaw_angle <= 25.0 and -14.0 <= pitch_angle <= 25.0)
+        head_on_screen = (yaw_angle <= 28.0 and -20.0 <= pitch_angle <= 25.0)
         looking_at_screen = (head_on_screen and not gaze_deviated) if result.get("method") == "mediapipe_facemesh" else looking_at_screen
     else:
         pitch_angle = raw_pitch
         yaw_angle = abs(raw_yaw)
 
-    is_looking_down = (pitch_angle < -12.0 and yaw_angle <= 25.0)
+    is_looking_down = (pitch_angle < -20.0 and yaw_angle <= 28.0)
 
-    # Chống giả mạo is_typing=true: chỉ miễn trừ khi cúi nhẹ nhìn bàn phím (-28 <= pitch < -15) và tối đa 15s liên tục
-    if is_typing and (-28.0 <= pitch_angle < -15.0) and yaw_angle <= 25.0:
+    # Chống giả mạo is_typing=true: chỉ miễn trừ khi cúi nhìn bàn phím (-32 <= pitch < -20) và tối đa 15s liên tục
+    if is_typing and (-32.0 <= pitch_angle < -20.0) and yaw_angle <= 28.0:
         typing_down_start = session_state.get("typing_down_start")
         if not typing_down_start:
             session_state["typing_down_start"] = now
@@ -345,9 +345,9 @@ def analyze_frame(
             else:
                 dwell = now - start_off
 
-            # Ngưỡng Dwell Time phân biệt theo hướng nhìn (cúi xuống >= 4s -> vi phạm)
-            warning_threshold = 2.0
-            violation_threshold = 4.0
+            # Ngưỡng Dwell Time phân biệt theo hướng nhìn (cúi xuống >= 6s -> vi phạm, quay đầu >= 4s -> vi phạm)
+            warning_threshold = 3.0 if is_looking_down else 2.0
+            violation_threshold = 6.0 if is_looking_down else 4.0
 
             if warning_threshold <= dwell < violation_threshold:
                 attention_status = "warning"

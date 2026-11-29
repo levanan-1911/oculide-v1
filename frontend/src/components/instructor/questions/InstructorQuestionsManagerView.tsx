@@ -411,12 +411,12 @@ export default function InstructorQuestionsManagerView() {
       testCasesCount: 1,
       maxPoints: 10,
     };
-    setEditQuestions((prev) => distributeQuestionsByDifficulty([...prev, newQ], 10));
+    setEditQuestions((prev) => distributeQuestionsEvenly([...prev, newQ], 10));
   }
 
   // Remove a question
   function handleRemoveQuestionFromTemplate(index: number) {
-    setEditQuestions((prev) => distributeQuestionsByDifficulty(prev.filter((_, idx) => idx !== index), 10));
+    setEditQuestions((prev) => distributeQuestionsEvenly(prev.filter((_, idx) => idx !== index), 10));
   }
 
   function handleUpdateQuestionPoints(index: number, rawValue: string) {
@@ -443,21 +443,9 @@ export default function InstructorQuestionsManagerView() {
       const question = copy[index];
       if (!question) return prev;
 
-      const nextFieldValue = value;
-      let nextMaxPoints = question.maxPoints;
-      if (field === 'difficulty') {
-        const otherSum = prev.reduce(
-          (sum, item, idx) => (idx === index ? sum : sum + Number(item.maxPoints ?? item.max_points ?? 0)),
-          0,
-        );
-        const targetPts = getDifficultyDefaultPoints(value);
-        nextMaxPoints = Math.min(targetPts, Math.max(0, Number((10 - otherSum).toFixed(2))));
-      }
-
       copy[index] = {
         ...question,
-        [field]: nextFieldValue,
-        ...(field === 'difficulty' ? { maxPoints: nextMaxPoints } : {}),
+        [field]: value,
         // Số lượng luôn được suy ra từ danh sách Test Case thực tế.
         testCasesCount: question.testCases?.length ?? 0,
       };
@@ -557,7 +545,14 @@ function handleUpdateTestCaseField(
       return;
     }
 
-    const updatedQuestions = editQuestions.map((question) => ({
+    const hasAnyExplicitPoints = editQuestions.some(
+      (q) => Number(q.maxPoints ?? q.max_points ?? 0) > 0,
+    );
+    const normalizedQuestions = hasAnyExplicitPoints
+      ? editQuestions
+      : distributeQuestionsEvenly(editQuestions, 10);
+
+    const updatedQuestions = normalizedQuestions.map((question) => ({
       ...question,
       testCasesCount: question.testCases?.length || 0,
     }));
@@ -1312,25 +1307,18 @@ function handleUpdateTestCaseField(
                     <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                       Tổng điểm bộ đề:{' '}
                       <strong className="font-mono text-slate-900 dark:text-white">
-                        {Number(editQuestions.reduce((s, q) => s + Number(q.maxPoints ?? q.max_points ?? 10), 0).toFixed(2))} / 10 điểm
+                        {Number(editQuestions.reduce((s, q) => s + Number(q.maxPoints ?? q.max_points ?? 0), 0).toFixed(2))} / 10 điểm
                       </strong>{' '}
-                      (Khó: 30% = 3đ · TB: 20% = 2đ · Dễ: 10% = 1đ)
+                      (Giảng viên tự nhập điểm từng câu; mặc định chia đều 10 điểm theo số câu)
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setEditQuestions((prev) => distributeQuestionsByDifficulty(prev, 10))}
-                      className="inline-flex h-8 items-center gap-1 rounded-md border border-brand/30 bg-brand-50 px-2.5 text-[11px] font-semibold text-brand-700 hover:bg-brand-100 dark:border-brand-500/30 dark:bg-brand-500/15 dark:text-brand-200 cursor-pointer"
-                    >
-                      Chia theo độ khó
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => setEditQuestions((prev) => distributeQuestionsEvenly(prev, 10))}
                       className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-white/15 dark:bg-white/5 dark:text-slate-200 cursor-pointer"
                     >
-                      Chia đều
+                      Chia đều 10 điểm
                     </button>
                     <button
                       type="button"

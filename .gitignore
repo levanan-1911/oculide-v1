@@ -45,6 +45,8 @@ yarn-error.log
 frontend/.next/
 .next/
 *.tsbuildinfo
+frontend/playwright-report/
+frontend/test-results/
 
 # ==============================
 # Database Backups

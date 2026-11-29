@@ -147,8 +147,18 @@ class AIProctorDetector:
         ], dtype=np.float64)
         dist_coeffs = np.zeros((4, 1), dtype=np.float64)
 
+        # Khởi tạo nghiệm gần góc chính diện để tránh SOLVEPNP_ITERATIVE rơi vào nghiệm đảo trục (Roll ≈ ±180°)
+        init_rvec = np.zeros((3, 1), dtype=np.float64)
+        init_tvec = np.array([[0.0], [0.0], [1000.0]], dtype=np.float64)
         success, rot_vec, trans_vec = cv2.solvePnP(
-            model_points, image_points, camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
+            model_points,
+            image_points,
+            camera_matrix,
+            dist_coeffs,
+            rvec=init_rvec,
+            tvec=init_tvec,
+            useExtrinsicGuess=True,
+            flags=cv2.SOLVEPNP_ITERATIVE,
         )
         if not success:
             return 0.0, 0.0, 0.0
@@ -285,7 +295,8 @@ class AIProctorDetector:
         is_camera_off = (mean_brightness < 8.0 and std_dev < 4.0)
 
         # Che camera toàn phần (không phụ thuộc độ sáng: tay màu da, giấy trắng, băng dính xám đều có độ tương phản & Laplacian cực thấp)
-        is_uniform_covered = (std_dev < 16.0 and laplacian_var < 25.0)
+        # Ngưỡng 11.5 / 18.0 tránh báo oan trên webcam mờ hoặc phòng thiếu sáng nhẹ (std ~ 15-16 vẫn nhận diện được mặt)
+        is_uniform_covered = (std_dev < 11.5 and laplacian_var < 18.0)
         # Quá tối đến mức không còn chi tiết hình ảnh (tránh phạt oan phòng tối hợp lệ vẫn rõ chi tiết)
         is_dark_covered = (mean_brightness < 24.0 and laplacian_var < 30.0)
 
@@ -348,8 +359,8 @@ class AIProctorDetector:
                 ear, eyes_closed = self.calculate_ear(primary_face.landmark, (h, w))
                 
                 # Tiêu chí nhìn màn hình:
-                # 1. Đầu hướng về màn hình (Yaw [-25°, 25°] và Pitch [-14°, 25°])
-                head_on_screen = (abs(yaw) <= 25.0 and -14.0 <= pitch <= 25.0)
+                # 1. Đầu hướng về màn hình (Yaw [-28°, 28°] và Pitch [-20°, 25°] để tránh báo nhầm khi nhìn xuống bàn phím/nửa dưới màn hình)
+                head_on_screen = (abs(yaw) <= 28.0 and -20.0 <= pitch <= 25.0)
                 # 2. Mắt không bị liếc lệch hẳn ra ngoài
                 gaze_on_screen = not gaze["is_deviated"]
                 
@@ -406,11 +417,22 @@ class AIProctorDetector:
         if self.yolo_model is None:
             return []
 
+        # Ngưỡng confidence riêng theo loại vật thể để tránh báo oan mức high cho tv/laptop ở 25-30%
+        class_min_conf = {
+            67: 0.30,  # cell phone
+            65: 0.35,  # remote
+            73: 0.40,  # book
+            63: 0.50,  # laptop
+            62: 0.50,  # tv/monitor
+        }
+        frame_h, frame_w = frame.shape[:2]
+        frame_area = float(max(1, frame_h * frame_w))
+
         detected_objects = []
         try:
             results = self.yolo_model.predict(
                 frame,
-                conf=0.22,
+                conf=0.30,
                 verbose=False,
                 classes=[67, 65, 73, 63, 62]  # 67: cell phone, 65: remote, 73: book, 63: laptop, 62: tv/monitor
             )
@@ -418,13 +440,20 @@ class AIProctorDetector:
                 for box in r.boxes:
                     cls_id = int(box.cls[0].item())
                     conf = float(box.conf[0].item())
+                    if conf < class_min_conf.get(cls_id, 0.35):
+                        continue
+                    x1, y1, x2, y2 = [float(coord) for coord in box.xyxy[0].tolist()]
+                    box_area_ratio = max(0.0, (x2 - x1) * (y2 - y1)) / frame_area
+                    # Bỏ qua nhận nhầm nền phòng/khung hình thành laptop chiếm >85% khung ảnh
+                    if cls_id == 63 and box_area_ratio > 0.85:
+                        continue
                     cls_name = self.yolo_model.names.get(cls_id, str(cls_id))
                     
                     detected_objects.append({
                         "class_id": cls_id,
                         "class_name": cls_name,
                         "confidence": round(conf, 3),
-                        "bbox": [round(coord, 1) for coord in box.xyxy[0].tolist()]
+                        "bbox": [round(coord, 1) for coord in (x1, y1, x2, y2)]
                     })
         except Exception as e:
             logger.error(f"Lỗi khi chạy YOLOv8 inference: {e}")

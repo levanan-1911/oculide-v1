@@ -16,6 +16,8 @@ logger = logging.getLogger("backup_service")
 BACKUPS_DIR = Path(__file__).resolve().parent.parent / "backups"
 
 class BackupService:
+    _checksum_cache: Dict[str, tuple] = {}
+
     @classmethod
     def _ensure_dir(cls) -> None:
         BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
@@ -125,8 +127,14 @@ class BackupService:
                 else:
                     b_type = "manual"
                 
-                # Để tốc độ phản hồi nhanh, tính mã checksum
-                checksum = cls._calculate_checksum(file)
+                # Cache checksum theo (filename, mtime_ns, size) để tránh đọc lại toàn bộ file .bak mỗi lần mở Dashboard
+                cache_key = file.name
+                cached = cls._checksum_cache.get(cache_key)
+                if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+                    checksum = cached[2]
+                else:
+                    checksum = cls._calculate_checksum(file)
+                    cls._checksum_cache[cache_key] = (stat.st_mtime_ns, stat.st_size, checksum)
 
                 result.append({
                     "id": f"BK_{file.stem}",

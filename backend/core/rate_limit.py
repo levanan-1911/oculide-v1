@@ -20,9 +20,10 @@ _memory_buckets: Dict[str, deque] = defaultdict(deque)
 
 
 def _extract_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
+    for header_name in ("cf-connecting-ip", "true-client-ip", "x-forwarded-for", "x-real-ip"):
+        val = request.headers.get(header_name)
+        if val and val.strip():
+            return val.split(",")[0].strip()
     if request.client and request.client.host:
         return request.client.host
     return "unknown"

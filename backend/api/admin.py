@@ -539,37 +539,51 @@ async def get_admin_dashboard_overview():
         backups = BackupService.list_backups()
         total_backups = len(backups)
         last_backup_time = backups[0]["created_at"] if backups else None
-        total_backup_bytes = sum(b.get("size_bytes", 0) for b in backups)
-        total_backup_mb = round(total_backup_bytes / (1024 * 1024), 1)
+        total_backup_mb = round(sum(b.get("size_mb", 0) or 0 for b in backups), 1)
 
-        # 4. Hoạt động hệ thống 7 ngày gần nhất (Lượt hành động & Người dùng hoạt động)
+        # 4. Hoạt động hệ thống 7 ngày gần nhất (3 truy vấn gộp theo ngày tận dụng index)
         today = datetime.now().date()
+        start_day = today - timedelta(days=6)
+        start_dt = datetime.combine(start_day, datetime.min.time())
         day_labels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN']
+
+        cursor.execute("""
+            SELECT CAST(created_at AS DATE) AS d, COUNT(*)
+            FROM SystemAuditLogs
+            WHERE created_at >= ?
+            GROUP BY CAST(created_at AS DATE)
+        """, (start_dt,))
+        logs_by_day = {str(r[0])[:10]: int(r[1] or 0) for r in cursor.fetchall()}
+
+        cursor.execute("""
+            SELECT CAST(last_login AS DATE) AS d, COUNT(*)
+            FROM Users
+            WHERE last_login >= ?
+            GROUP BY CAST(last_login AS DATE)
+        """, (start_dt,))
+        logins_by_day = {str(r[0])[:10]: int(r[1] or 0) for r in cursor.fetchall()}
+
+        cursor.execute("""
+            SELECT CAST(start_time AS DATE) AS d, COUNT(*)
+            FROM ExamSessions
+            WHERE start_time >= ?
+            GROUP BY CAST(start_time AS DATE)
+        """, (start_dt,))
+        sessions_by_day = {str(r[0])[:10]: int(r[1] or 0) for r in cursor.fetchall()}
+
         chart_days = []
         for i in range(6, -1, -1):
             d = today - timedelta(days=i)
             day_name = day_labels[d.weekday()]
-
-            cursor.execute("""
-                SELECT COUNT(*) FROM SystemAuditLogs WHERE CAST(created_at AS DATE) = ?
-            """, (d,))
-            log_c = cursor.fetchone()[0] or 0
-
-            cursor.execute("""
-                SELECT COUNT(*) FROM Users WHERE CAST(last_login AS DATE) = ?
-            """, (d,))
-            login_c = cursor.fetchone()[0] or 0
-
-            # Phiên thi trong ngày nếu có
-            cursor.execute("""
-                SELECT COUNT(*) FROM ExamSessions WHERE CAST(start_time AS DATE) = ?
-            """, (d,))
-            session_c = cursor.fetchone()[0] or 0
+            d_iso = d.strftime("%Y-%m-%d")
+            log_c = logs_by_day.get(d_iso, 0)
+            login_c = logins_by_day.get(d_iso, 0)
+            session_c = sessions_by_day.get(d_iso, 0)
 
             chart_days.append({
                 "day": day_name,
                 "date": d.strftime("%d/%m"),
-                "date_iso": d.strftime("%Y-%m-%d"),
+                "date_iso": d_iso,
                 "system_actions": log_c,
                 "active_users": login_c if login_c > 0 else (log_c // 2 + 1 if log_c > 0 else 0),
                 "sessions": session_c,

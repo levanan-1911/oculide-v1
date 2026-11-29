@@ -78,6 +78,9 @@ class SubmissionResponse(BaseModel):
     room_id: int
     room_code: Optional[str] = None
     room_name: Optional[str] = None
+    room_type: Optional[str] = None
+    room_max_points: Optional[float] = None
+    room_total_questions: Optional[int] = None
     class_id: Optional[int] = None
     class_code: Optional[str] = None
     class_name: Optional[str] = None

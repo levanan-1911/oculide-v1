@@ -165,38 +165,49 @@ def test_security_anti_idor_across_all_student_resources():
         "captured_at": datetime.now(),
     }
 
-    assert client.get("/api/v1/users/123", headers=ATTACKER_HDR).status_code == 403
-    assert client.put("/api/v1/users/123", json={"full_name": "Hack"}, headers=ATTACKER_HDR).status_code == 403
-    assert client.get("/api/v1/submissions/student/123", headers=ATTACKER_HDR).status_code == 403
-    assert client.get("/api/v1/sessions/student/123", headers=ATTACKER_HDR).status_code == 403
-    assert client.get("/api/v1/violations/student/123", headers=ATTACKER_HDR).status_code == 403
-    assert client.get("/api/v1/snapshots/session/77/student/123/latest", headers=ATTACKER_HDR).status_code == 403
+    attacker_user = {
+        "user_id": 999,
+        "username": "attacker_test",
+        "role": "student",
+        "email": "attacker@oculide.local",
+        "full_name": "Attacker Test",
+        "is_active": True,
+    }
 
-    with patch("api.sessions.get_session_by_id", return_value=victim_session), \
-         patch("api.drafts.get_session_by_id", return_value=victim_session), \
-         patch("api.device_checks.get_session_by_id", return_value=victim_session), \
-         patch("api.snapshots.get_session_by_id", return_value=victim_session), \
-         patch("api.snapshots.get_snapshot_by_id", return_value=victim_snapshot), \
-         patch("api.submissions.get_session_by_id", return_value=victim_session), \
-         patch("api.submissions.get_submission_by_id", return_value=victim_submission), \
-         patch("api.grading_results.get_submission_by_id", return_value=victim_submission), \
-         patch("api.violations.get_session_by_id", return_value=victim_session):
+    with patch("database.user_db.get_user_by_id", return_value=attacker_user), \
+         patch("database.user_db.get_user_lockout_state", return_value={"failed_login_attempts": 0, "locked_until": None}):
+        assert client.get("/api/v1/users/123", headers=ATTACKER_HDR).status_code == 403
+        assert client.put("/api/v1/users/123", json={"full_name": "Hack"}, headers=ATTACKER_HDR).status_code == 403
+        assert client.get("/api/v1/submissions/student/123", headers=ATTACKER_HDR).status_code == 403
+        assert client.get("/api/v1/sessions/student/123", headers=ATTACKER_HDR).status_code == 403
+        assert client.get("/api/v1/violations/student/123", headers=ATTACKER_HDR).status_code == 403
+        assert client.get("/api/v1/snapshots/session/77/student/123/latest", headers=ATTACKER_HDR).status_code == 403
 
-        assert client.get("/api/v1/sessions/77", headers=ATTACKER_HDR).status_code == 403
-        assert client.post("/api/v1/sessions/77/end", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/drafts/session/77", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/device-checks/session/77", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/snapshots/session/77", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/snapshots/99", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/submissions/88", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/submissions/88/results", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/grading-results/submission/88", headers=ATTACKER_HDR).status_code == 403
-        assert client.get("/api/v1/violations/session/77/risk", headers=ATTACKER_HDR).status_code == 403
-        assert client.post(
-            "/api/v1/submissions/ide-telemetry",
-            json={"session_id": 77, "prev_len": 0, "curr_len": 200, "elapsed_sec": 2.0, "keystroke_count": 2},
-            headers=ATTACKER_HDR,
-        ).status_code == 403
+        with patch("api.sessions.get_session_by_id", return_value=victim_session), \
+             patch("api.drafts.get_session_by_id", return_value=victim_session), \
+             patch("api.device_checks.get_session_by_id", return_value=victim_session), \
+             patch("api.snapshots.get_session_by_id", return_value=victim_session), \
+             patch("api.snapshots.get_snapshot_by_id", return_value=victim_snapshot), \
+             patch("api.submissions.get_session_by_id", return_value=victim_session), \
+             patch("api.submissions.get_submission_by_id", return_value=victim_submission), \
+             patch("api.grading_results.get_submission_by_id", return_value=victim_submission), \
+             patch("api.violations.get_session_by_id", return_value=victim_session):
+
+            assert client.get("/api/v1/sessions/77", headers=ATTACKER_HDR).status_code == 403
+            assert client.post("/api/v1/sessions/77/end", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/drafts/session/77", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/device-checks/session/77", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/snapshots/session/77", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/snapshots/99", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/submissions/88", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/submissions/88/results", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/grading-results/submission/88", headers=ATTACKER_HDR).status_code == 403
+            assert client.get("/api/v1/violations/session/77/risk", headers=ATTACKER_HDR).status_code == 403
+            assert client.post(
+                "/api/v1/submissions/ide-telemetry",
+                json={"session_id": 77, "prev_len": 0, "curr_len": 200, "elapsed_sec": 2.0, "keystroke_count": 2},
+                headers=ATTACKER_HDR,
+            ).status_code == 403
 
 
 def test_security_jwt_and_input_validation():

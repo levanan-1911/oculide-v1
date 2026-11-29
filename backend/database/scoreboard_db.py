@@ -57,11 +57,24 @@ def get_room_scoreboard(room_id: int) -> List[Dict[str, Any]]:
                     COUNT(s.submission_id) AS attempt_count,
                     MAX(s.submitted_at) AS last_time
                 FROM Submissions s
+                JOIN Questions q ON s.question_id = q.question_id
                 CROSS APPLY (
-                    SELECT COALESCE(SUM(COALESCE(gr.score_awarded, tc.points)), 0) AS points_earned
+                    SELECT COALESCE(
+                        CASE
+                            WHEN COUNT(*) > 0
+                                 AND SUM(CASE WHEN gr.is_passed = 1 THEN 1 ELSE 0 END) = COUNT(*)
+                                 AND COUNT(*) >= (SELECT COUNT(*) FROM TestCases tc_all WHERE tc_all.question_id = s.question_id)
+                            THEN q.max_points
+                            ELSE CASE
+                                WHEN SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END) > q.max_points
+                                THEN q.max_points
+                                ELSE SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END)
+                            END
+                        END, 0
+                    ) AS points_earned
                     FROM GradingResults gr
                     JOIN TestCases tc ON gr.test_case_id = tc.test_case_id
-                    WHERE gr.submission_id = s.submission_id AND gr.is_passed = 1
+                    WHERE gr.submission_id = s.submission_id
                 ) gr_points
                 WHERE s.room_id = ?
                 GROUP BY s.student_id, s.question_id

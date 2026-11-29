@@ -4,22 +4,28 @@ import json
 
 class ConnectionManager:
     def __init__(self):
-        # Dictionary to store active connections: {room_id: {user_id: websocket}}
-        self.active_connections: Dict[int, Dict[str, WebSocket]] = {}
+        # Dictionary to store active connections: {room_id: {user_id: [websockets...]}}
+        self.active_connections: Dict[int, Dict[str, List[WebSocket]]] = {}
     
     async def connect(self, websocket: WebSocket, room_id: int, user_id: str):
         user_id = str(user_id)
         await websocket.accept()
         if room_id not in self.active_connections:
             self.active_connections[room_id] = {}
-        self.active_connections[room_id][user_id] = websocket
-        print(f"✅ User {user_id} connected to room {room_id}")
+        conns = self.active_connections[room_id].setdefault(user_id, [])
+        if websocket not in conns:
+            conns.append(websocket)
+        print(f"✅ User {user_id} connected to room {room_id} (sockets={len(conns)})")
     
     def disconnect(self, websocket: WebSocket, room_id: int, user_id: str):
         user_id = str(user_id)
         if room_id in self.active_connections and user_id in self.active_connections[room_id]:
-            del self.active_connections[room_id][user_id]
-            print(f"❌ User {user_id} disconnected from room {room_id}")
+            conns = self.active_connections[room_id][user_id]
+            if websocket in conns:
+                conns.remove(websocket)
+            if not conns:
+                del self.active_connections[room_id][user_id]
+                print(f"❌ User {user_id} disconnected from room {room_id}")
             
             # Clean up empty rooms
             if not self.active_connections[room_id]:
@@ -28,16 +34,27 @@ class ConnectionManager:
     async def send_personal_message(self, message: str, room_id: int, user_id: str):
         user_id = str(user_id)
         if room_id in self.active_connections and user_id in self.active_connections[room_id]:
-            websocket = self.active_connections[room_id][user_id]
-            await websocket.send_text(message)
+            dead: List[WebSocket] = []
+            for websocket in list(self.active_connections[room_id][user_id]):
+                try:
+                    await websocket.send_text(message)
+                except Exception:
+                    dead.append(websocket)
+            for ws in dead:
+                self.disconnect(ws, room_id, user_id)
     
     async def broadcast(self, room_id: int, message: str):
         if room_id in self.active_connections:
-            for user_id, connection in list(self.active_connections[room_id].items()):
-                try:
-                    await connection.send_text(message)
-                except Exception as e:
-                    print(f"Error sending to user {user_id}: {e}")
+            dead: List[tuple] = []
+            for user_id, conns in list(self.active_connections[room_id].items()):
+                for connection in list(conns):
+                    try:
+                        await connection.send_text(message)
+                    except Exception as e:
+                        print(f"Error sending to user {user_id}: {e}")
+                        dead.append((connection, user_id))
+            for ws, uid in dead:
+                self.disconnect(ws, room_id, uid)
     
     async def broadcast_json(self, room_id: int, data: dict):
         message = json.dumps(data)
@@ -53,6 +70,7 @@ class ConnectionManager:
         return (
             room_id in self.active_connections 
             and user_id in self.active_connections[room_id]
+            and len(self.active_connections[room_id][user_id]) > 0
         )
 
 # Global connection manager instance

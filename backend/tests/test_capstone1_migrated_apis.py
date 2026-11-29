@@ -9,6 +9,42 @@ pytestmark = pytest.mark.skipif(not is_db_available(), reason="Requires live SQL
 
 client = TestClient(app)
 
+
+@pytest.fixture(autouse=True)
+def _mock_synthetic_capstone1_users(monkeypatch):
+    """Mock xác thực user DB cho bộ test dùng ID giả lập (1=instructor, 10=student)."""
+    import database.user_db as user_db
+
+    synthetic_users = {
+        1: {
+            "user_id": 1,
+            "username": "instructor_test",
+            "role": "instructor",
+            "email": "instructor@oculide.local",
+            "full_name": "Instructor Test",
+            "is_active": True,
+        },
+        10: {
+            "user_id": 10,
+            "username": "student_test",
+            "role": "student",
+            "email": "student10@oculide.local",
+            "full_name": "Student Test",
+            "is_active": True,
+        },
+    }
+    monkeypatch.setattr(
+        user_db,
+        "get_user_by_id",
+        lambda uid: synthetic_users.get(int(uid)) if uid is not None else None,
+    )
+    monkeypatch.setattr(
+        user_db,
+        "get_user_lockout_state",
+        lambda uid: {"failed_login_attempts": 0, "locked_until": None},
+    )
+    monkeypatch.setattr(user_db, "reset_user_lockout", lambda uid: True)
+
 # Helper function to create auth headers
 def get_auth_headers(user_id: int, role: str):
     token = create_access_token({"user_id": user_id, "role": role})
@@ -106,36 +142,44 @@ def test_log_violation_returns_pending_status():
 def test_review_violation_confirmed_and_rejected():
     headers = get_auth_headers(user_id=1, role="instructor")
     
-    # 1. Review confirmed via JSON body
-    mock_confirmed = {
-        "violation_id": 1,
-        "session_id": 5,
-        "student_id": 10,
-        "violation_type": "tab_switch",
-        "severity": "medium",
-        "description": "Tab switched",
-        "snapshot_url": None,
-        "detected_at": "2026-10-30T00:01:00",
-        "is_reviewed": True,
-        "review_status": "confirmed",
-        "reviewed_by": 1,
-        "reviewed_at": "2026-10-30T00:05:00"
-    }
-    with patch("api.violations.update_violation_review", return_value=mock_confirmed):
-        res = client.patch("/api/v1/violations/1/review", json={"review_status": "confirmed"}, headers=headers)
-        assert res.status_code == 200
-        assert res.json()["review_status"] == "confirmed"
+    mock_cursor = MagicMock()
+    mock_cursor.fetchone.return_value = (1,)
+    mock_room = {"room_id": 1, "instructor_id": 1}
 
-    # 2. Review rejected via Query Param
-    mock_rejected = dict(mock_confirmed, review_status="rejected")
-    with patch("api.violations.update_violation_review", return_value=mock_rejected):
-        res = client.patch("/api/v1/violations/1/review?review_status=rejected", headers=headers)
-        assert res.status_code == 200
-        assert res.json()["review_status"] == "rejected"
+    with patch("core.database.get_db_cursor") as mock_get_db_cursor, \
+         patch("database.room_db.get_room_by_id", return_value=mock_room):
+        mock_get_db_cursor.return_value.__enter__.return_value = mock_cursor
 
-    # 3. Invalid status rejected
-    res_bad = client.patch("/api/v1/violations/1/review", json={"review_status": "invalid_status"}, headers=headers)
-    assert res_bad.status_code == 422 or res_bad.status_code == 400
+        # 1. Review confirmed via JSON body
+        mock_confirmed = {
+            "violation_id": 1,
+            "session_id": 5,
+            "student_id": 10,
+            "violation_type": "tab_switch",
+            "severity": "medium",
+            "description": "Tab switched",
+            "snapshot_url": None,
+            "detected_at": "2026-10-30T00:01:00",
+            "is_reviewed": True,
+            "review_status": "confirmed",
+            "reviewed_by": 1,
+            "reviewed_at": "2026-10-30T00:05:00"
+        }
+        with patch("api.violations.update_violation_review", return_value=mock_confirmed):
+            res = client.patch("/api/v1/violations/1/review", json={"review_status": "confirmed"}, headers=headers)
+            assert res.status_code == 200
+            assert res.json()["review_status"] == "confirmed"
+
+        # 2. Review rejected via Query Param
+        mock_rejected = dict(mock_confirmed, review_status="rejected")
+        with patch("api.violations.update_violation_review", return_value=mock_rejected):
+            res = client.patch("/api/v1/violations/1/review?review_status=rejected", headers=headers)
+            assert res.status_code == 200
+            assert res.json()["review_status"] == "rejected"
+
+        # 3. Invalid status rejected
+        res_bad = client.patch("/api/v1/violations/1/review", json={"review_status": "invalid_status"}, headers=headers)
+        assert res_bad.status_code == 422 or res_bad.status_code == 400
 
 def test_get_room_violations():
     headers = get_auth_headers(user_id=1, role="instructor")

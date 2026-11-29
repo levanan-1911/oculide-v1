@@ -106,6 +106,15 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
         const localUser = JSON.parse(rawUser);
         let effectiveRole = (localUser.role || '').toLowerCase();
 
+        // Mở khóa giao diện ngay nếu localStorage đã có role hợp lệ (tránh spinner chặn mỗi lần chuyển trang),
+        // sau đó vẫn đối chiếu /auth/me chạy nền để thu hồi/chuyển hướng nếu phiên hoặc quyền thay đổi.
+        if (effectiveRole && allowedRoles.includes(effectiveRole as any)) {
+          document.cookie = `oculide_token=${token}; path=/; SameSite=Lax`;
+          document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax`;
+          localStorage.setItem('oculide_last_activity', Date.now().toString());
+          setIsAuthorized(true);
+        }
+
         try {
           const meRes = await fetch('/api/v1/auth/me', {
             headers: { Authorization: `Bearer ${token}` },

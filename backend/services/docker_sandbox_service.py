@@ -1,3 +1,4 @@
+import base64
 import os
 import time
 import tempfile
@@ -113,92 +114,99 @@ class DockerSandboxService:
         time_limit: int,
         memory_limit_mb: int
     ) -> Dict[str, Any]:
-        """Thực thi mã nguồn bên trong container Docker với các rào chắn bảo mật nghiêm ngặt"""
+        """Thực thi mã nguồn bên trong container Docker với các rào chắn bảo mật nghiêm ngặt (tương thích Docker-in-Docker)."""
         image_name = "python:3.11-alpine"
         file_name = "solution.py"
-        run_cmd = ["sh", "-c", "python -u /workspace/solution.py < /workspace/stdin.txt"]
+        exec_step = "python -u /tmp/solution.py < /tmp/stdin.txt"
 
         if language in ("cpp", "c++"):
             image_name = "gcc:12"
             file_name = "solution.cpp"
-            run_cmd = ["sh", "-c", "g++ -O3 -std=c++20 /workspace/solution.cpp -o /tmp/solution && /tmp/solution < /workspace/stdin.txt"]
+            exec_step = "g++ -O3 -std=c++20 /tmp/solution.cpp -o /tmp/solution && /tmp/solution < /tmp/stdin.txt"
+        elif language == "c":
+            image_name = "gcc:12"
+            file_name = "solution.c"
+            exec_step = "gcc -O2 /tmp/solution.c -o /tmp/solution && /tmp/solution < /tmp/stdin.txt"
         elif language == "java":
             image_name = "eclipse-temurin:17-alpine"
-            file_name = "Solution.java"
-            run_cmd = ["sh", "-c", f"javac /workspace/Solution.java -d /tmp && java -Xmx{memory_limit_mb}m -cp /tmp Solution < /workspace/stdin.txt"]
+            java_cls = "Main" if "class Main" in (code or "") else "Solution"
+            file_name = f"{java_cls}.java"
+            exec_step = f"javac /tmp/{file_name} -d /tmp && java -Xmx{memory_limit_mb}m -cp /tmp {java_cls} < /tmp/stdin.txt"
+
+        code_b64 = base64.b64encode((code or "").encode("utf-8")).decode("ascii")
+        stdin_b64 = base64.b64encode((stdin_data or "").encode("utf-8")).decode("ascii")
+        bootstrap_cmd = (
+            f"printf '%s' \"$OCULIDE_CODE_B64\" | base64 -d > /tmp/{file_name} "
+            "&& printf '%s' \"$OCULIDE_STDIN_B64\" | base64 -d > /tmp/stdin.txt "
+            "&& unset OCULIDE_CODE_B64 OCULIDE_STDIN_B64 "
+            f"&& {exec_step}"
+        )
 
         start_time = time.perf_counter()
         container = None
         try:
-            # Tạo thư mục tạm trên host để truyền code và stdin
-            with tempfile.TemporaryDirectory() as temp_dir:
-                code_path = os.path.join(temp_dir, file_name)
-                with open(code_path, "w", encoding="utf-8") as f:
-                    f.write(code)
+            container = self.docker_client.containers.create(
+                image=image_name,
+                command=["sh", "-c", bootstrap_cmd],
+                environment={
+                    "OCULIDE_CODE_B64": code_b64,
+                    "OCULIDE_STDIN_B64": stdin_b64,
+                },
+                stdin_open=False,
+                network_mode="none",                         # Cách ly mạng hoàn toàn
+                mem_limit=f"{memory_limit_mb}m",             # Giới hạn RAM cứng
+                memswap_limit=f"{memory_limit_mb}m",         # Chặn sử dụng swap disk
+                nano_cpus=settings.SANDBOX_NANO_CPUS,        # Giới hạn 0.5 CPU core
+                pids_limit=64,                               # Chặn đứng Fork-bomb
+                read_only=True,                              # Root filesystem chỉ đọc
+                tmpfs={"/tmp": "size=64m,exec,nosuid,nodev,mode=1777"},    # Thư mục ghi tạm trong RAM
+                cap_drop=["ALL"],                            # Tước sạch Linux capabilities
+                security_opt=["no-new-privileges:true"],     # Chặn leo thang đặc quyền
+                user="1001:1001",                            # Thực thi dưới tài khoản không đặc quyền
+                labels={"app": "oculide-grader", "created_at": str(int(time.time()))}
+            )
 
-                stdin_path = os.path.join(temp_dir, "stdin.txt")
-                with open(stdin_path, "w", encoding="utf-8") as f:
-                    f.write(stdin_data if stdin_data else "")
+            container.start()
 
-                container = self.docker_client.containers.create(
-                    image=image_name,
-                    command=run_cmd,
-                    stdin_open=False,
-                    network_mode="none",                         # Cách ly mạng hoàn toàn
-                    mem_limit=f"{memory_limit_mb}m",             # Giới hạn RAM cứng
-                    memswap_limit=f"{memory_limit_mb}m",         # Chặn sử dụng swap disk
-                    nano_cpus=settings.SANDBOX_NANO_CPUS,        # Giới hạn 0.5 CPU core
-                    pids_limit=64,                               # Chặn đứng Fork-bomb
-                    read_only=True,                              # Root filesystem chỉ đọc
-                    tmpfs={"/tmp": "size=64m,exec,nosuid,nodev,mode=1777"},    # Thư mục ghi tạm cho phép chạy binary an toàn
-                    cap_drop=["ALL"],                            # Tước sạch Linux capabilities
-                    security_opt=["no-new-privileges:true"],     # Chặn leo thang đặc quyền
-                    user="1001:1001",                            # Thực thi dưới tài khoản không đặc quyền
-                    volumes={temp_dir: {"bind": "/workspace", "mode": "ro"}},
-                    labels={"app": "oculide-grader", "created_at": str(int(time.time()))}
-                )
-
-                container.start()
-
-                # Chờ kết quả có timeout
+            # Chờ kết quả có timeout
+            try:
+                result = container.wait(timeout=time_limit)
+                exit_code = result.get("StatusCode", 0)
+                stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
+                stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+            except Exception:
+                # Timeout quá thời gian cho phép
                 try:
-                    result = container.wait(timeout=time_limit)
-                    exit_code = result.get("StatusCode", 0)
-                    stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
-                    stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+                    container.kill()
                 except Exception:
-                    # Timeout quá thời gian cho phép
-                    try:
-                        container.kill()
-                    except Exception:
-                        pass
-                    elapsed_ms = (time.perf_counter() - start_time) * 1000
-                    return {
-                        "status": "TLE",
-                        "is_passed": False,
-                        "stdout": "",
-                        "stderr": "Time Limit Exceeded",
-                        "error": "Thời gian thực thi vượt quá giới hạn",
-                        "execution_ms": round(elapsed_ms, 2),
-                        "memory_mb": memory_limit_mb
-                    }
-
+                    pass
                 elapsed_ms = (time.perf_counter() - start_time) * 1000
-                is_success = (exit_code == 0)
-
-                status = "AC" if is_success else "RTE"
-                if not is_success and language in ("cpp", "c++", "java") and ("error:" in stderr.lower() or "cannot find symbol" in stderr.lower()):
-                    status = "CE"
-
                 return {
-                    "status": status,
-                    "is_passed": is_success,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "error": stderr if not is_success else None,
+                    "status": "TLE",
+                    "is_passed": False,
+                    "stdout": "",
+                    "stderr": "Time Limit Exceeded",
+                    "error": "Thời gian thực thi vượt quá giới hạn",
                     "execution_ms": round(elapsed_ms, 2),
-                    "memory_mb": round(memory_limit_mb * 0.4, 2)
+                    "memory_mb": memory_limit_mb
                 }
+
+            elapsed_ms = (time.perf_counter() - start_time) * 1000
+            is_success = (exit_code == 0)
+
+            status = "AC" if is_success else "RTE"
+            if not is_success and language in ("cpp", "c++", "c", "java") and ("error:" in stderr.lower() or "cannot find symbol" in stderr.lower()):
+                status = "CE"
+
+            return {
+                "status": status,
+                "is_passed": is_success,
+                "stdout": stdout,
+                "stderr": stderr,
+                "error": stderr if not is_success else None,
+                "execution_ms": round(elapsed_ms, 2),
+                "memory_mb": round(memory_limit_mb * 0.4, 2)
+            }
 
         finally:
             if container:

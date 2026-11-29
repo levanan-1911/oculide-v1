@@ -217,6 +217,35 @@ def get_user_by_student_id(student_id: str) -> Optional[Dict]:
         logger.error(f"Lỗi database khi tìm user theo mã định danh '{clean_id}': {e}")
     return None
 
+USER_AUTH_SELECT_SQL = """
+    SELECT u.user_id,
+           u.username,
+           u.email,
+           u.full_name,
+           v.role_name AS role,
+           u.is_active
+    FROM Users u
+    JOIN Roles v ON u.role_id = v.role_id
+"""
+
+
+def get_auth_user_by_id(user_id: int) -> Optional[Dict]:
+    """Truy vấn nhẹ thông tin xác thực user theo PK, bỏ subquery SystemAuditLogs."""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(f"{USER_AUTH_SELECT_SQL} WHERE u.user_id = ?", (user_id,))
+            row = cursor.fetchone()
+            return _parse_user_row(cursor, row)
+        finally:
+            cursor.close()
+            conn.close()
+    except Exception as e:
+        logger.error(f"Lỗi database khi xác thực user theo ID {user_id}: {e}")
+    return None
+
+
 def get_user_by_id(user_id: int) -> Optional[Dict]:
     try:
         conn = get_db_connection()

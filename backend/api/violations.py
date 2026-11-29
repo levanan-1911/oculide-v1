@@ -1,7 +1,10 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Query, Body
 from fastapi.responses import JSONResponse
 from typing import Optional, List, Dict, Any
+import base64
 import json
+import os
+import time
 
 from schemas.violation import (
     ViolationCreateRequest, AIViolationHookRequest, SnapshotAnalyzeRequest,
@@ -20,6 +23,41 @@ from database.system_log_db import create_system_log
 from websocket.connection_manager import manager
 
 router = APIRouter()
+
+
+def _persist_snapshot_if_base64(
+    session_id: int,
+    student_id: int,
+    snapshot_url: Optional[str],
+) -> Optional[str]:
+    """
+    Cột Violations.evidence_url có giới hạn NVARCHAR(500).
+    Nếu client gửi ảnh webcam dạng Base64 Data URL, lưu ra file tĩnh trong
+    uploads/snapshots và trả về đường dẫn ngắn (/uploads/snapshots/...) để tránh lỗi tràn cột DB.
+    """
+    if not snapshot_url:
+        return None
+    raw = snapshot_url.strip()
+    if not raw:
+        return None
+    if not raw.startswith("data:image/") and len(raw) <= 500:
+        return raw
+    try:
+        backend_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        uploads_root = os.getenv("UPLOADS_DIR") or os.path.join(backend_dir, "uploads")
+        upload_dir = os.path.join(uploads_root, "snapshots")
+        os.makedirs(upload_dir, exist_ok=True)
+
+        b64_payload = raw.split(",", 1)[1] if "," in raw else raw
+        image_bytes = base64.b64decode(b64_payload)
+        timestamp_ms = int(time.time() * 1000)
+        filename = f"vio_s{session_id}_u{student_id}_{timestamp_ms}.jpg"
+        file_path = os.path.join(upload_dir, filename)
+        with open(file_path, "wb") as f:
+            f.write(image_bytes)
+        return f"/uploads/snapshots/{filename}"
+    except Exception:
+        return None
 
 @router.post("", response_model=ViolationResponse, status_code=status.HTTP_201_CREATED)
 async def log_violation(
@@ -56,13 +94,19 @@ async def log_violation(
             "reviewed_at": None
         }
 
+    saved_snapshot_url = _persist_snapshot_if_base64(
+        session_id=violation_data.session_id,
+        student_id=session["student_id"],
+        snapshot_url=violation_data.snapshot_url,
+    )
+
     created = create_violation(
         session_id=violation_data.session_id,
         student_id=session["student_id"],
         violation_type=violation_data.violation_type,
         severity=violation_data.severity,
         description=violation_data.description,
-        snapshot_url=violation_data.snapshot_url
+        snapshot_url=saved_snapshot_url
     )
     try:
         await manager.broadcast_json(session["room_id"], {
@@ -102,13 +146,19 @@ async def ingest_ai_violation_event(
     if ai_event.confidence is not None:
         desc = f"{desc} (Độ tin cậy: {round(ai_event.confidence * 100)}%)"
 
+    saved_snapshot_url = _persist_snapshot_if_base64(
+        session_id=session_id,
+        student_id=ai_event.student_id,
+        snapshot_url=ai_event.snapshot_url,
+    )
+
     created = create_violation(
         session_id=session_id,
         student_id=ai_event.student_id,
         violation_type=ai_event.violation_type,
         severity=ai_event.severity,
         description=desc,
-        snapshot_url=ai_event.snapshot_url,
+        snapshot_url=saved_snapshot_url,
     )
     try:
         await manager.broadcast_json(ai_event.room_id, {

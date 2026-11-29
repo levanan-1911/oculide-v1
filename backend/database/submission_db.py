@@ -28,10 +28,20 @@ def get_submission_by_id(submission_id: int, include_hidden_details: bool = True
                    s.submitted_at, 
                    s.grading_status AS status,
                    COALESCE((
-                       SELECT SUM(COALESCE(gr.score_awarded, tc.points))
+                       SELECT CASE
+                           WHEN COUNT(*) > 0
+                                AND SUM(CASE WHEN gr.is_passed = 1 THEN 1 ELSE 0 END) = COUNT(*)
+                                AND COUNT(*) >= (SELECT COUNT(*) FROM TestCases tc_all WHERE tc_all.question_id = s.question_id)
+                           THEN q.max_points
+                           ELSE CASE
+                               WHEN SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END) > q.max_points
+                               THEN q.max_points
+                               ELSE SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END)
+                           END
+                       END
                        FROM GradingResults gr
                        JOIN TestCases tc ON gr.test_case_id = tc.test_case_id
-                       WHERE gr.submission_id = s.submission_id AND gr.is_passed = 1
+                       WHERE gr.submission_id = s.submission_id
                    ), 0) AS total_points,
                    q.max_points
             FROM Submissions s
@@ -90,12 +100,49 @@ def get_submissions_by_student(student_id: int, room_id: Optional[int] = None, s
                    s.submitted_at, 
                    s.grading_status AS status,
                    COALESCE((
-                       SELECT SUM(COALESCE(gr.score_awarded, tc.points))
+                       SELECT CASE
+                           WHEN COUNT(*) > 0
+                                AND SUM(CASE WHEN gr.is_passed = 1 THEN 1 ELSE 0 END) = COUNT(*)
+                                AND COUNT(*) >= (SELECT COUNT(*) FROM TestCases tc_all WHERE tc_all.question_id = s.question_id)
+                           THEN q.max_points
+                           ELSE CASE
+                               WHEN SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END) > q.max_points
+                               THEN q.max_points
+                               ELSE SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END)
+                           END
+                       END
                        FROM GradingResults gr
                        JOIN TestCases tc ON gr.test_case_id = tc.test_case_id
-                       WHERE gr.submission_id = s.submission_id AND gr.is_passed = 1
+                       WHERE gr.submission_id = s.submission_id
                    ), 0) AS total_points,
-                   q.max_points
+                   q.max_points,
+                   COALESCE(
+                       (
+                           SELECT SUM(COALESCE(ctd.points, q2.max_points))
+                           FROM TemplateQuestions ctd
+                           JOIN Questions q2 ON ctd.question_id = q2.question_id
+                           WHERE p.template_id IS NOT NULL AND ctd.template_id = p.template_id
+                       ),
+                       (
+                           SELECT SUM(q2.max_points)
+                           FROM Questions q2
+                           WHERE q2.room_id = s.room_id AND q2.is_active = 1
+                       ),
+                       q.max_points
+                   ) AS room_max_points,
+                   COALESCE(
+                       (
+                           SELECT COUNT(*)
+                           FROM TemplateQuestions ctd
+                           WHERE p.template_id IS NOT NULL AND ctd.template_id = p.template_id
+                       ),
+                       (
+                           SELECT COUNT(*)
+                           FROM Questions q2
+                           WHERE q2.room_id = s.room_id AND q2.is_active = 1
+                       ),
+                       1
+                   ) AS room_total_questions
             FROM Submissions s
             JOIN Questions q ON s.question_id = q.question_id
             LEFT JOIN Rooms p ON s.room_id = p.room_id
@@ -109,8 +156,12 @@ def get_submissions_by_student(student_id: int, room_id: Optional[int] = None, s
         results = []
         for row in rows:
             item = dict(zip(columns, row))
-            item["total_points"] = float(item["total_points"]) if item["total_points"] is not None else 0.0
-            item["max_points"] = float(item["max_points"]) if item["max_points"] is not None else 10.0
+            item["total_points"] = round(float(item["total_points"]), 2) if item["total_points"] is not None else 0.0
+            item["max_points"] = round(float(item["max_points"]), 2) if item["max_points"] is not None else 10.0
+            if item.get("room_max_points") is not None:
+                item["room_max_points"] = round(float(item["room_max_points"]), 2)
+            if item.get("room_total_questions") is not None:
+                item["room_total_questions"] = int(item["room_total_questions"])
             if item.get("max_points") and item["max_points"] > 0:
                 item["score_percentage"] = round((item["total_points"] / item["max_points"]) * 100, 2)
             results.append(item)
@@ -138,12 +189,24 @@ def get_submissions_by_question(question_id: int, skip: int = 0, limit: int = 10
                    u.full_name AS student_name, 
                    u.identifier_code AS student_code,
                    COALESCE((
-                       SELECT SUM(tc.points)
+                       SELECT CASE
+                           WHEN COUNT(*) > 0
+                                AND SUM(CASE WHEN gr.is_passed = 1 THEN 1 ELSE 0 END) = COUNT(*)
+                                AND COUNT(*) >= (SELECT COUNT(*) FROM TestCases tc_all WHERE tc_all.question_id = s.question_id)
+                           THEN q.max_points
+                           ELSE CASE
+                               WHEN SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END) > q.max_points
+                               THEN q.max_points
+                               ELSE SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END)
+                           END
+                       END
                        FROM GradingResults gr
                        JOIN TestCases tc ON gr.test_case_id = tc.test_case_id
-                       WHERE gr.submission_id = s.submission_id AND gr.is_passed = 1
-                   ), 0) AS total_points
+                       WHERE gr.submission_id = s.submission_id
+                   ), 0) AS total_points,
+                   q.max_points
             FROM Submissions s
+            JOIN Questions q ON s.question_id = q.question_id
             JOIN Users u ON s.student_id = u.user_id
             WHERE s.question_id = ?
             ORDER BY s.submitted_at DESC
@@ -154,7 +217,10 @@ def get_submissions_by_question(question_id: int, skip: int = 0, limit: int = 10
         results = []
         for row in rows:
             item = dict(zip(columns, row))
-            item["total_points"] = float(item["total_points"]) if item["total_points"] is not None else 0.0
+            item["total_points"] = round(float(item["total_points"]), 2) if item["total_points"] is not None else 0.0
+            item["max_points"] = round(float(item["max_points"]), 2) if item.get("max_points") is not None else 10.0
+            if item["max_points"] > 0:
+                item["score_percentage"] = round((item["total_points"] / item["max_points"]) * 100, 2)
             results.append(item)
         return results
     finally:
@@ -248,10 +314,20 @@ def get_submissions_by_room(room_id: int, skip: int = 0, limit: int = 100) -> Li
                    s.submitted_at,
                    s.grading_status AS status,
                    COALESCE((
-                       SELECT SUM(COALESCE(gr.score_awarded, tc.points))
+                       SELECT CASE
+                           WHEN COUNT(*) > 0
+                                AND SUM(CASE WHEN gr.is_passed = 1 THEN 1 ELSE 0 END) = COUNT(*)
+                                AND COUNT(*) >= (SELECT COUNT(*) FROM TestCases tc_all WHERE tc_all.question_id = s.question_id)
+                           THEN q.max_points
+                           ELSE CASE
+                               WHEN SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END) > q.max_points
+                               THEN q.max_points
+                               ELSE SUM(CASE WHEN gr.is_passed = 1 THEN COALESCE(gr.score_awarded, tc.points) ELSE 0 END)
+                           END
+                       END
                        FROM GradingResults gr
                        JOIN TestCases tc ON gr.test_case_id = tc.test_case_id
-                       WHERE gr.submission_id = s.submission_id AND gr.is_passed = 1
+                       WHERE gr.submission_id = s.submission_id
                    ), 0) AS total_points,
                    q.max_points
             FROM Submissions s
@@ -343,7 +419,18 @@ def save_grading_results(submission_id: int, results: List[Dict], final_status: 
                 r.get("error_message"),
                 r.get("points_earned") if r.get("points_earned") is not None else (10.0 if r.get("is_passed") else 0.0)
             ))
-        cursor.execute("UPDATE Submissions SET grading_status = ? WHERE submission_id = ?", (final_status, submission_id))
+        total_score = round(
+            sum(
+                float(r.get("points_earned") if r.get("points_earned") is not None else (10.0 if r.get("is_passed") else 0.0))
+                for r in results
+                if r.get("is_passed")
+            ),
+            2,
+        )
+        cursor.execute(
+            "UPDATE Submissions SET grading_status = ?, total_score = ? WHERE submission_id = ?",
+            (final_status, total_score, submission_id),
+        )
         return True
 
 def get_stuck_submissions(older_than_seconds: int = 120) -> List[Dict]:

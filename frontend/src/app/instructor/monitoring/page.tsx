@@ -179,7 +179,19 @@ function InstructorMonitoringContent() {
           logs: [],
         }));
 
-        setRealStudents(mappedAttendees);
+        setRealStudents((prev) => {
+          const prevByUid = new Map((prev || []).map((s) => [s.userId, s]));
+          return mappedAttendees.map((m: any) => {
+            const old = prevByUid.get(m.userId);
+            if (!old) return m;
+            return {
+              ...m,
+              violationsCount: Math.max(m.violationsCount || 0, old.violationsCount || 0),
+              status: m.status === 'normal' && old.status === 'warning' ? 'warning' : m.status,
+              statusText: m.status === 'normal' && old.status === 'warning' ? old.statusText : m.statusText,
+            };
+          });
+        });
 
         let parsedConfig: any = { requireCamera: false };
         if (data.proctoring_config) {
@@ -262,8 +274,21 @@ function InstructorMonitoringContent() {
     }
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let pollTimer: number | null = null;
 
-    async function loadViolationsAndWs() {
+    const violationNameMap: Record<string, string> = {
+      phone_detected: 'Phát hiện điện thoại',
+      looking_away: 'Quay đầu / Cúi mặt rời màn hình',
+      camera_blocked: 'Che hoặc tắt camera',
+      no_face_detected: 'Không thấy khuôn mặt',
+      multiple_faces: 'Nhiều khuôn mặt',
+      tab_switch: 'Chuyển tab / Cửa sổ khác',
+      fullscreen_exit: 'Thoát toàn màn hình',
+      copy_paste: 'Dán mã nguồn (Paste)',
+      suspicious_object: 'Vật thể / Màn hình khả nghi',
+    };
+
+    const syncViolationsAndSupport = async () => {
       try {
         const vioRows = await fetchWithAuth<Array<{
           violation_id: number;
@@ -278,20 +303,47 @@ function InstructorMonitoringContent() {
           review_status: 'pending' | 'confirmed' | 'rejected';
         }>>(`/api/v1/violations/room/${realRoomId}`);
         if (!cancelled && Array.isArray(vioRows)) {
-          const mapped: ViolationAlert[] = vioRows.map((v) => ({
-            id: String(v.violation_id),
-            studentId: v.student_code || String(v.student_id),
-            studentName: v.student_name || `Sinh viên #${v.student_id}`,
-            classCode: activeRoomSession?.classId || '',
-            roomCode: chatRoomCode,
-            type: v.violation_type,
-            severity: (v.severity === 'critical' ? 'critical' : v.severity === 'high' ? 'high' : 'medium'),
-            timestamp: new Date(v.detected_at).toLocaleTimeString('vi-VN'),
-            description: v.description || v.violation_type,
-            status: v.review_status === 'confirmed' ? 'recorded' : v.review_status === 'rejected' ? 'dismissed' : 'pending',
-            snapshotUrl: v.snapshot_url || null,
-          }));
+          const countsByStudent = new Map<number, number>();
+          const latestLabelByStudent = new Map<number, string>();
+          const mapped: ViolationAlert[] = vioRows.map((v) => {
+            const label = violationNameMap[v.violation_type] || v.violation_type;
+            if (v.review_status !== 'rejected') {
+              countsByStudent.set(v.student_id, (countsByStudent.get(v.student_id) || 0) + 1);
+              if (!latestLabelByStudent.has(v.student_id)) {
+                latestLabelByStudent.set(v.student_id, label);
+              }
+            }
+            return {
+              id: String(v.violation_id),
+              studentId: v.student_code || String(v.student_id),
+              studentName: v.student_name || `Sinh viên #${v.student_id}`,
+              classCode: activeRoomSession?.classId || '',
+              roomCode: chatRoomCode,
+              type: label,
+              severity: (v.severity === 'critical' ? 'critical' : v.severity === 'high' ? 'high' : 'medium'),
+              timestamp: new Date(v.detected_at).toLocaleTimeString('vi-VN'),
+              description: v.description || label,
+              status: v.review_status === 'confirmed' ? 'recorded' : v.review_status === 'rejected' ? 'dismissed' : 'pending',
+              snapshotUrl: v.snapshot_url || null,
+            };
+          });
           setRealViolations(mapped);
+          setRealStudents((prev) =>
+            prev
+              ? prev.map((s) => {
+                  const uid = s.userId;
+                  if (!uid) return s;
+                  const cnt = countsByStudent.get(uid) || 0;
+                  const latestLbl = latestLabelByStudent.get(uid);
+                  return {
+                    ...s,
+                    violationsCount: cnt,
+                    status: s.status === 'normal' && cnt > 0 ? 'warning' : s.status,
+                    statusText: s.status === 'normal' && latestLbl ? `Cảnh báo: ${latestLbl}` : s.statusText,
+                  };
+                })
+              : prev,
+          );
         }
 
         const supRows = await fetchWithAuth<Array<{
@@ -310,6 +362,13 @@ function InstructorMonitoringContent() {
       } catch {
         // Giữ fallback context nếu chưa tải được
       }
+    };
+
+    async function loadViolationsAndWs() {
+      await syncViolationsAndSupport();
+      if (!cancelled) {
+        pollTimer = window.setInterval(syncViolationsAndSupport, 8000);
+      }
 
       try {
         const me = await fetchWithAuth<{ user_id: number }>('/api/v1/auth/me');
@@ -327,22 +386,12 @@ function InstructorMonitoringContent() {
               const v = msg.violation || msg;
               const vType = v.violation_type || msg.violation_type || 'ai_alert';
               const vStudentId = v.student_id ?? msg.student_id;
-              const violationNameMap: Record<string, string> = {
-                phone_detected: 'Phát hiện điện thoại',
-                looking_away: 'Quay đầu / Cúi mặt rời màn hình',
-                camera_blocked: 'Che hoặc tắt camera',
-                no_face_detected: 'Không thấy khuôn mặt',
-                multiple_faces: 'Nhiều khuôn mặt',
-                tab_switch: 'Chuyển tab / Cửa sổ khác',
-                fullscreen_exit: 'Thoát toàn màn hình',
-                copy_paste: 'Dán mã nguồn (Paste)',
-                suspicious_object: 'Vật thể / Màn hình khả nghi',
-              };
               const vLabel = violationNameMap[vType] || vType;
+              const alertId = String(v.violation_id || msg.violation_id || Date.now());
               const newAlert: ViolationAlert = {
-                id: String(v.violation_id || msg.violation_id || Date.now()),
+                id: alertId,
                 studentId: String(vStudentId),
-                studentName: `Sinh viên #${vStudentId}`,
+                studentName: v.student_name || `Sinh viên #${vStudentId}`,
                 classCode: activeRoomSession?.classId || '',
                 roomCode: chatRoomCode,
                 type: vLabel,
@@ -352,7 +401,11 @@ function InstructorMonitoringContent() {
                 status: 'pending',
                 snapshotUrl: v.snapshot_url || msg.snapshot_url || null,
               };
-              setRealViolations((prev) => [newAlert, ...(prev || [])]);
+              setRealViolations((prev) => {
+                const list = prev || [];
+                if (list.some((item) => item.id === alertId)) return list;
+                return [newAlert, ...list];
+              });
               setUnlockNotice(`Cảnh báo AI (${newAlert.studentName}): ${vLabel}`);
               setTimeout(() => setUnlockNotice(null), 4500);
               setRealStudents((prev) =>
@@ -394,6 +447,7 @@ function InstructorMonitoringContent() {
     loadViolationsAndWs();
     return () => {
       cancelled = true;
+      if (pollTimer !== null) window.clearInterval(pollTimer);
       registerWsSender?.(null);
       if (ws && ws.readyState === WebSocket.OPEN) ws.close();
       if (wsRef.current) {
@@ -550,6 +604,39 @@ function InstructorMonitoringContent() {
     if (statusFilter === 'submitted') return c.status === 'submitted';
     return true; // 'all'
   });
+
+  const resolveStudentTracks = (student: (StudentDetailInfo & { userId?: number }) | null) => {
+    if (!student || student.status === 'submitted') {
+      return { camTrack: undefined, screenTrack: undefined };
+    }
+    const candidateKeys = [
+      student.userId ? `user_${student.userId}` : '',
+      student.id ? `user_${student.id}` : '',
+      student.userId ? String(student.userId) : '',
+      student.id ? String(student.id) : '',
+    ].filter(Boolean);
+
+    let matchedParticipant: (typeof participantTracks)[string] | undefined;
+    for (const key of candidateKeys) {
+      if (participantTracks[key]) {
+        matchedParticipant = participantTracks[key];
+        break;
+      }
+    }
+
+    let camTrack = matchedParticipant?.camera;
+    if (!camTrack) {
+      for (const key of candidateKeys) {
+        if (remoteTracks[key]) {
+          camTrack = remoteTracks[key];
+          break;
+        }
+      }
+    }
+
+    const screenTrack = matchedParticipant?.screen;
+    return { camTrack, screenTrack };
+  };
 
   const handleNextStudent = () => {
     if (!focusedStudent) return;
@@ -907,35 +994,7 @@ function InstructorMonitoringContent() {
             {filteredCameras.map((student) => {
               const hasAlert = student.status === 'warning' || student.status === 'critical';
               const isSubmitted = student.status === 'submitted';
-              const pKey = (student as any).userId ? `user_${(student as any).userId}` : '';
-              const altKey = student.id ? `user_${student.id}` : '';
-              const directKey = (student as any).userId ? String((student as any).userId) : '';
-              const studentIdKey = student.id ? String(student.id) : '';
-
-              const pTracks =
-                (pKey && participantTracks[pKey]) ||
-                (altKey && participantTracks[altKey]) ||
-                (directKey && participantTracks[directKey]) ||
-                (studentIdKey && participantTracks[studentIdKey]) ||
-                (Object.keys(participantTracks).length === 1 && filteredCameras.length === 1
-                  ? Object.values(participantTracks)[0]
-                  : undefined);
-
-              const camTrack =
-                pTracks?.camera ||
-                (pKey ? remoteTracks[pKey] : undefined) ||
-                (altKey ? remoteTracks[altKey] : undefined) ||
-                (directKey ? remoteTracks[directKey] : undefined) ||
-                (studentIdKey ? remoteTracks[studentIdKey] : undefined) ||
-                (Object.keys(remoteTracks).length === 1 && filteredCameras.length === 1
-                  ? Object.values(remoteTracks)[0]
-                  : undefined);
-
-              const screenTrack =
-                pTracks?.screen ||
-                (Object.keys(participantTracks).length === 1
-                  ? Object.values(participantTracks)[0]?.screen
-                  : undefined);
+              const { camTrack, screenTrack } = resolveStudentTracks(student);
               const isLabRoom = session.type === 'LAB' || activeRoomSession?.type === 'lab';
               const isCamAllowedOff = isLabRoom && (activeRoomSession?.proctoringConfig as any)?.requireCamera === false;
 
@@ -1237,7 +1296,7 @@ function InstructorMonitoringContent() {
                   ? 'bg-white/20 text-white dark:bg-slate-900/20 dark:text-slate-900'
                   : 'bg-slate-100 dark:bg-white/10 text-slate-700 dark:text-slate-300'
               }`}>
-                {violations.length}
+                {displayViolations.length}
               </span>
             </button>
             <button
@@ -1504,39 +1563,8 @@ function InstructorMonitoringContent() {
         student={focusedStudent}
         sessionType={session.type}
         requireCamera={session.requireCamera}
-        videoTrack={(() => {
-          if (!focusedStudent) return undefined;
-          const k1 = focusedStudent.userId ? `user_${focusedStudent.userId}` : '';
-          const k2 = focusedStudent.id ? `user_${focusedStudent.id}` : '';
-          const k3 = focusedStudent.userId ? String(focusedStudent.userId) : '';
-          const k4 = focusedStudent.id ? String(focusedStudent.id) : '';
-          return (
-            (k1 && participantTracks[k1]?.camera) ||
-            (k2 && participantTracks[k2]?.camera) ||
-            (k3 && participantTracks[k3]?.camera) ||
-            (k4 && participantTracks[k4]?.camera) ||
-            (k1 && remoteTracks[k1]) ||
-            (k2 && remoteTracks[k2]) ||
-            (k3 && remoteTracks[k3]) ||
-            (k4 && remoteTracks[k4]) ||
-            (Object.keys(participantTracks).length === 1 ? Object.values(participantTracks)[0]?.camera : undefined) ||
-            (Object.keys(remoteTracks).length === 1 ? Object.values(remoteTracks)[0] : undefined)
-          );
-        })()}
-        screenTrack={(() => {
-          if (!focusedStudent) return undefined;
-          const k1 = focusedStudent.userId ? `user_${focusedStudent.userId}` : '';
-          const k2 = focusedStudent.id ? `user_${focusedStudent.id}` : '';
-          const k3 = focusedStudent.userId ? String(focusedStudent.userId) : '';
-          const k4 = focusedStudent.id ? String(focusedStudent.id) : '';
-          return (
-            (k1 && participantTracks[k1]?.screen) ||
-            (k2 && participantTracks[k2]?.screen) ||
-            (k3 && participantTracks[k3]?.screen) ||
-            (k4 && participantTracks[k4]?.screen) ||
-            (Object.keys(participantTracks).length === 1 ? Object.values(participantTracks)[0]?.screen : undefined)
-          );
-        })()}
+        videoTrack={resolveStudentTracks(focusedStudent).camTrack}
+        screenTrack={resolveStudentTracks(focusedStudent).screenTrack}
         onSendNotice={(studentId, studentName) => {
           handleOpenIndividualNotice(studentId, studentName);
         }}

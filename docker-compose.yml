@@ -150,7 +150,7 @@ services:
       dockerfile: Dockerfile.celery
     container_name: exam-celery-proctoring
     restart: unless-stopped
-    command: celery -A celery_app worker -Q proctoring --loglevel=info --concurrency=2 --max-memory-per-child=400000 --max-tasks-per-child=200
+    command: celery -A celery_app worker -Q proctoring --loglevel=info --concurrency=2 --max-memory-per-child=1200000 --max-tasks-per-child=200
     environment:
       TZ: "Asia/Ho_Chi_Minh"
       DATABASE_SERVER: sqlserver

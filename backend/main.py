@@ -233,7 +233,7 @@ app.add_middleware(
     allow_origin_regex=r"^https://.*\.devtunnels\.ms$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Session-Id"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Session-Id", "X-Client-Public-IP"],
 )
 
 

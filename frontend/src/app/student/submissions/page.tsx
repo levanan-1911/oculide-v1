@@ -41,6 +41,8 @@ type Submission = {
   score: number | null;
   totalPoints: number | null;
   maxPoints: number;
+  roomMaxPoints?: number;
+  roomTotalQuestions?: number;
   runtime: string;
   memory: string;
 };
@@ -120,6 +122,8 @@ export default function StudentSubmissionsPage() {
           status: string;
           total_points?: number;
           max_points?: number;
+          room_max_points?: number;
+          room_total_questions?: number;
           score_percentage?: number;
         }> | null = null;
 
@@ -165,6 +169,8 @@ export default function StudentSubmissionsPage() {
             score: s.status === "completed" ? Math.round(pct) : null,
             totalPoints: s.status === "completed" ? Number((s.total_points ?? 0).toFixed(2)) : null,
             maxPoints: Number((s.max_points ?? 10).toFixed(2)),
+            roomMaxPoints: typeof s.room_max_points === "number" && s.room_max_points > 0 ? Number(s.room_max_points.toFixed(2)) : undefined,
+            roomTotalQuestions: typeof s.room_total_questions === "number" && s.room_total_questions > 0 ? s.room_total_questions : undefined,
             runtime: "—",
             memory: "—",
           };
@@ -263,6 +269,8 @@ export default function StudentSubmissionsPage() {
             sessionAvg: number;
             sessionTotalPoints: number;
             sessionMaxPoints: number;
+            submittedQuestionsCount: number;
+            totalQuestionsCount: number;
           }
         >;
       }
@@ -290,6 +298,8 @@ export default function StudentSubmissionsPage() {
           sessionAvg: 0,
           sessionTotalPoints: 0,
           sessionMaxPoints: 0,
+          submittedQuestionsCount: 0,
+          totalQuestionsCount: 0,
         };
       }
 
@@ -319,11 +329,22 @@ export default function StudentSubmissionsPage() {
           }
         });
         let totalEarned = 0;
-        let totalMax = 0;
+        let submittedMax = 0;
         bestByQuestion.forEach((v) => {
           totalEarned += v.earned;
-          totalMax += v.max;
+          submittedMax += v.max;
         });
+        const roomMaxFromApi = sess.submissions.reduce(
+          (acc, s) => (s.roomMaxPoints && s.roomMaxPoints > acc ? s.roomMaxPoints : acc),
+          0
+        );
+        const roomTotalQFromApi = sess.submissions.reduce(
+          (acc, s) => (s.roomTotalQuestions && s.roomTotalQuestions > acc ? s.roomTotalQuestions : acc),
+          0
+        );
+        const totalMax = roomMaxFromApi > 0 ? Math.max(roomMaxFromApi, submittedMax) : submittedMax;
+        sess.submittedQuestionsCount = bestByQuestion.size;
+        sess.totalQuestionsCount = Math.max(roomTotalQFromApi, bestByQuestion.size);
         sess.sessionTotalPoints = Number(totalEarned.toFixed(2));
         sess.sessionMaxPoints = Number(totalMax.toFixed(2));
         sess.sessionAvg = totalMax > 0 ? Math.round((totalEarned / totalMax) * 100) : 0;
@@ -658,6 +679,9 @@ export default function StudentSubmissionsPage() {
                           }`}>
                             {sess.sessionTotalPoints} / {sess.sessionMaxPoints} điểm
                             <span className="opacity-75">({sess.sessionAvg}%)</span>
+                            {sess.totalQuestionsCount > 0 && (
+                              <span className="opacity-75">· {sess.submittedQuestionsCount}/{sess.totalQuestionsCount} câu</span>
+                            )}
                           </span>
                         </div>
                       </div>

@@ -1,9 +1,19 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+from starlette.concurrency import run_in_threadpool
 from typing import List, Dict, Any, Callable
 from core.security import decode_access_token
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
+
+
+def _fetch_auth_user_by_id(uid: int) -> Dict[str, Any] | None:
+    import database.user_db as user_db
+
+    # Dùng query nhẹ không quét SystemAuditLogs; giữ tương thích nếu test monkeypatch get_user_by_id
+    if getattr(user_db.get_user_by_id, "__module__", "") == "database.user_db":
+        return user_db.get_auth_user_by_id(uid)
+    return user_db.get_user_by_id(uid)
 
 
 async def get_current_user(token: str = Depends(oauth2_scheme)) -> Dict[str, Any]:
@@ -19,13 +29,12 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> Dict[str, Any
                     uid = int(raw_id)
                 except (ValueError, TypeError):
                     from database.user_db import get_user_by_username
-                    u = get_user_by_username(str(raw_id))
+                    u = await run_in_threadpool(get_user_by_username, str(raw_id))
                     if u:
                         uid = u["user_id"]
 
             if uid is not None:
-                from database.user_db import get_user_by_id
-                db_user = get_user_by_id(uid)
+                db_user = await run_in_threadpool(_fetch_auth_user_by_id, uid)
                 if not db_user:
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,

@@ -10,6 +10,7 @@ from database.submission_db import (
 from database.question_db import get_question_by_id
 from database.system_log_db import create_system_log
 from services.docker_sandbox_service import sandbox_service
+from services.grading_service import allocate_test_case_points
 
 def _get_redis_client():
     """Tạo kết nối đồng bộ đến Redis phục vụ việc publish tin nhắn WebSocket"""
@@ -85,12 +86,7 @@ def grade_submission(
 
     test_cases = question.get("test_cases", [])
     q_max_points = float(question.get("max_points") or 10.0)
-    raw_tc_sum = sum(float(tc.get("points") or 0.0) for tc in test_cases)
-    scale_factor = (
-        (q_max_points / raw_tc_sum)
-        if raw_tc_sum > 0
-        else (q_max_points / len(test_cases) if test_cases else 1.0)
-    )
+    allocated_points = allocate_test_case_points(test_cases, q_max_points)
     time_limit_ms = question.get("time_limit_minutes") or 2000
     time_limit_per_tc = max(1, min(int(time_limit_ms / 1000) + 1, settings.SANDBOX_TIME_LIMIT_S))
     mem_limit_mb = question.get("memory_limit_mb") or 128
@@ -100,11 +96,10 @@ def grade_submission(
 
     try:
         # 2. Chạy vòng lặp qua từng Test Case
-        for tc in test_cases:
+        for idx, tc in enumerate(test_cases):
             tc_input = tc.get("input_data", "")
             tc_expected = tc.get("expected_output", "")
-            raw_tc_pts = float(tc.get("points") or 0.0)
-            tc_points = (raw_tc_pts * scale_factor) if raw_tc_sum > 0 else scale_factor
+            tc_points = allocated_points[idx] if idx < len(allocated_points) else 0.0
 
             exec_result = sandbox_service.execute_code(
                 code=code_content,
@@ -120,8 +115,8 @@ def grade_submission(
                 and sandbox_service.compare_output(exec_result["stdout"], tc_expected)
             )
 
-            earned = round(tc_points, 4) if is_match else 0.0
-            total_earned_points += earned
+            earned = tc_points if is_match else 0.0
+            total_earned_points = round(total_earned_points + earned, 2)
 
             results_list.append({
                 "test_case_id": tc["test_case_id"],
@@ -133,6 +128,9 @@ def grade_submission(
                 "points_earned": earned,
             })
 
+        if results_list and all(r["is_passed"] for r in results_list):
+            total_earned_points = round(q_max_points, 2)
+
         # 3. Lưu kết quả nguyên khối vào CSDL
         save_grading_results(submission_id, results_list, final_status="completed")
 
@@ -141,8 +139,12 @@ def grade_submission(
             r = _get_redis_client()
             room_id = submission.get("room_id")
             student_id = submission.get("student_id")
-            max_points = question.get("max_points") or 10.0
-            score_pct = round((total_earned_points / max_points) * 100, 2) if max_points > 0 else 0.0
+            max_points = float(question.get("max_points") or 10.0)
+            score_pct = (
+                100.0
+                if (results_list and all(r["is_passed"] for r in results_list))
+                else (round((total_earned_points / max_points) * 100, 2) if max_points > 0 else 0.0)
+            )
 
             # Thông báo kết quả cho sinh viên
             event_student = {

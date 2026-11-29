@@ -174,13 +174,27 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
             `/api/v1/violations/room/${running.room_id}`
           ).catch(() => []);
           if (!isCancelled && Array.isArray(roomViolations)) {
+            const violationLabelMap: Record<string, string> = {
+              phone_detected: 'Phát hiện điện thoại',
+              looking_away: 'Quay đầu / Cúi mặt rời màn hình',
+              camera_blocked: 'Che hoặc tắt camera',
+              no_face_detected: 'Không thấy khuôn mặt',
+              multiple_faces: 'Nhiều khuôn mặt',
+              multiple_people: 'Nhiều người trong khung hình',
+              tab_switch: 'Chuyển tab / Cửa sổ khác',
+              fullscreen_exit: 'Thoát toàn màn hình',
+              copy_paste: 'Dán mã nguồn (Paste)',
+              suspicious_object: 'Vật thể / Màn hình khả nghi',
+              time_exceeded: 'Vượt quá thời gian làm bài',
+              inactive_30s: 'Không hoạt động quá 30 giây',
+            };
             const mapped: ViolationAlert[] = roomViolations.map((v: any) => ({
               id: String(v.violation_id),
               studentId: String(v.student_code || v.student_id),
               studentName: v.student_name || `Sinh viên #${v.student_id}`,
               classCode: running.class_code || 'Lớp HP',
               roomCode: running.room_code,
-              type: v.violation_type || 'Vi phạm quy chế',
+              type: violationLabelMap[v.violation_type] || v.violation_type || 'Vi phạm quy chế',
               severity:
                 v.severity === 'critical'
                   ? 'critical'

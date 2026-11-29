@@ -273,14 +273,17 @@ async def enroll_student(
     if current_user["role"] != "admin" and cls["instructor_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa lớp của giảng viên khác")
     
-    result = enroll_student_to_class(
-        class_id=class_id,
-        student_user_id=data.student_user_id,
-        student_name=data.student_name,
-        email=data.email,
-        added_by=current_user["user_id"],
-        status=data.status
-    )
+    try:
+        result = enroll_student_to_class(
+            class_id=class_id,
+            student_user_id=data.student_user_id,
+            student_name=data.student_name,
+            email=data.email,
+            added_by=current_user["user_id"],
+            status=data.status
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     try:
         u_name = current_user.get("full_name") or current_user.get("username") or "Quản trị viên"
         actor_prefix = f"Giảng viên {u_name}" if current_user.get("role") != "admin" else (f"Quản trị viên {u_name}" if "Quản trị viên" not in u_name else u_name)
@@ -308,12 +311,15 @@ async def enroll_students_batch_endpoint(
     if current_user["role"] != "admin" and cls["instructor_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa lớp của giảng viên khác")
 
-    enrolled = enroll_students_batch(
-        class_id=class_id,
-        student_identifiers=data.student_ids,
-        added_by=current_user["user_id"],
-        status=data.status or "dang_hoc"
-    )
+    try:
+        enrolled = enroll_students_batch(
+            class_id=class_id,
+            student_identifiers=data.student_ids,
+            added_by=current_user["user_id"],
+            status=data.status or "dang_hoc"
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     try:
         u_name = current_user.get("full_name") or current_user.get("username") or "Quản trị viên"
         actor_prefix = f"Giảng viên {u_name}" if current_user.get("role") != "admin" else (f"Quản trị viên {u_name}" if "Quản trị viên" not in u_name else u_name)

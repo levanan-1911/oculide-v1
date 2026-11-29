@@ -398,17 +398,33 @@ export default function ExamWorkspacePage() {
         if (Array.isArray(subs) && subs.length > 0) {
           const isStillGrading = subs.some((s) => s.status === "pending" || s.status === "grading");
 
-          let totalEarned = 0;
-          let totalMax = 0;
-
+          // Lấy điểm cao nhất của mỗi câu hỏi (tránh cộng dồn nhiều lần nộp cùng 1 câu)
+          const bestByQuestion = new Map<number, { earned: number; max: number }>();
           for (const s of subs) {
+            const qKey = Number(s.question_id || s.submission_id);
             const maxPts = typeof s.max_points === "number" && s.max_points > 0 ? s.max_points : 10;
             const pts = typeof s.total_points === "number" ? s.total_points : 0;
-            totalEarned += pts;
-            totalMax += maxPts;
+            const cur = bestByQuestion.get(qKey);
+            if (!cur || pts > cur.earned) {
+              bestByQuestion.set(qKey, { earned: pts, max: maxPts });
+            }
           }
 
-          const percentage = totalMax > 0 ? (totalEarned / totalMax) * 100 : 0;
+          let totalEarned = 0;
+          let submittedMax = 0;
+          bestByQuestion.forEach((v) => {
+            totalEarned += v.earned;
+            submittedMax += v.max;
+          });
+
+          const roomMaxFromApi = subs.reduce(
+            (acc, s) => (typeof s.room_max_points === "number" && s.room_max_points > acc ? s.room_max_points : acc),
+            0
+          );
+          const roomMaxFromExamData = examData.problems.reduce((sum, p) => sum + (Number(p.points) || 10), 0);
+          const totalMax = Math.max(roomMaxFromApi, roomMaxFromExamData, submittedMax);
+
+          const percentage = totalMax > 0 ? Math.min(100, (totalEarned / totalMax) * 100) : 0;
           const scoreOutOf10 = Math.round((percentage / 10) * 10) / 10;
 
           if (isStillGrading && pollCount < maxPolls) {
@@ -624,6 +640,14 @@ export default function ExamWorkspacePage() {
     if (typeof window === "undefined" || !activeRoomId) return 0;
     return Number(localStorage.getItem(`exam_ai_violation_${activeRoomId}`)) || 0;
   });
+  const [unlockViolationBaseline, setUnlockViolationBaseline] = useState<number>(() => {
+    if (typeof window === "undefined" || !activeRoomId) return 0;
+    return Number(localStorage.getItem(`exam_unlock_baseline_${activeRoomId}`)) || 0;
+  });
+  const activeSessionIdRef = useRef<number | null>(null);
+  const totalViolationsRef = useRef<number>(0);
+  const lastTabSwitchTsRef = useRef<number>(0);
+  const lastPasteTsRef = useRef<number>(0);
   const [warningToast, setWarningToast] = useState<string | null>(null);
   const [instructorNotices, setInstructorNotices] = useState<Array<{
     id: string;
@@ -660,13 +684,37 @@ export default function ExamWorkspacePage() {
         setIsLocked(true);
       }
       const savedPaste = Number(localStorage.getItem(`exam_paste_${activeRoomId}`));
-      if (savedPaste) setPasteCount(savedPaste);
+      if (savedPaste) setPasteCount((prev) => Math.max(prev, savedPaste));
       const savedTab = Number(localStorage.getItem(`exam_tab_switch_${activeRoomId}`));
-      if (savedTab) setTabSwitchCount(savedTab);
+      if (savedTab) setTabSwitchCount((prev) => Math.max(prev, savedTab));
       const savedAi = Number(localStorage.getItem(`exam_ai_violation_${activeRoomId}`));
-      if (savedAi) setAiViolationCount(savedAi);
+      if (savedAi) setAiViolationCount((prev) => Math.max(prev, savedAi));
+      const savedBaseline = Number(localStorage.getItem(`exam_unlock_baseline_${activeRoomId}`));
+      if (savedBaseline) setUnlockViolationBaseline(savedBaseline);
     } catch {}
   }, [activeRoomId]);
+
+  // Đồng bộ thống kê dán code / rời tab từ máy chủ khi ở màn hình Hoàn thành (kể cả khi F5 reload)
+  useEffect(() => {
+    if (examState !== "completed" || !activeRoomId) return;
+    let cancelled = false;
+    fetchWithAuth<Array<{ violation_type?: string }>>(`/api/v1/violations/my?room_id=${activeRoomId}`)
+      .then((rows) => {
+        if (cancelled || !Array.isArray(rows)) return;
+        let tabs = 0;
+        let pastes = 0;
+        for (const v of rows) {
+          if (v.violation_type === "tab_switch") tabs++;
+          else if (v.violation_type === "copy_paste") pastes++;
+        }
+        setTabSwitchCount((prev) => Math.max(prev, tabs));
+        setPasteCount((prev) => Math.max(prev, pastes));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [examState, activeRoomId]);
 
   // Khởi động Engine AI Proctoring Client theo đúng cấu hình quy định của phòng
   useEffect(() => {
@@ -713,12 +761,33 @@ export default function ExamWorkspacePage() {
   const [activeTestTab, setActiveTestTab] = useState<number | "custom">(1);
   const [customInput, setCustomInput] = useState("");
   const [isRunning, setIsRunning] = useState(false);
-  const [testResults, setTestResults] = useState<
-    Record<number, { status: "passed" | "failed"; actualOutput: string; time: string }>
+  const [isConsoleExpanded, setIsConsoleExpanded] = useState(false);
+  const consoleBodyRef = useRef<HTMLDivElement | null>(null);
+  const [testResultsByProblem, setTestResultsByProblem] = useState<
+    Record<string, Record<number, { status: "passed" | "failed"; actualOutput: string; time: string }>>
+  >({});
+  const [submittingProblemId, setSubmittingProblemId] = useState<string | null>(null);
+  const [submittedProblems, setSubmittedProblems] = useState<
+    Record<string, { attempt: number; code: string; status: string; scoreText?: string }>
   >({});
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const currentProblem = examData.problems[activeProblemIdx] ?? examData.problems[0] ?? null;
+  const testResults = currentProblem ? testResultsByProblem[currentProblem.id] || {} : {};
+
+  const normalizeCodeForCheck = (s: string) => s.replace(/\s+/g, " ").trim();
+  const isProblemAnswered = (prob: ExamProblem) => {
+    if (submittedProblems[prob.id]) return true;
+    const norm = normalizeCodeForCheck(codes[prob.id] ?? "");
+    if (!norm) return false;
+    const defaultTemplates = [
+      prob.initialCode,
+      getInitialCodeTemplate("cpp"),
+      getInitialCodeTemplate("python"),
+      getInitialCodeTemplate("java"),
+    ].map(normalizeCodeForCheck);
+    return !defaultTemplates.includes(norm);
+  };
 
   // Đồng bộ ngôn ngữ lập trình & tab console theo câu hỏi do Giảng viên cấu hình
   useEffect(() => {
@@ -752,6 +821,8 @@ export default function ExamWorkspacePage() {
 
   const isTabSwitchBlocked = shouldBlockTabSwitch;
   const totalViolations = pasteCount + (isTabSwitchBlocked ? tabSwitchCount : 0) + aiViolationCount;
+  totalViolationsRef.current = totalViolations;
+  const effectiveViolations = Math.max(0, totalViolations - unlockViolationBaseline);
   const maxViolationsAllowed =
     proctoringConfig?.maxTabSwitches && Number(proctoringConfig.maxTabSwitches) < 999
       ? Number(proctoringConfig.maxTabSwitches)
@@ -763,7 +834,7 @@ export default function ExamWorkspacePage() {
       return;
     }
 
-    if (totalViolations >= maxViolationsAllowed && !isLocked && examState === "doing") {
+    if (effectiveViolations >= maxViolationsAllowed && !isLocked && examState === "doing") {
       setIsLocked(true);
       if (activeRoomId && typeof window !== "undefined") {
         try {
@@ -777,9 +848,9 @@ export default function ExamWorkspacePage() {
           body: JSON.stringify({ status: "locked" }),
         }).catch(() => {});
       }
-      showToast(`BÀI THI BỊ KHÓA: Bạn đã ghi nhận ${totalViolations}/${maxViolationsAllowed} lần vi phạm quy chế! Đang chờ Giảng viên phê duyệt mở khóa.`);
+      showToast(`BÀI THI BỊ KHÓA: Bạn đã ghi nhận ${effectiveViolations}/${maxViolationsAllowed} lần vi phạm quy chế! Đang chờ Giảng viên phê duyệt mở khóa.`);
     }
-  }, [totalViolations, maxViolationsAllowed, isLocked, examState, activeRoomId, activeSessionId, proctoringConfig]);
+  }, [effectiveViolations, maxViolationsAllowed, isLocked, examState, activeRoomId, activeSessionId, proctoringConfig]);
 
   // Bắt buộc toàn màn hình khi đang làm bài trong IDE (không cho cấu hình tắt)
   const isFullscreenEnforced = true;
@@ -877,6 +948,7 @@ export default function ExamWorkspacePage() {
           body: JSON.stringify({ room_id: activeRoomId }),
         });
         if (!cancelled && sess?.session_id) {
+          activeSessionIdRef.current = sess.session_id;
           setActiveSessionId(sess.session_id);
           const isSessionLocked = sess.status === "locked" || sess.status === "bi_khoa" || Boolean(sess.is_locked);
           if (isSessionLocked) {
@@ -901,26 +973,29 @@ export default function ExamWorkspacePage() {
               for (const v of serverViolations) {
                 if (v.violation_type === "tab_switch") tabs++;
                 else if (v.violation_type === "copy_paste") pastes++;
-                else ais++;
+                else if (v.violation_type !== "fullscreen_exit") ais++;
               }
-              setTabSwitchCount(tabs);
-              setPasteCount(pastes);
-              setAiViolationCount(ais);
-              if (activeRoomId && typeof window !== "undefined") {
-                try {
-                  localStorage.setItem(`exam_tab_switch_${activeRoomId}`, String(tabs));
-                  localStorage.setItem(`exam_paste_${activeRoomId}`, String(pastes));
-                  localStorage.setItem(`exam_ai_violation_${activeRoomId}`, String(ais));
-                } catch {}
-              }
-              if (tabs + pastes + ais >= 3) {
-                setIsLocked(true);
+              setTabSwitchCount((prev) => {
+                const next = Math.max(prev, tabs);
                 if (activeRoomId && typeof window !== "undefined") {
-                  try {
-                    localStorage.setItem(`exam_locked_${activeRoomId}`, "true");
-                  } catch {}
+                  try { localStorage.setItem(`exam_tab_switch_${activeRoomId}`, String(next)); } catch {}
                 }
-              }
+                return next;
+              });
+              setPasteCount((prev) => {
+                const next = Math.max(prev, pastes);
+                if (activeRoomId && typeof window !== "undefined") {
+                  try { localStorage.setItem(`exam_paste_${activeRoomId}`, String(next)); } catch {}
+                }
+                return next;
+              });
+              setAiViolationCount((prev) => {
+                const next = Math.max(prev, ais);
+                if (activeRoomId && typeof window !== "undefined") {
+                  try { localStorage.setItem(`exam_ai_violation_${activeRoomId}`, String(next)); } catch {}
+                }
+                return next;
+              });
             }
           } catch {}
 
@@ -982,15 +1057,14 @@ export default function ExamWorkspacePage() {
             ) {
               if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
                 setIsLocked(false);
-                setPasteCount(0);
-                setTabSwitchCount(0);
-                setAiViolationCount(0);
+                // Giữ nguyên số liệu pasteCount/tabSwitchCount để hiển thị báo cáo,
+                // chỉ nâng mốc baseline khóa để không bị khóa lại ngay lập tức sau khi mở khóa.
+                const nextBaseline = totalViolationsRef.current;
+                setUnlockViolationBaseline(nextBaseline);
                 if (activeRoomId && typeof window !== "undefined") {
                   try {
                     localStorage.removeItem(`exam_locked_${activeRoomId}`);
-                    localStorage.removeItem(`exam_paste_${activeRoomId}`);
-                    localStorage.removeItem(`exam_tab_switch_${activeRoomId}`);
-                    localStorage.removeItem(`exam_ai_violation_${activeRoomId}`);
+                    localStorage.setItem(`exam_unlock_baseline_${activeRoomId}`, String(nextBaseline));
                   } catch {}
                 }
                 showToast("ĐÃ MỞ KHÓA: Giảng viên đã phê duyệt mở khóa từ xa!");
@@ -1141,6 +1215,11 @@ export default function ExamWorkspacePage() {
               }
             } else if (msg.type === "violation_alert") {
               if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
+                const vType = msg.violation_type || msg.violation?.violation_type || "";
+                // Không đếm trùng sự kiện browser (copy_paste / tab_switch / fullscreen_exit) vào aiViolationCount
+                if (vType === "copy_paste" || vType === "tab_switch" || vType === "fullscreen_exit") {
+                  return;
+                }
                 setAiViolationCount((prev) => {
                   const next = prev + 1;
                   if (activeRoomId && typeof window !== "undefined") {
@@ -1153,7 +1232,6 @@ export default function ExamWorkspacePage() {
                 if (msg.detection) {
                   setYoloDetections(msg.detection);
                 }
-                const vType = msg.violation_type || msg.violation?.violation_type || "";
                 const vNameMap: Record<string, string> = {
                   phone_detected: "Phát hiện điện thoại di động",
                   looking_away: "Quay đầu / Cúi mặt rời màn hình",
@@ -1219,59 +1297,137 @@ export default function ExamWorkspacePage() {
     }
   };
 
-  const reportViolationToBackend = (
+  const reportViolationToBackend = useCallback((
     violationType: "tab_switch" | "copy_paste" | "fullscreen_exit",
     severity: "low" | "medium" | "high",
     description: string,
   ) => {
-    if (!activeSessionId) return;
+    const sessId = activeSessionIdRef.current || activeSessionId;
+    if (!sessId) return;
     const snapshotBase64 = captureWebcamSnapshot();
 
     fetchWithAuth("/api/v1/violations", {
       method: "POST",
       body: JSON.stringify({
-        session_id: activeSessionId,
+        session_id: sessId,
         violation_type: violationType,
         severity,
         description,
         snapshot_url: snapshotBase64,
       }),
     }).catch(() => {});
-  };
+  }, [activeSessionId]);
 
-  // Giám sát chuyển tab (Chỉ cảnh báo & phạt khi phòng thi bật ràng buộc Chặn chuyển tab)
+  const recordPasteAttempt = useCallback((description: string) => {
+    const now = Date.now();
+    // Chống đếm trùng 2 lần cho cùng 1 thao tác (ví dụ keydown Ctrl+V + paste event)
+    if (now - lastPasteTsRef.current < 150) return;
+    lastPasteTsRef.current = now;
+
+    setPasteCount((prev) => {
+      const next = prev + 1;
+      if (activeRoomId && typeof window !== "undefined") {
+        try {
+          localStorage.setItem(`exam_paste_${activeRoomId}`, String(next));
+        } catch {}
+      }
+      return next;
+    });
+    showToast("CẢNH BÁO: Hệ thống chặn thao tác dán mã nguồn từ ngoài vào!");
+    reportViolationToBackend("copy_paste", "medium", description);
+  }, [activeRoomId, reportViolationToBackend]);
+
+  // Bắt mọi thao tác dán (Ctrl+V, Shift+Insert, chuột phải Paste) ở mức toàn trang khi đang làm bài
   useEffect(() => {
-    function handleVisibilityChange() {
-      // Nếu phòng Lab cho phép chuyển tab hoặc GV không cấu hình chặn tab thì không tính lỗi
-      if (!shouldBlockTabSwitch) return;
+    if (examState !== "doing" || isLocked) return;
 
-      if (document.hidden && examState === "doing" && !isLocked) {
-        const isTabSwitchAllowed = proctoringConfig?.allowTabSwitch === true || (examRoomType === 'lab' && proctoringConfig?.allowTabSwitch !== false);
-        if (isTabSwitchAllowed) {
-          // Buổi Lab hoặc cấu hình cho phép chuyển tab tra cứu tài liệu
-          return;
-        }
-
-        setTabSwitchCount((prev) => {
-          const next = prev + 1;
-          if (activeRoomId && typeof window !== "undefined") {
-            try {
-              localStorage.setItem(`exam_tab_switch_${activeRoomId}`, String(next));
-            } catch {}
-          }
-          return next;
-        });
-        showToast("CẢNH BÁO QUY CHẾ: Rời khỏi cửa sổ bài thi (Chuyển tab)!");
-        reportViolationToBackend(
-          "tab_switch",
-          "medium",
-          "Sinh viên chuyển tab hoặc rời khỏi cửa sổ làm bài.",
+    const handleGlobalPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isCodeEditor = Boolean(target?.closest('[data-code-editor="true"]'));
+      const isOtherEditable =
+        !isCodeEditor &&
+        Boolean(
+          target &&
+            (target.tagName === "INPUT" ||
+              target.tagName === "TEXTAREA" ||
+              target.isContentEditable),
         );
+      // Cho phép dán tự do vào ô Custom Input thử nghiệm; chặn & ghi nhận mọi thao tác dán mã nguồn
+      if (isOtherEditable) return;
+
+      e.preventDefault();
+      recordPasteAttempt("Sinh viên thực hiện thao tác dán (Paste) trong phòng làm bài.");
+    };
+
+    document.addEventListener("paste", handleGlobalPaste, true);
+    return () => document.removeEventListener("paste", handleGlobalPaste, true);
+  }, [examState, isLocked, recordPasteAttempt]);
+
+  // Giám sát chuyển tab & rời cửa sổ (Luôn ghi nhận thống kê số lần rời tab/cửa sổ; chỉ cảnh báo/phạt khóa khi bật chặn tab)
+  useEffect(() => {
+    const recordTabOrWindowLeave = (reason: string) => {
+      if (examState !== "doing" || isLocked) return;
+      // Bỏ qua sự kiện blur phát sinh khi hộp thoại chọn chia sẻ màn hình của trình duyệt đang mở
+      if (isRequestingScreenShare || (isScreenShareRequired && !isScreenSharing)) return;
+
+      const now = Date.now();
+      if (now - lastTabSwitchTsRef.current < 800) return;
+      lastTabSwitchTsRef.current = now;
+
+      setTabSwitchCount((prev) => {
+        const next = prev + 1;
+        if (activeRoomId && typeof window !== "undefined") {
+          try {
+            localStorage.setItem(`exam_tab_switch_${activeRoomId}`, String(next));
+          } catch {}
+        }
+        return next;
+      });
+
+      const isTabSwitchAllowed =
+        proctoringConfig?.allowTabSwitch === true ||
+        (examRoomType === "lab" && proctoringConfig?.allowTabSwitch !== false);
+      const shouldPenalize = shouldBlockTabSwitch && !isTabSwitchAllowed;
+
+      if (shouldPenalize) {
+        showToast("CẢNH BÁO QUY CHẾ: Rời khỏi cửa sổ bài thi (Chuyển tab)!");
+      }
+      // Lưu đầy đủ số liệu lên backend (dùng severity='low' khi phòng Lab cho phép rời tab để không cộng điểm rủi ro khóa bài)
+      reportViolationToBackend(
+        "tab_switch",
+        shouldPenalize ? "medium" : "low",
+        reason,
+      );
+    };
+
+    function handleVisibilityChange() {
+      if (document.hidden) {
+        recordTabOrWindowLeave("Sinh viên chuyển tab hoặc ẩn cửa sổ làm bài.");
       }
     }
+
+    function handleWindowBlur() {
+      recordTabOrWindowLeave("Sinh viên chuyển tiêu điểm rời khỏi cửa sổ làm bài.");
+    }
+
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
-  }, [examState, isLocked, activeSessionId, activeRoomId, shouldBlockTabSwitch, proctoringConfig, examRoomType]);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [
+    examState,
+    isLocked,
+    activeRoomId,
+    shouldBlockTabSwitch,
+    proctoringConfig,
+    examRoomType,
+    isRequestingScreenShare,
+    isScreenShareRequired,
+    isScreenSharing,
+    reportViolationToBackend,
+  ]);
 
   // Giám sát khi sinh viên DỪNG chia sẻ màn hình giữa chừng khi đang làm bài
   const wasScreenSharingRef = useRef(false);
@@ -1364,45 +1520,20 @@ export default function ExamWorkspacePage() {
       }
     }
 
-    // Chặn phím tắt paste
-    if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
+    // Chặn phím tắt paste (Ctrl+V / Cmd+V / Shift+Insert, hỗ trợ cả bộ gõ tiếng Việt qua e.code)
+    if (
+      ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "v" || e.code === "KeyV")) ||
+      (e.shiftKey && e.key === "Insert")
+    ) {
       e.preventDefault();
-      setPasteCount((prev) => {
-        const next = prev + 1;
-        if (activeRoomId && typeof window !== "undefined") {
-          try {
-            localStorage.setItem(`exam_paste_${activeRoomId}`, String(next));
-          } catch {}
-        }
-        return next;
-      });
-      showToast("CẢNH BÁO: Hệ thống chặn thao tác dán mã nguồn từ ngoài vào!");
-      reportViolationToBackend(
-        "copy_paste",
-        "medium",
-        "Sinh viên nhấn tổ hợp Ctrl+V / Cmd+V trong trình soạn thảo.",
-      );
+      recordPasteAttempt("Sinh viên nhấn tổ hợp dán mã nguồn trong trình soạn thảo.");
     }
   }
 
   function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     if (isLocked) return;
     e.preventDefault();
-    setPasteCount((prev) => {
-      const next = prev + 1;
-      if (activeRoomId && typeof window !== "undefined") {
-        try {
-          localStorage.setItem(`exam_paste_${activeRoomId}`, String(next));
-        } catch {}
-      }
-      return next;
-    });
-    showToast("CẢNH BÁO: Hệ thống chặn thao tác dán mã nguồn từ ngoài vào!");
-    reportViolationToBackend(
-      "copy_paste",
-      "medium",
-      "Sinh viên thực hiện thao tác dán (Paste) vào trình soạn thảo.",
-    );
+    recordPasteAttempt("Sinh viên thực hiện thao tác dán (Paste) vào trình soạn thảo.");
   }
 
   function showToast(msg: string) {
@@ -1457,8 +1588,9 @@ export default function ExamWorkspacePage() {
       showToast("Vui lòng nhập mã nguồn trước khi chạy thử!");
       return;
     }
+    const probId = currentProblem.id;
     setIsRunning(true);
-    setTestResults({});
+    setTestResultsByProblem((prev) => ({ ...prev, [probId]: {} }));
     setCustomRunOutput(null);
 
     const rawLang = (selectedLanguage || "cpp").toLowerCase().trim();
@@ -1517,12 +1649,122 @@ export default function ExamWorkspacePage() {
             }
           }),
         );
-        setTestResults(results);
+        setTestResultsByProblem((prev) => ({ ...prev, [probId]: results }));
       }
+      // Tự cuộn khung console xuống phần kết quả chạy để người dùng thấy ngay output/lỗi
+      window.setTimeout(() => {
+        if (consoleBodyRef.current) {
+          consoleBodyRef.current.scrollTo({
+            top: consoleBodyRef.current.scrollHeight,
+            behavior: "smooth",
+          });
+        }
+      }, 60);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Lỗi khi chạy thử code.");
     } finally {
       setIsRunning(false);
+    }
+  };
+
+  const normalizeLangForSubmit = (lang: string) => {
+    const l = (lang || "").toLowerCase().trim();
+    if (l.includes("python") || l === "py") return "python";
+    if (l.includes("java") && !l.includes("script")) return "java";
+    if (l.includes("c++") || l.includes("cpp")) return "cpp";
+    if (l === "c") return "c";
+    return "cpp";
+  };
+
+  const handleSubmitSingleProblem = async () => {
+    if (!currentProblem || !activeRoomId) return;
+    if (!isProblemAnswered(currentProblem)) {
+      showToast("Bạn chưa viết bài giải cho câu này (đang là khung code mẫu)!");
+      return;
+    }
+    const qId = Number(currentProblem.question_id || currentProblem.id);
+    if (isNaN(qId) || qId <= 0) {
+      showToast("Không xác định được mã câu hỏi để nộp.");
+      return;
+    }
+
+    const probId = currentProblem.id;
+    const code = codes[probId] || "";
+    const safeLang = normalizeLangForSubmit(selectedLanguage || currentProblem.language);
+    const nextAttempt = (submittedProblems[probId]?.attempt || 0) + 1;
+
+    setSubmittingProblemId(probId);
+    try {
+      const created = await fetchWithAuth<any>("/api/v1/submissions", {
+        method: "POST",
+        body: JSON.stringify({
+          room_id: activeRoomId,
+          question_id: qId,
+          attempt_number: nextAttempt,
+          code_content: code,
+          language: safeLang,
+        }),
+      });
+
+      setSubmittedProblems((prev) => ({
+        ...prev,
+        [probId]: {
+          attempt: nextAttempt,
+          code,
+          status: created?.status || "pending",
+          scoreText: "Đang chấm...",
+        },
+      }));
+      showToast(`Đã nộp riêng Câu ${activeProblemIdx + 1} (lần ${nextAttempt})! Đang chấm tự động...`);
+
+      const subId = created?.submission_id;
+      if (subId) {
+        let tries = 0;
+        const pollSingle = async () => {
+          tries += 1;
+          try {
+            const sub = await fetchWithAuth<any>(`/api/v1/submissions/${subId}`);
+            if (sub && sub.status !== "pending" && sub.status !== "grading") {
+              const pts = typeof sub.total_points === "number" ? sub.total_points : null;
+              const maxPts = typeof sub.max_points === "number" && sub.max_points > 0 ? sub.max_points : currentProblem.points;
+              const scoreText =
+                isImmediatePublish && pts !== null
+                  ? `${Math.round(pts * 10) / 10}/${maxPts}đ`
+                  : "Đã chấm";
+              setSubmittedProblems((prev) => ({
+                ...prev,
+                [probId]: {
+                  ...(prev[probId] || { attempt: nextAttempt, code, status: "completed" }),
+                  status: sub.status,
+                  scoreText,
+                },
+              }));
+              if (isImmediatePublish && pts !== null) {
+                showToast(`Câu ${activeProblemIdx + 1} chấm xong: ${scoreText}`);
+              }
+              return;
+            }
+          } catch {
+            // ignore transient polling error
+          }
+          if (tries < 8) {
+            window.setTimeout(pollSingle, 1500);
+          } else {
+            setSubmittedProblems((prev) => ({
+              ...prev,
+              [probId]: {
+                ...(prev[probId] || { attempt: nextAttempt, code, status: "pending" }),
+                scoreText: "Đã nộp",
+              },
+            }));
+          }
+        };
+        window.setTimeout(pollSingle, 1200);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể nộp câu này. Vui lòng thử lại.");
+    } finally {
+      setSubmittingProblemId(null);
     }
   };
 
@@ -1531,24 +1773,19 @@ export default function ExamWorkspacePage() {
     setIsSubmitting(true);
     try {
       if (activeRoomId) {
-        // Chuẩn hóa ngôn ngữ lập trình về chuẩn hệ thống backend (cpp, python, java, c)
-        const normalizeLang = (lang: string) => {
-          const l = (lang || "").toLowerCase().trim();
-          if (l.includes("python") || l === "py") return "python";
-          if (l.includes("java") && !l.includes("script")) return "java";
-          if (l.includes("c++") || l.includes("cpp")) return "cpp";
-          if (l === "c") return "c";
-          return "cpp";
-        };
-        const safeLang = normalizeLang(selectedLanguage);
-
-        // Nộp mã nguồn cho từng câu hỏi trong đề thi
+        // Nộp mã nguồn cho các câu đã thực sự làm (bỏ qua câu chưa viết gì ngoài template mẫu và câu đã nộp riêng với code y hệt)
         for (const prob of examData.problems) {
           const qId = Number(prob.question_id || prob.id);
           if (isNaN(qId) || qId <= 0) continue;
 
-          const code = codes[prob.id] || codes[String(prob.question_id)] || prob.initialCode || "";
-          if (!code.trim()) continue;
+          const code = codes[prob.id] || codes[String(prob.question_id)] || "";
+          const prevSub = submittedProblems[prob.id];
+          if (!isProblemAnswered(prob)) continue;
+          if (prevSub && prevSub.code === code) continue;
+
+          const safeLang = normalizeLangForSubmit(
+            prob.id === currentProblem?.id ? selectedLanguage : prob.language || selectedLanguage
+          );
 
           try {
             await fetchWithAuth("/api/v1/submissions", {
@@ -1556,7 +1793,7 @@ export default function ExamWorkspacePage() {
               body: JSON.stringify({
                 room_id: activeRoomId,
                 question_id: qId,
-                attempt_number: 1,
+                attempt_number: (prevSub?.attempt || 0) + 1,
                 code_content: code,
                 language: safeLang,
               }),
@@ -1572,12 +1809,11 @@ export default function ExamWorkspacePage() {
         }).catch(() => {});
 
         // Lưu cờ vào localStorage để ngăn vào lại phòng thi kể cả khi bấm back hoặc tải lại trang
+        // Giữ lại exam_paste_ & exam_tab_switch_ để màn hình Hoàn thành luôn hiển thị đúng số liệu kể cả khi F5
         localStorage.setItem(`oculide_submitted_room_${activeRoomId}`, "true");
         localStorage.removeItem(`exam_start_timestamp_${activeRoomId}`);
         localStorage.removeItem(`exam_locked_${activeRoomId}`);
-        localStorage.removeItem(`exam_paste_${activeRoomId}`);
-        localStorage.removeItem(`exam_tab_switch_${activeRoomId}`);
-        localStorage.removeItem(`exam_ai_violation_${activeRoomId}`);
+        localStorage.removeItem(`exam_unlock_baseline_${activeRoomId}`);
         sessionStorage.removeItem("oculide_student_pending_exam");
       }
 
@@ -1901,7 +2137,8 @@ export default function ExamWorkspacePage() {
             {/* Tabs chọn câu hỏi */}
             <div className="flex items-center gap-1.5 border-b border-slate-300 bg-slate-50 p-2 overflow-x-auto dark:border-white/10 dark:bg-[#18151D]">
               {examData.problems.map((prob, idx) => {
-                const isAnswered = (codes[prob.id] ?? "").trim().length > 30;
+                const isAnswered = isProblemAnswered(prob);
+                const subInfo = submittedProblems[prob.id];
                 return (
                   <button
                     key={prob.id}
@@ -1909,7 +2146,7 @@ export default function ExamWorkspacePage() {
                     disabled={isLocked}
                     onClick={() => {
                       setActiveProblemIdx(idx);
-                      setActiveTestTab(1);
+                      setActiveTestTab(prob.testcases?.[0]?.id ?? "custom");
                     }}
                     className={`inline-flex h-8 items-center gap-2 rounded-md px-3 text-xs font-semibold transition-colors shrink-0 cursor-pointer ${
                       activeProblemIdx === idx
@@ -1919,10 +2156,14 @@ export default function ExamWorkspacePage() {
                   >
                     <FileText size={14} />
                     <span>Câu {idx + 1}</span>
-                    {isAnswered ? (
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    {subInfo ? (
+                      <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-mono text-emerald-700 dark:text-emerald-300">
+                        {subInfo.scoreText || "Đã nộp"}
+                      </span>
+                    ) : isAnswered ? (
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" title="Đã chỉnh sửa bài làm" />
                     ) : (
-                      <span className="h-1.5 w-1.5 rounded-full bg-slate-300 dark:bg-slate-600" />
+                      <span className="h-1.5 w-1.5 rounded-full bg-slate-300 dark:bg-slate-600" title="Chưa làm" />
                     )}
                   </button>
                 );
@@ -2127,6 +2368,7 @@ export default function ExamWorkspacePage() {
 
               {/* Textarea nhập code */}
               <textarea
+                data-code-editor="true"
                 value={codes[currentProblem.id] ?? ""}
                 disabled={isLocked}
                 onChange={(e) => {
@@ -2224,9 +2466,9 @@ export default function ExamWorkspacePage() {
             />
 
             {/* CONSOLE & TESTCASE RUNNER PANEL */}
-            <div className="h-44 shrink-0 border-t border-slate-300 bg-white flex flex-col dark:border-white/10 dark:bg-neutral-900">
+            <div className={`${isConsoleExpanded ? "h-[46vh]" : "h-64"} shrink-0 border-t border-slate-300 bg-white flex flex-col dark:border-white/10 dark:bg-neutral-900 transition-all duration-150`}>
               {/* Header của Console */}
-              <div className="flex items-center justify-between border-b border-slate-300 px-3 py-1.5 text-xs dark:border-white/10 bg-slate-50 dark:bg-[#18151D]">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-300 px-3 py-1.5 text-xs dark:border-white/10 bg-slate-50 dark:bg-[#18151D] shrink-0">
                 <div className="flex items-center gap-1.5 overflow-x-auto">
                   {currentProblem.testcases.map((tc) => {
                     const res = testResults[tc.id];
@@ -2236,7 +2478,7 @@ export default function ExamWorkspacePage() {
                         type="button"
                         disabled={isLocked}
                         onClick={() => setActiveTestTab(tc.id)}
-                        className={`inline-flex h-7.5 items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                        className={`inline-flex h-7.5 items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
                           activeTestTab === tc.id
                             ? "bg-white text-slate-900 border border-slate-300 shadow-xs dark:bg-white/10 dark:text-[#f0c2cf] dark:border-white/20"
                             : "text-[#5a565e] hover:text-[#2A282D] dark:text-[#b0a7aa] dark:hover:text-white"
@@ -2258,7 +2500,7 @@ export default function ExamWorkspacePage() {
                     type="button"
                     disabled={isLocked}
                     onClick={() => setActiveTestTab("custom")}
-                    className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
                       activeTestTab === "custom"
                         ? "bg-white text-slate-900 border border-slate-300 shadow-xs dark:bg-white/10 dark:text-[#f0c2cf] dark:border-white/20"
                         : "text-[#5a565e] hover:text-[#2A282D] dark:text-[#b0a7aa] dark:hover:text-white"
@@ -2268,23 +2510,52 @@ export default function ExamWorkspacePage() {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleRunAllTests}
-                  disabled={isRunning || isLocked}
-                  className="system-primary-action inline-flex h-8 items-center gap-1.5 rounded-md bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors disabled:opacity-50 shrink-0 cursor-pointer shadow-xs"
-                >
-                  {isRunning ? (
-                    <LoaderCircle size={14} className="animate-spin" />
-                  ) : (
-                    <Play size={14} />
-                  )}
-                  <span>Chạy thử Testcase</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsConsoleExpanded((v) => !v)}
+                    title={isConsoleExpanded ? "Thu gọn khung kết quả" : "Mở rộng khung kết quả"}
+                    className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-white/10 dark:bg-white/5 dark:text-slate-300 dark:hover:bg-white/10 cursor-pointer"
+                  >
+                    {isConsoleExpanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+                    <span className="hidden sm:inline">{isConsoleExpanded ? "Thu gọn" : "Mở rộng"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleRunAllTests}
+                    disabled={isRunning || isLocked}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100 transition-colors disabled:opacity-50 shrink-0 cursor-pointer dark:border-white/15 dark:bg-white/10 dark:text-white dark:hover:bg-white/15"
+                  >
+                    {isRunning ? (
+                      <LoaderCircle size={14} className="animate-spin" />
+                    ) : (
+                      <Play size={14} />
+                    )}
+                    <span>Chạy thử Testcase</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleSubmitSingleProblem}
+                    disabled={submittingProblemId === currentProblem.id || isSubmitting || isLocked}
+                    className="system-primary-action inline-flex h-8 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 transition-colors disabled:opacity-50 shrink-0 cursor-pointer shadow-xs"
+                  >
+                    {submittingProblemId === currentProblem.id ? (
+                      <LoaderCircle size={14} className="animate-spin" />
+                    ) : (
+                      <Send size={13} />
+                    )}
+                    <span>Nộp câu này</span>
+                  </button>
+                </div>
               </div>
 
               {/* Console Body */}
-              <div className="flex-1 p-3 font-mono text-xs overflow-y-auto text-slate-800 dark:text-slate-300">
+              <div
+                ref={consoleBodyRef}
+                className="flex-1 min-h-0 p-3 pb-5 font-mono text-xs overflow-y-auto text-slate-800 dark:text-slate-300"
+              >
                 {typeof activeTestTab === "number" ? (
                   (() => {
                     const tc = currentProblem.testcases.find((t) => t.id === activeTestTab);
@@ -2292,20 +2563,20 @@ export default function ExamWorkspacePage() {
                     if (!tc) return null;
 
                     return (
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
                         <div className="grid grid-cols-2 gap-3 text-xs">
-                          <div>
+                          <div className="min-w-0">
                             <p className="text-[10px] font-sans font-bold text-slate-500 mb-1">Input:</p>
-                            <pre className="rounded-md bg-slate-50 p-2 text-slate-800 border border-slate-300 dark:bg-[#221e27] dark:text-slate-300 dark:border-white/10 font-mono">{tc.input}</pre>
+                            <pre className="rounded-md bg-slate-50 p-2 text-slate-800 border border-slate-300 dark:bg-[#221e27] dark:text-slate-300 dark:border-white/10 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto">{tc.input}</pre>
                           </div>
-                          <div>
+                          <div className="min-w-0">
                             <p className="text-[10px] font-sans font-bold text-slate-500 mb-1">Output kỳ vọng:</p>
-                            <pre className="rounded-md bg-slate-50 p-2 text-slate-900 border border-slate-300 dark:bg-[#221e27] dark:text-[#e5a9b9] dark:border-white/10 font-mono">{tc.expectedOutput}</pre>
+                            <pre className="rounded-md bg-slate-50 p-2 text-slate-900 border border-slate-300 dark:bg-[#221e27] dark:text-[#e5a9b9] dark:border-white/10 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto">{tc.expectedOutput}</pre>
                           </div>
                         </div>
 
                         {res && (
-                          <div className="pt-2 border-t border-slate-300 dark:border-white/10 space-y-1">
+                          <div className="pt-2 border-t border-slate-300 dark:border-white/10 space-y-1.5">
                             <div className="flex items-center gap-2">
                               <span className="font-sans font-bold text-slate-500">Kết quả chạy:</span>
                               {res.status === "passed" ? (
@@ -2318,8 +2589,8 @@ export default function ExamWorkspacePage() {
                                 </span>
                               )}
                             </div>
-                            <pre className="rounded-md bg-slate-50 p-2 text-slate-800 border border-slate-300 dark:bg-[#221e27] dark:text-slate-300 dark:border-white/10 font-mono">
-                              {res.actualOutput}
+                            <pre className={`rounded-md bg-slate-50 p-2 border border-slate-300 dark:bg-[#221e27] dark:border-white/10 font-mono whitespace-pre-wrap break-words ${res.status === "passed" ? "text-emerald-800 dark:text-emerald-300" : "text-rose-700 dark:text-rose-300"}`}>
+                              {res.actualOutput || "(Không có output)"}
                             </pre>
                           </div>
                         )}
@@ -2359,7 +2630,7 @@ export default function ExamWorkspacePage() {
                             </span>
                           )}
                         </div>
-                        <pre className={`rounded-md bg-slate-50 p-2 border border-slate-300 dark:bg-[#221e27] dark:border-white/10 font-mono ${customRunOutput.error ? "text-rose-600 dark:text-rose-400" : "text-emerald-700 dark:text-emerald-400"}`}>
+                        <pre className={`rounded-md bg-slate-50 p-2 border border-slate-300 dark:bg-[#221e27] dark:border-white/10 font-mono whitespace-pre-wrap break-words ${customRunOutput.error ? "text-rose-600 dark:text-rose-400" : "text-emerald-700 dark:text-emerald-400"}`}>
                           {customRunOutput.error || customRunOutput.stdout || "(Không có output)"}
                         </pre>
                       </div>
@@ -2471,11 +2742,16 @@ export default function ExamWorkspacePage() {
 
             <div className="space-y-2 text-xs">
               {examData.problems.map((prob, idx) => {
-                const isAnswered = (codes[prob.id] ?? "").trim().length > 30;
+                const isAnswered = isProblemAnswered(prob);
+                const subInfo = submittedProblems[prob.id];
                 return (
                   <div key={prob.id} className="flex items-center justify-between rounded-md bg-slate-50 p-3 border border-slate-300 dark:bg-[#221e27] dark:border-white/10">
                     <span className="font-semibold text-[#2A282D] dark:text-white">Câu {idx + 1}: {prob.title}</span>
-                    {isAnswered ? (
+                    {subInfo ? (
+                      <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2 size={13} /> Đã nộp riêng ({subInfo.scoreText || `lần ${subInfo.attempt}`})
+                      </span>
+                    ) : isAnswered ? (
                       <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
                         <CheckCircle2 size={13} /> Đã có bài làm
                       </span>

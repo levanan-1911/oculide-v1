@@ -273,6 +273,7 @@ export default function InstructorClassManagerView() {
   const [newStudentId, setNewStudentId] = useState('');
   const [newStudentName, setNewStudentName] = useState('');
   const [newStudentEmail, setNewStudentEmail] = useState('');
+  const [addStudentError, setAddStudentError] = useState<string | null>(null);
 
   // Modal xác nhận xóa sinh viên khỏi lớp
   const [deletingStudent, setDeletingStudent] = useState<StudentRow | null>(null);
@@ -373,6 +374,7 @@ export default function InstructorClassManagerView() {
     e.preventDefault();
     if (!newStudentId.trim() || !newStudentName.trim() || !currentClass) return;
 
+    setAddStudentError(null);
     setIsSubmittingStudent(true);
     try {
       await fetchWithAuth(`/api/v1/classes/${encodeURIComponent(currentClass.id)}/students`, {
@@ -409,10 +411,13 @@ export default function InstructorClassManagerView() {
       setNewStudentId('');
       setNewStudentName('');
       setNewStudentEmail('');
+      setAddStudentError(null);
       setSystemStudentSuggestions([]);
       setIsAddStudentOpen(false);
     } catch (err: any) {
-      showToast(err.message || 'Không thể thêm sinh viên vào lớp');
+      const msg = err.message || 'Không thể thêm sinh viên vào lớp';
+      setAddStudentError(msg);
+      showToast(msg);
     } finally {
       setIsSubmittingStudent(false);
     }
@@ -1154,22 +1159,35 @@ export default function InstructorClassManagerView() {
 
               <div>
                 <label className="font-mono text-[11px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
-                  Email sinh viên (Tùy chọn)
+                  Email sinh viên (Bắt buộc nếu là SV mới)
                 </label>
                 <input
                   type="email"
                   placeholder="VD: 29211200333@dtu.edu.vn"
                   value={newStudentEmail}
-                  onChange={(e) => setNewStudentEmail(e.target.value)}
+                  onChange={(e) => {
+                    setNewStudentEmail(e.target.value);
+                    if (addStudentError) setAddStudentError(null);
+                  }}
                   className="h-9 w-full rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-950 px-3 text-xs text-slate-800 dark:text-slate-200 outline-none transition focus:border-slate-600"
                 />
               </div>
+
+              {addStudentError && (
+                <div
+                  role="alert"
+                  className="rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-500/40 dark:bg-red-950/40 dark:text-red-300"
+                >
+                  {addStudentError}
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-300 dark:border-white/10">
                 <button
                   type="button"
                   onClick={() => {
                     setIsAddStudentOpen(false);
+                    setAddStudentError(null);
                     setSystemStudentSuggestions([]);
                   }}
                   className="inline-flex h-9 items-center rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-white/[0.04] px-4 text-xs font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/[0.06] cursor-pointer"

@@ -175,13 +175,18 @@ export function useLiveKitRoom({
           participant: RemoteParticipant
         ) => {
           if (track.kind === Track.Kind.Video) {
-            const isScreen = publication.source === Track.Source.ScreenShare || track.source === Track.Source.ScreenShare;
+            const isScreen =
+              publication.source === Track.Source.ScreenShare ||
+              track.source === Track.Source.ScreenShare ||
+              String(publication.trackName || '').toLowerCase().includes('screen');
             const remoteVidTrack = track as RemoteVideoTrack;
 
-            setRemoteTracks((prev) => ({
-              ...prev,
-              [participant.identity]: remoteVidTrack,
-            }));
+            if (!isScreen) {
+              setRemoteTracks((prev) => ({
+                ...prev,
+                [participant.identity]: remoteVidTrack,
+              }));
+            }
 
             setParticipantTracks((prev) => {
               const current = prev[participant.identity] || {};
@@ -203,18 +208,32 @@ export function useLiveKitRoom({
           participant: RemoteParticipant
         ) => {
           if (track.kind === Track.Kind.Video) {
-            const isScreen = publication.source === Track.Source.ScreenShare || track.source === Track.Source.ScreenShare;
+            const isScreen =
+              publication.source === Track.Source.ScreenShare ||
+              track.source === Track.Source.ScreenShare ||
+              String(publication.trackName || '').toLowerCase().includes('screen');
+            if (!isScreen) {
+              setRemoteTracks((prev) => {
+                if (!(participant.identity in prev)) return prev;
+                const next = { ...prev };
+                delete next[participant.identity];
+                return next;
+              });
+            }
             setParticipantTracks((prev) => {
               const current = prev[participant.identity] || {};
-              const nextParticipant = {
+              const nextParticipant: ParticipantTracks = {
                 ...current,
                 camera: !isScreen ? undefined : current.camera,
                 screen: isScreen ? undefined : current.screen,
               };
-              return {
-                ...prev,
-                [participant.identity]: nextParticipant,
-              };
+              const next = { ...prev };
+              if (!nextParticipant.camera && !nextParticipant.screen) {
+                delete next[participant.identity];
+              } else {
+                next[participant.identity] = nextParticipant;
+              }
+              return next;
             });
           }
         };
@@ -318,8 +337,8 @@ export function useLiveKitRoom({
                   pTrackObj.screen = vidTrack;
                 } else {
                   pTrackObj.camera = vidTrack;
+                  initialMap[participant.identity] = vidTrack;
                 }
-                initialMap[participant.identity] = vidTrack;
               }
             });
             if (pTrackObj.camera || pTrackObj.screen) {

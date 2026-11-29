@@ -760,6 +760,16 @@ def enroll_student_to_class(
                 if not email or not email.strip() or "@" not in email:
                     raise ValueError(f"Thiếu địa chỉ email hợp lệ cho sinh viên '{student_name}' ({mssv}). Hệ thống không thể tự sinh email.")
                 student_email = email.strip().lower()
+                cursor.execute(
+                    "SELECT username, identifier_code FROM Users WHERE LOWER(email) = ?",
+                    (student_email,),
+                )
+                dup_email = cursor.fetchone()
+                if dup_email:
+                    raise ValueError(
+                        f"Email '{student_email}' đã thuộc về tài khoản '{dup_email[0]}' (mã {dup_email[1] or 'N/A'}). "
+                        "Vui lòng nhập email khác hoặc chọn đúng MSSV của sinh viên đó."
+                    )
                 from core.security import get_password_hash
                 default_pwd_hash = get_password_hash(f"{mssv}@123")
                 cursor.execute("""

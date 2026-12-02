@@ -1,5 +1,6 @@
 """Phase 1 tests: remaining 9_AI_Proctoring_Risk, 13_UT_AI_Vision, and 10_Sandbox_Infra_Domain cases."""
 import base64
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -190,6 +191,13 @@ def test_tc_ai_021_022_023_026_detector_fallbacks_finger_cover_and_snapshot_save
 
 
 # ─── 10_Sandbox_Infra_Domain & 14_UT_Security_Boundary (Docker Sandbox) ──────
+_SKIP_SANDBOX_CI = pytest.mark.skipif(
+    os.getenv("CI", "").lower() == "true" or not DockerSandboxService().docker_available,
+    reason="Requires local Docker daemon with pre-pulled sandbox images (skipped on lightweight CI runner)",
+)
+
+
+@_SKIP_SANDBOX_CI
 def test_tc_sbx_001_004_java_ac_and_ce():
     svc = DockerSandboxService()
     java_ok = (
@@ -211,6 +219,7 @@ def test_tc_sbx_001_004_java_ac_and_ce():
     assert res_ce["status"] == "CE", f"Expected Java CE, got {res_ce}"
 
 
+@_SKIP_SANDBOX_CI
 def test_tc_sbx_002_005_ut_sec_009_018_sandbox_isolation_and_limits():
     svc = DockerSandboxService()
 
@@ -231,6 +240,7 @@ def test_tc_sbx_002_005_ut_sec_009_018_sandbox_isolation_and_limits():
     assert res_flood["status"] == "TLE"
 
 
+@_SKIP_SANDBOX_CI
 def test_tc_sbx_007_ten_concurrent_sandbox_runs():
     svc = DockerSandboxService()
 

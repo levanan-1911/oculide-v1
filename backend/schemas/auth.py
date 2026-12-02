@@ -4,10 +4,10 @@ from datetime import datetime
 
 class UserRegisterRequest(BaseModel):
     username: Optional[str] = Field(None, min_length=3, max_length=50)
-    password: str = Field(..., min_length=6)
+    password: str = Field(..., min_length=8, max_length=128)
     email: EmailStr
     full_name: str = Field(..., min_length=2, max_length=100)
-    role: str = Field(..., pattern="^(instructor|student)$")
+    role: str = Field(default="student", pattern="^student$")
     student_id: Optional[str] = Field(None, max_length=50)
     department: Optional[str] = None
     lop_sinh_hoat: Optional[str] = None

@@ -8,10 +8,10 @@ services:
     environment:
       TZ: "Asia/Ho_Chi_Minh"
       ACCEPT_EULA: "Y"
-      SA_PASSWORD: "${MSSQL_SA_PASSWORD:-YourStrong@Passw0rd}"
+      SA_PASSWORD: "${MSSQL_SA_PASSWORD:?MSSQL_SA_PASSWORD is required}"
       MSSQL_MEMORY_LIMIT_MB: 512
     ports:
-      - "1433:1433"
+      - "127.0.0.1:1433:1433"
     volumes:
       - sqlserver_data:/var/opt/mssql
       - ./backend/backups:/var/opt/mssql/backups
@@ -34,7 +34,7 @@ services:
           "-U",
           "sa",
           "-P",
-          "${MSSQL_SA_PASSWORD:-YourStrong@Passw0rd}",
+          "${MSSQL_SA_PASSWORD:?MSSQL_SA_PASSWORD is required}",
           "-No",
           "-Q",
           "SELECT 1"
@@ -49,17 +49,20 @@ services:
     image: redis:7-alpine
     container_name: exam-redis
     restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     networks:
       - exam-network
     healthcheck:
-      test: [ "CMD", "redis-cli", "ping" ]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 3
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
 
   # ─── Backend API ──────────────────────────────────────────────────────────────
   backend:
@@ -69,28 +72,30 @@ services:
     container_name: exam-backend
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       TZ: "Asia/Ho_Chi_Minh"
+      DEBUG: "${DEBUG:-False}"
       DATABASE_SERVER: sqlserver
       DATABASE_NAME: ExamSystem
-      DATABASE_USERNAME: sa
-      DATABASE_PASSWORD: "${MSSQL_SA_PASSWORD:-YourStrong@Passw0rd}"
+      DATABASE_USERNAME: "${DATABASE_USERNAME:-sa}"
+      DATABASE_PASSWORD: "${MSSQL_SA_PASSWORD:?MSSQL_SA_PASSWORD is required}"
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      LIVEKIT_URL: wss://oculide-exam-4eu7af2s.livekit.cloud
-      LIVEKIT_API_KEY: APIYsZcXomYALVS
-      LIVEKIT_API_SECRET: H1lgQ7E9lv8f7G5g7DaaAD70Svg4qn7JvEPmFWjXcqV
-      JWT_SECRET_KEY: "${JWT_SECRET_KEY:-oculide-secret-key-change-in-production-2026}"
-      DOCKER_HOST: "unix:///var/run/docker.sock"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      LIVEKIT_URL: "${LIVEKIT_URL:?LIVEKIT_URL is required}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}"
+      ALLOW_UNSAFE_LOCAL_SUBPROCESS: "False"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000,http://localhost:3001,https://oculide.id.vn,https://api.oculide.id.vn}"
       FRONTEND_URL: "${FRONTEND_URL:-https://oculide.id.vn}"
       SMTP_HOST: "${SMTP_HOST:-smtp.gmail.com}"
       SMTP_PORT: "${SMTP_PORT:-587}"
-      SMTP_USER: "${SMTP_USER:-oculide.system@gmail.com}"
-      SMTP_PASSWORD: "${SMTP_PASSWORD:-zrljvmnyvrkxsjlc}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
       SMTP_FROM_NAME: "${SMTP_FROM_NAME:-Hệ thống Khảo thí Oculide}"
-      SMTP_FROM_EMAIL: "${SMTP_FROM_EMAIL:-oculide.system@gmail.com}"
+      SMTP_FROM_EMAIL: "${SMTP_FROM_EMAIL:-}"
       SMTP_TLS: "${SMTP_TLS:-True}"
       UPLOADS_DIR: "/data/uploads"
       SQLSERVER_BACKUP_DIR: "/var/opt/mssql/backups"
@@ -101,7 +106,6 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app
-      - /var/run/docker.sock:/var/run/docker.sock
       - oculide_uploads:/data/uploads
     networks:
       - exam-network
@@ -122,15 +126,21 @@ services:
     command: celery -A celery_app worker -B -Q grading,maintenance,default --loglevel=info --concurrency=2 --max-memory-per-child=300000 --max-tasks-per-child=500
     environment:
       TZ: "Asia/Ho_Chi_Minh"
+      DEBUG: "${DEBUG:-False}"
       DATABASE_SERVER: sqlserver
       DATABASE_NAME: ExamSystem
-      DATABASE_USERNAME: sa
-      DATABASE_PASSWORD: "${MSSQL_SA_PASSWORD:-YourStrong@Passw0rd}"
+      DATABASE_USERNAME: "${DATABASE_USERNAME:-sa}"
+      DATABASE_PASSWORD: "${MSSQL_SA_PASSWORD:?MSSQL_SA_PASSWORD is required}"
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
       SANDBOX_MEM_LIMIT: "128m"
       SANDBOX_TIME_LIMIT_S: "10"
       SANDBOX_NANO_CPUS: "500000000"
+      ALLOW_UNSAFE_LOCAL_SUBPROCESS: "False"
       DOCKER_HOST: "unix:///var/run/docker.sock"
     depends_on:
       sqlserver:
@@ -140,6 +150,8 @@ services:
     volumes:
       - ./backend:/app
       - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "0"
     networks:
       - exam-network
 
@@ -153,12 +165,17 @@ services:
     command: celery -A celery_app worker -Q proctoring --loglevel=info --concurrency=2 --max-memory-per-child=1200000 --max-tasks-per-child=200
     environment:
       TZ: "Asia/Ho_Chi_Minh"
+      DEBUG: "${DEBUG:-False}"
       DATABASE_SERVER: sqlserver
       DATABASE_NAME: ExamSystem
-      DATABASE_USERNAME: sa
-      DATABASE_PASSWORD: "${MSSQL_SA_PASSWORD:-YourStrong@Passw0rd}"
+      DATABASE_USERNAME: "${DATABASE_USERNAME:-sa}"
+      DATABASE_PASSWORD: "${MSSQL_SA_PASSWORD:?MSSQL_SA_PASSWORD is required}"
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
       UPLOADS_DIR: "/data/uploads"
       SQLSERVER_BACKUP_DIR: "/var/opt/mssql/backups"
     depends_on:

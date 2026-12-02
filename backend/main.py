@@ -1,16 +1,17 @@
 import os
+import re
 import asyncio
 import inspect
 import json
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, FileResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 try:
     import redis.asyncio as redis_async
@@ -67,9 +68,6 @@ async def lifespan(app: FastAPI):
                                     room_id = data.get("room_id")
                                     if room_id:
                                         await manager.broadcast_json(int(room_id), data)
-                                    elif data.get("type") == "livekit_stream_event":
-                                        for r_id in list(manager.active_connections.keys()):
-                                            await manager.broadcast_json(r_id, data)
                                 except (json.JSONDecodeError, Exception):
                                     pass
                     except asyncio.CancelledError:
@@ -195,12 +193,14 @@ async def lifespan(app: FastAPI):
             pass
 
 
+_expose_docs = bool(settings.DEBUG or os.getenv("PYTEST_CURRENT_TEST"))
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     description="Backend Core API cho hệ thống Oculide v1 (IEEE 830 Specification)",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if _expose_docs else None,
+    redoc_url="/redoc" if _expose_docs else None,
+    openapi_url="/openapi.json" if _expose_docs else None,
     lifespan=lifespan
 )
 
@@ -226,11 +226,11 @@ async def request_context_middleware(request: Request, call_next):
     finally:
         reset_request_context(tokens)
 
-# CORS Middleware
+# CORS Middleware (chỉ cho phép *.devtunnels.ms trong môi trường DEBUG cục bộ)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_cors_origins(),
-    allow_origin_regex=r"^https://.*\.devtunnels\.ms$",
+    allow_origin_regex=r"^https://.*\.devtunnels\.ms$" if settings.DEBUG else None,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Session-Id", "X-Client-Public-IP"],
@@ -410,13 +410,68 @@ app.include_router(users.router, prefix="/api/users", tags=["Users (Legacy)"], i
 app.include_router(templates.router, prefix="/api/templates", tags=["Question Templates (Legacy)"], include_in_schema=False)
 app.include_router(notifications.router, prefix="/api/notifications", tags=["Notifications (Legacy)"], include_in_schema=False)
 
-# Cấu hình Mount phục vụ ảnh tĩnh Webcam Snapshots (ưu tiên UPLOADS_DIR bên ngoài source code)
+# Phục vụ ảnh Webcam Snapshots có xác thực JWT (Header hoặc Cookie) & kiểm tra phân quyền (chống lộ PII)
 uploads_dir = os.getenv("UPLOADS_DIR") or os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(os.path.join(uploads_dir, "snapshots"), exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=uploads_dir), name="uploads")
+_SNAPSHOT_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$")
+_SNAPSHOT_META_RE = re.compile(r"^(?:snap|vio)_s(\d+)_u(\d+)_")
 
 
-# WebSocket Endpoint Real-time (Được bảo vệ bằng JWT Authentication & RBAC)
+@app.get("/uploads/snapshots/{filename}", include_in_schema=False)
+async def serve_protected_snapshot(filename: str, request: Request):
+    """Phục vụ ảnh bằng chứng webcam có xác thực và phân quyền chặt chẽ."""
+    from core.permissions import get_current_user, verify_room_access
+    from database.session_db import get_session_by_id
+
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or not _SNAPSHOT_FILENAME_RE.match(safe_name):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tên tệp không hợp lệ")
+
+    auth_header = request.headers.get("authorization") or ""
+    raw_token = ""
+    if auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+    if not raw_token:
+        raw_token = (request.cookies.get("oculide_token") or "").strip()
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Yêu cầu xác thực để xem ảnh giám sát")
+
+    current_user = await get_current_user(token=raw_token)
+    role = (current_user.get("role") or "").lower()
+    uid = int(current_user["user_id"])
+
+    if role != "admin":
+        match = _SNAPSHOT_META_RE.match(safe_name)
+        if not match:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập ảnh này")
+        sess_id = int(match.group(1))
+        owner_student_id = int(match.group(2))
+        if role == "student":
+            if owner_student_id != uid:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem ảnh giám sát của sinh viên khác")
+        elif role == "instructor":
+            sess = await run_in_threadpool(get_session_by_id, sess_id)
+            if not sess or not sess.get("room_id"):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem ảnh giám sát này")
+            await run_in_threadpool(verify_room_access, int(sess["room_id"]), current_user)
+        else:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập")
+
+    snapshots_root = os.path.realpath(os.path.join(uploads_dir, "snapshots"))
+    target_path = os.path.realpath(os.path.join(snapshots_root, safe_name))
+    if not target_path.startswith(snapshots_root + os.sep) or not os.path.isfile(target_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy ảnh giám sát")
+
+    return FileResponse(
+        path=target_path,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
+# WebSocket Endpoint Real-time (Được bảo vệ bằng JWT Access Token, DB Active Check, Session Check & RBAC)
 @app.websocket("/ws/{room_id}/{user_id}")
 async def websocket_endpoint(
     websocket: WebSocket,
@@ -424,42 +479,70 @@ async def websocket_endpoint(
     user_id: str,
     token: str = None
 ):
-    # 1. Xác thực JWT Token bắt buộc
+    from core.permissions import _fetch_auth_user_by_id, verify_room_access
+    from services.session_manager import SessionManager
+
+    # 1. Xác thực JWT Access Token bắt buộc (hỗ trợ header Authorization, cookie hoặc query param)
     if not token:
-        # Hỗ trợ lấy token từ query params nếu chưa parse tự động
-        token = websocket.query_params.get("token")
-        
+        auth_hdr = websocket.headers.get("authorization") or ""
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+    if not token:
+        token = websocket.cookies.get("oculide_token") or websocket.query_params.get("token")
+
     if not token:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Yêu cầu cung cấp JWT token xác thực")
         return
-        
+
     payload = decode_access_token(token)
-    if not payload:
+    if not payload or payload.get("token_type") == "refresh" or not payload.get("role"):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token không hợp lệ hoặc đã hết hạn")
         return
-        
-    token_user_id = str(payload.get("user_id") or payload.get("sub"))
-    token_role = payload.get("role")
-    
-    # 2. Ngăn chặn giả mạo Giám thị (Proctor Impersonation)
+
+    raw_uid = payload.get("user_id") or payload.get("sub")
+    try:
+        uid = int(raw_uid)
+    except (TypeError, ValueError):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token không hợp lệ")
+        return
+
+    if SessionManager.is_jti_revoked(payload.get("jti")) or SessionManager.is_token_issued_before_revocation(uid, payload.get("iat")):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Phiên đăng nhập đã bị thu hồi")
+        return
+    token_sid = payload.get("sessionId")
+    if token_sid and not SessionManager.is_session_valid(uid, str(token_sid)):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Phiên đăng nhập đã kết thúc")
+        return
+
+    db_user = await run_in_threadpool(_fetch_auth_user_by_id, uid)
+    if not db_user or not db_user.get("is_active", True):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Tài khoản không tồn tại hoặc đã bị khóa")
+        return
+
+    token_user_id = str(db_user["user_id"])
+    token_role = (db_user.get("role") or "").lower()
+
+    # 2. Ngăn chặn giả mạo Giám thị (Proctor Impersonation) — hỗ trợ cả RoomProctors
     if user_id.startswith("proctor_"):
         if token_role not in ("instructor", "admin"):
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Chỉ Giảng viên/Admin mới được dùng định danh proctor")
             return
-        room = get_room_by_id(room_id)
-        if not room:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Phòng thi không tồn tại")
-            return
-        if token_role != "admin" and room["instructor_id"] != int(token_user_id):
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Bạn không phải giám thị phụ trách phòng này")
+        try:
+            await run_in_threadpool(verify_room_access, room_id, db_user)
+        except HTTPException as exc:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason=str(exc.detail))
             return
     else:
         # 3. Ngăn chặn giả mạo sinh viên khác (ID Spoofing)
         if user_id != token_user_id:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="user_id không khớp với token xác thực")
             return
-        # Kiểm tra ghi danh trong phòng hoặc thuộc lớp của phòng
-        if not is_student_enrolled(room_id, int(token_user_id)) and not is_student_in_class(room_id, int(token_user_id)):
+        room = get_room_by_id(room_id)
+        if not room:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Phòng thi không tồn tại")
+            return
+        class_id = room.get("class_id")
+        if not is_student_enrolled(room_id, uid) and not (class_id is not None and is_student_in_class(class_id, uid)):
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Sinh viên chưa ghi danh vào phòng thi này")
             return
 
@@ -575,9 +658,16 @@ async def websocket_endpoint(
                     else:
                         await manager.broadcast_json(room_id, chat_msg)
                 else:
-                    await manager.broadcast_json(room_id, message)
+                    # Allow-list chặt chẽ: Từ chối mọi loại sự kiện lạ để chống giả mạo sự kiện hệ thống (ROOM_ENDED, student_unlocked, ...)
+                    await websocket.send_text(json.dumps({
+                        "type": "error",
+                        "message": "Loại thông điệp WebSocket không được phép"
+                    }))
             except json.JSONDecodeError:
-                await manager.broadcast(room_id, f"User {user_id}: {raw_data}")
+                await websocket.send_text(json.dumps({
+                    "type": "error",
+                    "message": "Định dạng thông điệp WebSocket không hợp lệ"
+                }))
     except WebSocketDisconnect:
         manager.disconnect(websocket, room_id, user_id)
         if not user_id.startswith("proctor_"):

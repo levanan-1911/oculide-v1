@@ -52,6 +52,22 @@ def _run_in_docker_sandbox(
         "execution_ms": int(res.get("execution_ms", 0))
     }
 
+@celery_app.task(name="tasks.grading_tasks.run_custom_code", time_limit=20, soft_time_limit=15)
+def run_custom_code_task(
+    code: str,
+    language: str,
+    stdin_data: str = "",
+    time_limit: int = 10
+) -> Dict[str, Any]:
+    """Chạy thử mã nguồn không lưu điểm trong worker chấm bài tách biệt khỏi API backend."""
+    return _run_in_docker_sandbox(
+        code=code,
+        language=language,
+        stdin_data=stdin_data,
+        time_limit=time_limit,
+    )
+
+
 @celery_app.task(name="tasks.grading_tasks.grade_submission", bind=True, max_retries=2)
 def grade_submission(
     self,
@@ -87,7 +103,7 @@ def grade_submission(
     test_cases = question.get("test_cases", [])
     q_max_points = float(question.get("max_points") or 10.0)
     allocated_points = allocate_test_case_points(test_cases, q_max_points)
-    time_limit_ms = question.get("time_limit_minutes") or 2000
+    time_limit_ms = question.get("time_limit_ms") or 2000
     time_limit_per_tc = max(1, min(int(time_limit_ms / 1000) + 1, settings.SANDBOX_TIME_LIMIT_S))
     mem_limit_mb = question.get("memory_limit_mb") or 128
 

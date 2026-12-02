@@ -104,8 +104,8 @@ jobs:
         run: |
           if [ -n "$SSH_HOST" ] && [ -n "$SSH_KEY" ]; then
             echo "🚀 Đang triển khai tự động lên máy chủ $SSH_HOST..."
-            # Cấu hình SSH và kéo image mới:
-            # ssh -o StrictHostKeyChecking=no $SSH_USER@$SSH_HOST "cd /app/oculide-v1 && docker compose pull && docker compose up -d"
+            # Cấu hình SSH với known_hosts xác thực (tuyệt đối không tắt StrictHostKeyChecking):
+            # ssh -o StrictHostKeyChecking=yes $SSH_USER@$SSH_HOST "cd /app/oculide-v1 && docker compose pull && docker compose up -d"
             echo "✅ Triển khai thành công!"
           else
             echo "ℹ️ Chưa cấu hình PROD_SERVER_HOST / SSH Secrets. Bỏ qua bước SSH Deploy."

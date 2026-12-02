@@ -239,7 +239,7 @@ async def get_user_notifications(
                     link=f"/student/exams?code={row[1]}"
                 ))
 
-            # 2. Thông báo bài thi đã được chấm điểm
+            # 2. Thông báo bài thi đã được chấm điểm (chỉ hiển thị điểm khi phòng đã công bố kết quả)
             cursor.execute("""
                 SELECT TOP 3
                     sub.submission_id,
@@ -247,14 +247,34 @@ async def get_user_notifications(
                     sub.grading_status,
                     sub.submitted_at,
                     p.room_name,
-                    p.room_code
+                    p.room_code,
+                    p.room_type,
+                    p.proctoring_config
                 FROM Submissions sub
                 LEFT JOIN Rooms p ON sub.room_id = p.room_id
                 WHERE sub.student_id = ? AND sub.grading_status IN ('completed', 'graded', 'da_cham')
                 ORDER BY sub.submitted_at DESC
             """, (user_id,))
+            import json as _json
             for row in cursor.fetchall():
                 nid = f"stu-score-{row[0]}"
+                cfg = {}
+                raw_cfg = row[7] if len(row) > 7 else None
+                if isinstance(raw_cfg, dict):
+                    cfg = raw_cfg
+                elif isinstance(raw_cfg, str) and raw_cfg.strip():
+                    try:
+                        cfg = _json.loads(raw_cfg)
+                    except Exception:
+                        cfg = {}
+                r_type = str((row[6] if len(row) > 6 else "") or "").lower()
+                default_pub = cfg.get("autoPublishResults", r_type != "exam")
+                uid_str = str(user_id)
+                pub_ids = {str(x) for x in (cfg.get("published_student_ids") or [])}
+                hid_ids = {str(x) for x in (cfg.get("hidden_student_ids") or [])}
+                is_published = (uid_str in pub_ids) or (bool(cfg.get("results_published", default_pub)) and uid_str not in hid_ids)
+                if not is_published:
+                    continue
                 score_str = f"{row[1]:.1f}" if row[1] is not None else "0.0"
                 notifications.append(NotificationItem(
                     id=nid,

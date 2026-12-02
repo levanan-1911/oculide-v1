@@ -2,7 +2,13 @@ from fastapi import APIRouter, HTTPException, Depends, status, Request
 from typing import Optional, List, Dict, Any
 
 from schemas.session import SessionCreateRequest, SessionStatusUpdate, SessionResponse
-from core.permissions import get_current_user, instructor_or_admin_required, verify_room_access
+from core.permissions import (
+    get_current_user,
+    instructor_or_admin_required,
+    verify_room_access,
+    verify_student_room_access,
+    verify_instructor_student_access,
+)
 from database.session_db import (
     create_session, get_session_by_id, get_sessions_by_room,
     get_sessions_by_student, update_session_status, end_session
@@ -26,14 +32,6 @@ async def start_session(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
     if not room["is_active"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phòng thi đã bị đóng")
-        
-    now = datetime.now()
-    # Kiểm tra khung giờ thi hợp lệ nếu là phòng thi (exam)
-    if room.get("room_type") == "exam":
-        if room.get("start_time") and now < room["start_time"]:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phòng thi chưa đến giờ bắt đầu")
-        if room.get("end_time") and now > room["end_time"]:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phòng thi đã hết giờ làm bài")
 
     # 1. Chống spam sinh session rác: Nếu đã có phiên đang làm hoặc bị khóa, tiếp tục phiên hiện có
     existing_sessions = get_sessions_by_student(current_user["user_id"], room_id=session_data.room_id, active_only=False)
@@ -42,8 +40,20 @@ async def start_session(
         if s_status in ("active", "dang_lam", "late", "locked", "bi_khoa", "disqualified", "kicked"):
             return s
 
+    # Kiểm tra sinh viên đã ghi danh vào lớp/phòng (và đã vào phòng qua /join nếu có passcode)
+    if current_user.get("role") == "student":
+        verify_student_room_access(room, current_user, require_started=False, require_active_session=False)
+
+    now = datetime.now()
+    # Kiểm tra khung giờ thi hợp lệ nếu là phòng thi (exam)
+    if room.get("room_type") == "exam":
+        if room.get("start_time") and now < room["start_time"]:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phòng thi chưa đến giờ bắt đầu")
+        if room.get("end_time") and now > room["end_time"]:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phòng thi đã hết giờ làm bài")
+
     # 2. Kiểm soát giới hạn số lần làm bài (max_attempts)
-    past_sessions = get_sessions_by_student(current_user["user_id"], room_id=session_data.room_id, active_only=False)
+    past_sessions = existing_sessions
     max_attempts = room.get("max_attempts") or 1
     if len(past_sessions) >= max_attempts:
         raise HTTPException(
@@ -82,9 +92,15 @@ async def list_student_sessions(
     active_only: bool = False,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Lấy lịch sử các phiên thi của sinh viên (Chống IDOR: sinh viên chỉ xem được của chính mình)"""
-    if current_user["role"] == "student" and student_id != current_user["user_id"]:
+    """Lấy lịch sử các phiên thi của sinh viên (Chống IDOR)"""
+    role = (current_user.get("role") or "").lower()
+    if role == "student" and student_id != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem phiên của sinh viên khác")
+    if role == "instructor":
+        if room_id is not None:
+            verify_room_access(room_id, current_user)
+        else:
+            verify_instructor_student_access(student_id, current_user)
     return get_sessions_by_student(student_id, room_id=room_id, active_only=active_only)
 
 @router.get("/{session_id}", response_model=SessionResponse)
@@ -96,8 +112,11 @@ async def get_session_details(
     sess = get_session_by_id(session_id)
     if not sess:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
-    if current_user["role"] == "student" and sess["student_id"] != current_user["user_id"]:
+    role = (current_user.get("role") or "").lower()
+    if role == "student" and sess["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập phiên thi của người khác")
+    if role == "instructor":
+        verify_room_access(int(sess["room_id"]), current_user)
     return sess
 
 @router.patch("/{session_id}/status")
@@ -106,12 +125,32 @@ async def change_session_status(
     status_update: SessionStatusUpdate,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Cập nhật trạng thái phiên thi (active, completed, terminated, abandoned)"""
+    """Cập nhật trạng thái phiên thi (chặn sinh viên tự mở khóa phiên bị locked/disqualified/kicked)"""
     sess = get_session_by_id(session_id)
     if not sess:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
-    if current_user["role"] == "student" and sess["student_id"] != current_user["user_id"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền can thiệp phiên thi này")
+
+    role = (current_user.get("role") or "").lower()
+    curr_status = str(sess.get("status") or "").lower()
+    target_status = str(status_update.status or "").lower()
+
+    if role == "student":
+        if sess["student_id"] != current_user["user_id"]:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền can thiệp phiên thi này")
+        # Sinh viên chỉ được chuyển 1 chiều từ phiên đang hoạt động sang locked/completed/abandoned (tuyệt đối không tự mở khóa)
+        if curr_status in ("locked", "bi_khoa", "disqualified", "kicked", "terminated", "completed", "da_nop"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Phiên thi đã bị khóa hoặc kết thúc; chỉ Giảng viên/Admin mới có quyền thay đổi trạng thái"
+            )
+        if target_status not in ("locked", "completed", "abandoned"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Sinh viên không có quyền đặt trạng thái phiên thi này"
+            )
+    elif role == "instructor":
+        verify_room_access(int(sess["room_id"]), current_user)
+
     update_session_status(session_id, status_update.status)
     return {"message": f"Đã cập nhật trạng thái phiên thành '{status_update.status}'"}
 
@@ -124,8 +163,11 @@ async def finish_session(
     sess = get_session_by_id(session_id)
     if not sess:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
-    if current_user["role"] == "student" and sess["student_id"] != current_user["user_id"]:
+    role = (current_user.get("role") or "").lower()
+    if role == "student" and sess["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền kết thúc phiên thi của người khác")
+    if role == "instructor":
+        verify_room_access(int(sess["room_id"]), current_user)
     end_session(session_id)
     return {"message": "Phiên thi đã kết thúc thành công"}
 

@@ -106,11 +106,12 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
         const localUser = JSON.parse(rawUser);
         let effectiveRole = (localUser.role || '').toLowerCase();
 
+        const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
         // Mở khóa giao diện ngay nếu localStorage đã có role hợp lệ (tránh spinner chặn mỗi lần chuyển trang),
         // sau đó vẫn đối chiếu /auth/me chạy nền để thu hồi/chuyển hướng nếu phiên hoặc quyền thay đổi.
         if (effectiveRole && allowedRoles.includes(effectiveRole as any)) {
-          document.cookie = `oculide_token=${token}; path=/; SameSite=Lax`;
-          document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax`;
+          document.cookie = `oculide_token=${token}; path=/; SameSite=Lax${secureAttr}`;
+          document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax${secureAttr}`;
           localStorage.setItem('oculide_last_activity', Date.now().toString());
           setIsAuthorized(true);
         }
@@ -142,16 +143,18 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
 
         if (cancelled) return;
 
+        const syncSecureAttr = typeof window !== 'undefined' && window.location.protocol === 'https:' ? '; Secure' : '';
+
         // 2. Kiểm tra quyền hạn theo vai trò mới nhất từ Backend
         if (!effectiveRole || !allowedRoles.includes(effectiveRole as any)) {
-          document.cookie = `oculide_role=${effectiveRole || ''}; path=/; SameSite=Lax`;
+          document.cookie = `oculide_role=${effectiveRole || ''}; path=/; SameSite=Lax${syncSecureAttr}`;
           redirectByRole(effectiveRole);
           return;
         }
 
         // Đảm bảo session cookie luôn đồng bộ với localStorage (tự xóa khi đóng trình duyệt)
-        document.cookie = `oculide_token=${token}; path=/; SameSite=Lax`;
-        document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax`;
+        document.cookie = `oculide_token=${token}; path=/; SameSite=Lax${syncSecureAttr}`;
+        document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax${syncSecureAttr}`;
 
         // Cập nhật timestamp hoạt động ban đầu
         localStorage.setItem('oculide_last_activity', Date.now().toString());

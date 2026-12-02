@@ -25,7 +25,7 @@ echo [OK] Docker Desktop dang hoat dong tot.
 
 :: 2. Nap bien moi truong tu backend\.env (dong bo MSSQL_SA_PASSWORD, JWT, CORS) & khoi dong Container Production
 echo.
-echo [*] 2/3. Dang dong bo cau hinh & khoi dong Docker (Database, Redis, Backend, Workers, Frontend Production)...
+echo [*] 2/3. Dang dong bo cau hinh ^& khoi dong Docker (Database, Redis, Backend, Workers, Frontend Production)...
 set "DOCKER_BUILDKIT=1"
 set "COMPOSE_DOCKER_CLI_BUILD=1"
 

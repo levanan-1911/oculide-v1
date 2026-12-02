@@ -31,6 +31,16 @@ function escapeXml(unsafe: any): string {
     .replace(/'/g, '&apos;');
 }
 
+function sanitizeFormulaCell(value: any): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  const trimmedStart = str.replace(/^ +/, '');
+  if (str && (/^[=+\-@\t\r]/.test(str) || /^[=+\-@\t\r]/.test(trimmedStart))) {
+    return `'${str}`;
+  }
+  return str;
+}
+
 export function exportStyledExcel({
   title,
   subtitle,
@@ -216,7 +226,7 @@ export function exportStyledExcel({
         : 'sDataOddLeft';
 
       const typeAttr = isNum ? 'Number' : 'String';
-      const cellVal = escapeXml(val);
+      const cellVal = isNum ? escapeXml(val) : escapeXml(sanitizeFormulaCell(val));
 
       xml += `    <Cell ss:StyleID="${styleId}"><Data ss:Type="${typeAttr}">${cellVal}</Data></Cell>\n`;
     });

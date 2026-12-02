@@ -325,6 +325,7 @@ def test_submit_and_process_support_request():
         "student_code": "SE184801"
     }
     with patch("api.support.get_room_by_id", return_value=mock_room), \
+         patch("database.enrollment_db.is_student_enrolled", return_value=True), \
          patch("api.support.create_support_request", return_value=dict(mock_req)), \
          patch("api.support.get_support_requests_by_student", return_value=[mock_req]), \
          patch("websocket.connection_manager.manager.broadcast_json"):
@@ -375,6 +376,7 @@ def test_classes_crud():
     with patch("api.classes.create_class", return_value=dict(mock_class)), \
          patch("api.classes.get_classes_by_instructor", return_value=[mock_class]), \
          patch("api.classes.get_class_by_id", return_value=mock_class), \
+         patch("database.classes_db.get_class_by_id", return_value=mock_class), \
          patch("api.classes.update_class", return_value=dict(mock_class, class_name="Lập trình C++ nâng cao")), \
          patch("api.classes.delete_class", return_value=True):
         

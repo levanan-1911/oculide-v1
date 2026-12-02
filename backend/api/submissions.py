@@ -1,12 +1,18 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Query
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from typing import Optional, List, Dict, Any
 
 from schemas.submission import (
     SubmissionCreateRequest, CodeRunRequest, CodeRunResponse,
     SubmissionResponse, GradingResultResponse, SubmissionStatusUpdateRequest
 )
-from core.permissions import get_current_user, verify_room_access
+from core.permissions import (
+    get_current_user,
+    verify_room_access,
+    verify_student_room_access,
+    verify_instructor_student_access,
+)
 from database.room_db import get_room_by_id, is_student_already_submitted
 from database.template_db import is_question_valid_for_room
 from database.question_db import get_question_by_id
@@ -48,6 +54,9 @@ async def create_submission_endpoint(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Bạn đã hoàn thành và nộp bài thi cho phòng này. Không thể nộp lại bài làm mới."
         )
+
+    # Xác minh sinh viên đã ghi danh, phòng đang mở và phiên không bị khóa/trục xuất
+    verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
         
     question = get_question_by_id(submission_data.question_id)
     if not question:
@@ -101,20 +110,50 @@ async def run_custom_code(
     run_req: CodeRunRequest,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Chạy thử nghiệm code với Custom Input trong Docker Sandbox (không lưu điểm)"""
-    try:
-        from tasks.grading_tasks import _run_in_docker_sandbox
-        result = _run_in_docker_sandbox(
-            code=run_req.code_content,
-            language=run_req.language,
-            stdin_data=run_req.custom_input,
-            time_limit=10,
+    """Chạy thử nghiệm code với Custom Input qua Celery grading worker (tách biệt Docker Sandbox)"""
+    lang = (run_req.language or "").strip().lower()
+    if lang not in ("python", "cpp", "c++", "java"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Ngôn ngữ không được hỗ trợ: {run_req.language}",
         )
+
+    def _dispatch_custom_run() -> Dict[str, Any]:
+        from celery_app import celery_app
+        from services.docker_sandbox_service import sandbox_service
+        from tasks.grading_tasks import _run_in_docker_sandbox
+
+        try:
+            async_res = celery_app.send_task(
+                "tasks.grading_tasks.run_custom_code",
+                kwargs={
+                    "code": run_req.code_content,
+                    "language": run_req.language,
+                    "stdin_data": run_req.custom_input,
+                    "time_limit": 10,
+                },
+                queue="grading",
+            )
+            return async_res.get(timeout=18)
+        except Exception as celery_err:
+            if getattr(sandbox_service, "docker_available", False):
+                return _run_in_docker_sandbox(
+                    code=run_req.code_content,
+                    language=run_req.language,
+                    stdin_data=run_req.custom_input,
+                    time_limit=10,
+                )
+            raise celery_err
+
+    try:
+        result = await run_in_threadpool(_dispatch_custom_run)
         return CodeRunResponse(
             stdout=result.get("stdout", ""),
             error=result.get("error"),
             execution_ms=result.get("execution_ms", 0)
         )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     except Exception as e:
         import logging
         logging.getLogger("oculide.sandbox").error("Docker Sandbox unavailable for custom run: %s", e)
@@ -146,6 +185,8 @@ async def get_submission(
         
     if current_user["role"] == "student" and sub["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem bài nộp của sinh viên khác")
+    if current_user["role"] == "instructor" and sub.get("room_id"):
+        verify_room_access(int(sub["room_id"]), current_user)
     return sub
 
 @router.get("/{submission_id}/results", response_model=List[GradingResultResponse])
@@ -159,6 +200,8 @@ async def get_submission_results(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bài nộp")
     if current_user["role"] == "student" and sub["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem kết quả bài nộp của người khác")
+    if current_user["role"] == "instructor" and sub.get("room_id"):
+        verify_room_access(int(sub["room_id"]), current_user)
     return get_grading_results(submission_id, include_hidden_details=(current_user["role"] != "student"))
 
 @router.get("/room/{room_id}/plagiarism")
@@ -242,6 +285,11 @@ async def get_submissions_by_student_endpoint(
     """Lấy lịch sử nộp bài của sinh viên"""
     if current_user["role"] == "student" and student_id != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem bài nộp của sinh viên khác")
+    if current_user["role"] == "instructor":
+        if room_id is not None:
+            verify_room_access(room_id, current_user)
+        else:
+            verify_instructor_student_access(student_id, current_user)
     return get_submissions_by_student(student_id, room_id=room_id, skip=skip, limit=limit)
 
 @router.get("/question/{question_id}", response_model=List[SubmissionResponse])
@@ -254,6 +302,13 @@ async def get_submissions_by_question_endpoint(
     """Giảng viên xem toàn bộ bài nộp cho một câu hỏi"""
     if current_user["role"] not in ("instructor", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Chỉ giảng viên mới được xem toàn bộ bài nộp")
+    if current_user["role"] == "instructor":
+        question = get_question_by_id(question_id)
+        if not question:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
+        if not question.get("room_id"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem bài nộp của câu hỏi thuộc ngân hàng chung")
+        verify_room_access(int(question["room_id"]), current_user)
     return get_submissions_by_question(question_id, skip=skip, limit=limit)
 
 @router.patch("/{submission_id}/status")
@@ -265,5 +320,11 @@ async def update_status_endpoint(
     """Cập nhật thủ công trạng thái bài nộp"""
     if current_user["role"] not in ("instructor", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không đủ quyền hạn")
+    if current_user["role"] == "instructor":
+        sub = get_submission_by_id(submission_id, include_hidden_details=False)
+        if not sub:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bài nộp")
+        if sub.get("room_id"):
+            verify_room_access(int(sub["room_id"]), current_user)
     update_submission_status(submission_id, status_data.status)
     return {"message": "Cập nhật trạng thái thành công"}

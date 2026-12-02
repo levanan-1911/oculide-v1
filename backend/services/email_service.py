@@ -1,6 +1,8 @@
+import html
 import os
 import smtplib
 import logging
+from urllib.parse import quote
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Optional, Dict, Any
@@ -112,14 +114,20 @@ class EmailService:
         frontend_url = getattr(settings, "FRONTEND_URL", "http://localhost:3000").rstrip("/")
         login_url = f"{frontend_url}/login"
 
+        safe_full_name = html.escape(str(full_name or ""))
+        safe_to_email = html.escape(str(to_email or ""))
+        safe_username = html.escape(str(username or ""))
+        safe_password = html.escape(str(raw_password or ""))
+        safe_id = html.escape(str(ma_dinh_danh or "")) if ma_dinh_danh else ""
+
         role_display = "Sinh viên" if role == "student" else ("Giảng viên" if role == "instructor" else "Quản trị viên")
         id_label = "Mã số sinh viên (MSSV)" if role == "student" else "Mã giảng viên (MSGV)"
         id_row = f"""
             <tr>
                 <td style="padding: 10px 14px; font-weight: bold; color: #475569; border-bottom: 1px solid #f1f5f9;">{id_label}:</td>
-                <td style="padding: 10px 14px; color: #1e293b; font-family: monospace; font-size: 14px; border-bottom: 1px solid #f1f5f9;">{ma_dinh_danh}</td>
+                <td style="padding: 10px 14px; color: #1e293b; font-family: monospace; font-size: 14px; border-bottom: 1px solid #f1f5f9;">{safe_id}</td>
             </tr>
-        """ if ma_dinh_danh else ""
+        """ if safe_id else ""
 
         subject = f"[Oculide] Thông tin tài khoản đăng nhập hệ thống khảo thí ({role_display})"
 
@@ -128,7 +136,7 @@ class EmailService:
         <html>
         <head>
             <meta charset="utf-8">
-            <title>{subject}</title>
+            <title>{html.escape(subject)}</title>
         </head>
         <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px;">
             <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
@@ -141,7 +149,7 @@ class EmailService:
                 <!-- Body Content -->
                 <div style="padding: 32px 28px;">
                     <p style="margin: 0 0 16px 0; font-size: 16px; color: #1e293b;">
-                        Kính chào <strong>{full_name}</strong>,
+                        Kính chào <strong>{safe_full_name}</strong>,
                     </p>
                     <p style="margin: 0 0 24px 0; font-size: 14px; line-height: 1.6; color: #475569;">
                         Tài khoản của bạn trên Hệ thống Khảo thí Trực tuyến Oculide đã được khởi tạo/cấp lại thành công. Dưới đây là thông tin đăng nhập của bạn:
@@ -151,16 +159,16 @@ class EmailService:
                     <table style="width: 100%; border-collapse: collapse; background-color: #f8fafc; border-radius: 8px; border: 1px solid #e2e8f0; margin-bottom: 24px;">
                         <tr>
                             <td style="padding: 10px 14px; font-weight: bold; color: #475569; width: 40%; border-bottom: 1px solid #f1f5f9;">Email đăng nhập:</td>
-                            <td style="padding: 10px 14px; color: #1e293b; font-family: monospace; font-size: 14px; font-weight: 600; border-bottom: 1px solid #f1f5f9;">{to_email}</td>
+                            <td style="padding: 10px 14px; color: #1e293b; font-family: monospace; font-size: 14px; font-weight: 600; border-bottom: 1px solid #f1f5f9;">{safe_to_email}</td>
                         </tr>
                         <tr>
                             <td style="padding: 10px 14px; font-weight: bold; color: #475569; border-bottom: 1px solid #f1f5f9;">Tên đăng nhập (Username):</td>
-                            <td style="padding: 10px 14px; color: #1e293b; font-family: monospace; font-size: 14px; font-weight: 600; border-bottom: 1px solid #f1f5f9;">{username}</td>
+                            <td style="padding: 10px 14px; color: #1e293b; font-family: monospace; font-size: 14px; font-weight: 600; border-bottom: 1px solid #f1f5f9;">{safe_username}</td>
                         </tr>
                         {id_row}
                         <tr>
                             <td style="padding: 10px 14px; font-weight: bold; color: #e11d48; border-bottom: 1px solid #f1f5f9;">Mật khẩu khởi tạo:</td>
-                            <td style="padding: 10px 14px; color: #e11d48; font-family: monospace; font-size: 15px; font-weight: 700; border-bottom: 1px solid #f1f5f9;">{raw_password}</td>
+                            <td style="padding: 10px 14px; color: #e11d48; font-family: monospace; font-size: 15px; font-weight: 700; border-bottom: 1px solid #f1f5f9;">{safe_password}</td>
                         </tr>
                         <tr>
                             <td style="padding: 10px 14px; font-weight: bold; color: #475569;">Vai trò:</td>
@@ -171,7 +179,7 @@ class EmailService:
                     <!-- Note on login method -->
                     <div style="background-color: #eff6ff; border-left: 4px solid #3b82f6; padding: 12px 16px; border-radius: 4px; margin-bottom: 24px;">
                         <p style="margin: 0; font-size: 13px; color: #1e40af; line-height: 1.5;">
-                            💡 <strong>Cách thức đăng nhập:</strong> Bạn có thể sử dụng <strong>Email trường</strong> (<code style="background: #dbeafe; padding: 2px 4px; border-radius: 4px;">{to_email}</code>) hoặc <strong>Tên đăng nhập</strong> (<code style="background: #dbeafe; padding: 2px 4px; border-radius: 4px;">{username}</code>) kết hợp cùng mật khẩu trên để đăng nhập. <em>(Hệ thống không sử dụng Mã SV/GV làm thông tin đăng nhập).</em>
+                            💡 <strong>Cách thức đăng nhập:</strong> Bạn có thể sử dụng <strong>Email trường</strong> (<code style="background: #dbeafe; padding: 2px 4px; border-radius: 4px;">{safe_to_email}</code>) hoặc <strong>Tên đăng nhập</strong> (<code style="background: #dbeafe; padding: 2px 4px; border-radius: 4px;">{safe_username}</code>) kết hợp cùng mật khẩu trên để đăng nhập. <em>(Hệ thống không sử dụng Mã SV/GV làm thông tin đăng nhập).</em>
                         </p>
                     </div>
 
@@ -218,7 +226,10 @@ class EmailService:
         Gửi liên kết kèm mã Token xác thực 15 phút để người dùng tự đặt lại mật khẩu mới.
         """
         frontend_url = getattr(settings, "FRONTEND_URL", "http://localhost:3000").rstrip("/")
-        reset_link = f"{frontend_url}/reset-password?token={reset_token}&email={to_email}"
+        reset_link = f"{frontend_url}/reset-password?token={quote(str(reset_token), safe='')}&email={quote(str(to_email), safe='')}"
+        safe_full_name = html.escape(str(full_name or "Bạn"))
+        safe_to_email = html.escape(str(to_email or ""))
+        safe_reset_link = html.escape(reset_link, quote=True)
 
         subject = "[Oculide] Yêu cầu khôi phục mật khẩu tài khoản"
 
@@ -227,7 +238,7 @@ class EmailService:
         <html>
         <head>
             <meta charset="utf-8">
-            <title>{subject}</title>
+            <title>{html.escape(subject)}</title>
         </head>
         <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px;">
             <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
@@ -240,10 +251,10 @@ class EmailService:
                 <!-- Body Content -->
                 <div style="padding: 32px 28px;">
                     <p style="margin: 0 0 16px 0; font-size: 16px; color: #1e293b;">
-                        Xin chào <strong>{full_name}</strong>,
+                        Xin chào <strong>{safe_full_name}</strong>,
                     </p>
                     <p style="margin: 0 0 20px 0; font-size: 14px; line-height: 1.6; color: #475569;">
-                        Hệ thống đã nhận được yêu cầu đặt lại mật khẩu cho tài khoản liên kết với địa chỉ email <strong>{to_email}</strong>.
+                        Hệ thống đã nhận được yêu cầu đặt lại mật khẩu cho tài khoản liên kết với địa chỉ email <strong>{safe_to_email}</strong>.
                     </p>
                     <p style="margin: 0 0 28px 0; font-size: 14px; line-height: 1.6; color: #475569;">
                         Nhấn vào nút bên dưới để tiến hành thiết lập mật khẩu mới:
@@ -251,7 +262,7 @@ class EmailService:
 
                     <!-- CTA Button -->
                     <div style="text-align: center; margin: 32px 0;">
-                        <a href="{reset_link}" style="background-color: #4f46e5; color: #ffffff; text-decoration: none; padding: 14px 32px; border-radius: 8px; font-size: 15px; font-weight: 600; display: inline-block;">
+                        <a href="{safe_reset_link}" style="background-color: #4f46e5; color: #ffffff; text-decoration: none; padding: 14px 32px; border-radius: 8px; font-size: 15px; font-weight: 600; display: inline-block;">
                             Đặt Lại Mật Khẩu Ngay
                         </a>
                     </div>
@@ -267,7 +278,7 @@ class EmailService:
                         Nếu nút trên không thể nhấn vào, bạn có thể sao chép và dán liên kết sau vào thanh địa chỉ trình duyệt:
                     </p>
                     <p style="margin: 0 0 24px 0; font-size: 12px; color: #4f46e5; word-break: break-all;">
-                        <a href="{reset_link}" style="color: #4f46e5;">{reset_link}</a>
+                        <a href="{safe_reset_link}" style="color: #4f46e5;">{safe_reset_link}</a>
                     </p>
 
                     <hr style="border: none; border-top: 1px solid #f1f5f9; margin: 24px 0;">

@@ -482,29 +482,39 @@ def mark_submission_failed(submission_id: int, error_message: str = "Hệ thốn
                 """, (submission_id, tc_row[0], error_message))
         return True
 
-def get_grading_result_by_id(result_id: int) -> Optional[Dict]:
-    """Lấy chi tiết một kết quả chấm bài theo result_id"""
+def get_grading_result_by_id(result_id: int, include_hidden_details: bool = True) -> Optional[Dict]:
+    """Lấy chi tiết một kết quả chấm bài theo result_id (ẩn dữ liệu test case ẩn nếu yêu cầu)"""
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT result_id, 
-                   submission_id, 
-                   test_case_id, 
-                   is_passed, 
-                   actual_output, 
-                   execution_time_ms, 
-                   memory_used_mb, 
-                   error_message, 
-                   graded_at
-            FROM GradingResults
-            WHERE result_id = ?
+            SELECT gr.result_id, 
+                   gr.submission_id, 
+                   gr.test_case_id, 
+                   gr.is_passed,
+                   COALESCE(tc.is_hidden, 0) AS is_hidden,
+                   tc.input_data,
+                   tc.expected_output,
+                   gr.actual_output, 
+                   gr.execution_time_ms, 
+                   gr.memory_used_mb, 
+                   gr.error_message, 
+                   gr.graded_at
+            FROM GradingResults gr
+            LEFT JOIN TestCases tc ON gr.test_case_id = tc.test_case_id
+            WHERE gr.result_id = ?
         """, (result_id,))
         row = cursor.fetchone()
         if row:
             columns = [column[0] for column in cursor.description]
             res = dict(zip(columns, row))
             res["is_passed"] = bool(res["is_passed"])
+            res["is_hidden"] = bool(res.get("is_hidden"))
+            if not include_hidden_details and res["is_hidden"]:
+                res["input_data"] = "[Test case ẩn]"
+                res["expected_output"] = "[Test case ẩn]"
+                res["actual_output"] = "[Test case ẩn]"
+                res["error_message"] = None
             return res
         return None
     finally:

@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends, status as http_status
 from typing import Dict, Any, List, Optional
 
 from schemas.support import SupportRequestCreate, SupportStatusUpdate, SupportRequestResponse
-from core.permissions import get_current_user, instructor_or_admin_required, verify_room_access
+from core.permissions import get_current_user, instructor_or_admin_required, verify_room_access, verify_student_room_access
 from database.support_db import (
     create_support_request,
     get_support_request_by_id,
@@ -24,6 +24,10 @@ async def submit_support_request(
     room = get_room_by_id(data.room_id)
     if not room:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    if (current_user.get("role") or "").lower() == "student":
+        verify_student_room_access(room, current_user)
+    else:
+        verify_room_access(data.room_id, current_user)
         
     request_data = create_support_request(
         room_id=data.room_id,

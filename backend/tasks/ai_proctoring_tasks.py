@@ -3,6 +3,7 @@ import sys
 import json
 import time
 import base64
+import uuid
 from datetime import datetime
 from typing import Dict, Any, Optional
 import redis
@@ -53,20 +54,36 @@ def _get_redis_client():
         socket_timeout=2
     )
 
+_MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
 def _save_snapshot_image(session_id: int, student_id: int, raw_data_b64: str) -> Optional[str]:
-    """Lưu trữ file ảnh snapshot webcam lên đĩa cứng và trả về đường dẫn URL phục vụ hiển thị"""
+    """Lưu trữ file ảnh snapshot webcam đã xác thực magic bytes & dung lượng với tên UUID khó đoán."""
     try:
-        # Đường dẫn thư mục lưu trữ ảnh tĩnh (ưu tiên UPLOADS_DIR bên ngoài source code)
-        uploads_root = os.getenv("UPLOADS_DIR") or os.path.join(backend_dir, "uploads")
-        upload_dir = os.path.join(uploads_root, "snapshots")
-        os.makedirs(upload_dir, exist_ok=True)
+        if not raw_data_b64 or len(raw_data_b64) > int(_MAX_SNAPSHOT_BYTES * 1.4):
+            return None
 
         if "," in raw_data_b64:
             raw_data_b64 = raw_data_b64.split(",", 1)[1]
 
-        image_bytes = base64.b64decode(raw_data_b64)
-        timestamp_ms = int(time.time() * 1000)
-        filename = f"snap_s{session_id}_u{student_id}_{timestamp_ms}.jpg"
+        image_bytes = base64.b64decode(raw_data_b64, validate=True)
+        if len(image_bytes) > _MAX_SNAPSHOT_BYTES or len(image_bytes) < 12:
+            return None
+
+        if image_bytes.startswith(b"\xff\xd8\xff"):
+            ext = "jpg"
+        elif image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            ext = "png"
+        elif image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+            ext = "webp"
+        else:
+            return None
+
+        uploads_root = os.getenv("UPLOADS_DIR") or os.path.join(backend_dir, "uploads")
+        upload_dir = os.path.join(uploads_root, "snapshots")
+        os.makedirs(upload_dir, exist_ok=True)
+
+        filename = f"snap_s{session_id}_u{student_id}_{uuid.uuid4().hex}.{ext}"
         file_path = os.path.join(upload_dir, filename)
 
         with open(file_path, "wb") as f:

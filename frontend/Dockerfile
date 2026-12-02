@@ -9,9 +9,9 @@ RUN apk add --no-cache libc6-compat
 
 WORKDIR /app
 
-# 1. Cài đặt dependencies
+# 1. Cài đặt dependencies reproducible qua npm ci
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 
 # 2. Sao chép mã nguồn frontend
 COPY . .
@@ -27,11 +27,13 @@ ENV NEXT_PUBLIC_LIVEKIT_URL=${NEXT_PUBLIC_LIVEKIT_URL}
 ENV BACKEND_INTERNAL_URL=${BACKEND_INTERNAL_URL}
 ENV NODE_ENV=production
 
-RUN npm run build
+RUN npm run build && chown -R node:node /app
 
-# 4. Cấu hình cổng và hostname cho Next.js container
+# 4. Cấu hình cổng và chạy dưới tài khoản không đặc quyền (non-root)
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
+
+USER node
 
 EXPOSE 3000
 

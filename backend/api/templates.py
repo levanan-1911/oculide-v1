@@ -45,13 +45,18 @@ async def list_template_usage_endpoint(
 @router.get("/{template_identifier}")
 async def get_exam_template_detail(
     template_identifier: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required),
 ):
-    """Lấy chi tiết 1 bộ đề mẫu kèm câu hỏi & test cases"""
-    include_hidden = current_user.get("role") in ("instructor", "admin")
-    detail = get_template_detail(template_identifier, include_hidden_tests=include_hidden)
+    """Lấy chi tiết 1 bộ đề mẫu kèm câu hỏi & test cases (chỉ Giảng viên sở hữu hoặc Admin)"""
+    detail = get_template_detail(template_identifier, include_hidden_tests=True)
     if not detail:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bộ đề mẫu")
+    if current_user.get("role") == "instructor":
+        tpl_type = str(detail.get("type") or "").lower()
+        if tpl_type in ("final", "final_exam", "cuoi_ky"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem đề thi cuối kỳ niêm phong")
+        if detail.get("instructor_id") and detail.get("instructor_id") != current_user.get("user_id"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem bộ đề của giảng viên khác")
     return detail
 
 

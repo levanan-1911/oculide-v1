@@ -150,11 +150,28 @@ function inferCategory(module: string, message: string): AuditLogCategory {
     upper.includes('TU CHOI') ||
     upper.includes('DOMAIN') ||
     upper.includes('AUTH_REGISTER') ||
-    upper.includes('SECURITY')
+    upper.includes('SECURITY') ||
+    upper.includes('TẠM KHÓA')
   ) {
     return 'SECURITY';
   }
-  // 2. Khu vực Đổi mật khẩu & Quản lý Tài khoản
+  // 2. Khu vực Đăng nhập & Phiên làm việc (ưu tiên trước PASSWORD vì message đăng nhập chứa từ 'Tài khoản')
+  if (
+    upper.includes('LOGIN') ||
+    upper.includes('AUTH_LOGIN') ||
+    upper.includes('ĐĂNG NHẬP') ||
+    upper.includes('DANG NHAP') ||
+    upper.includes('ĐĂNG XUẤT') ||
+    upper.includes('DANG XUAT') ||
+    upper.includes('LOGOUT') ||
+    upper.includes('MỞ KHÓA PHIÊN') ||
+    upper.includes('MO KHOA PHIEN') ||
+    upper.includes('PHIÊN LÀM VIỆC') ||
+    upper.includes('SESSION_UNLOCKED')
+  ) {
+    return 'LOGIN';
+  }
+  // 3. Khu vực Đổi mật khẩu & Quản lý Tài khoản
   if (
     upper.includes('PASSWORD') ||
     upper.includes('AUTH_PASSWORD') ||
@@ -168,7 +185,7 @@ function inferCategory(module: string, message: string): AuditLogCategory {
   ) {
     return 'PASSWORD';
   }
-  // 3. Khu vực Sao lưu & Dữ liệu CSDL
+  // 4. Khu vực Sao lưu & Dữ liệu CSDL
   if (
     upper.includes('BACKUP') ||
     upper.includes('SAO LƯU') ||
@@ -180,17 +197,6 @@ function inferCategory(module: string, message: string): AuditLogCategory {
     upper.includes('DATABASE')
   ) {
     return 'BACKUP';
-  }
-  // 4. Khu vực Đăng nhập & Xác thực
-  if (
-    upper.includes('LOGIN') ||
-    upper.includes('AUTH_LOGIN') ||
-    upper.includes('ĐĂNG NHẬP') ||
-    upper.includes('DANG NHAP') ||
-    upper.includes('DANG XUAT') ||
-    upper.includes('LOGOUT')
-  ) {
-    return 'LOGIN';
   }
   // 5. Khu vực Cấu hình & Tham số Hạ tầng
   return 'SETTINGS';
@@ -3458,13 +3464,22 @@ export default function AdminSystemView() {
                     if (parent && !parent.querySelector('.img-fallback')) {
                       const div = document.createElement('div');
                       div.className = 'img-fallback text-center text-slate-300 p-8 space-y-2';
-                      div.innerHTML = `
-                        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-slate-800 text-slate-300">
-                          <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
-                        </div>
-                        <p class="text-xs font-semibold">Ảnh chụp Bằng chứng AI Giám sát Thời gian thực</p>
-                        <p class="text-[11px] text-slate-400">File Snapshot: ${selectedSnapshot.url}</p>
-                      `;
+
+                      const iconWrap = document.createElement('div');
+                      iconWrap.className = 'mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-slate-800 text-slate-300';
+                      iconWrap.textContent = 'IMG';
+
+                      const titleEl = document.createElement('p');
+                      titleEl.className = 'text-xs font-semibold';
+                      titleEl.textContent = 'Ảnh chụp Bằng chứng AI Giám sát Thời gian thực';
+
+                      const pathEl = document.createElement('p');
+                      pathEl.className = 'text-[11px] text-slate-400 break-all';
+                      pathEl.textContent = `File Snapshot: ${selectedSnapshot.url || 'N/A'}`;
+
+                      div.appendChild(iconWrap);
+                      div.appendChild(titleEl);
+                      div.appendChild(pathEl);
                       parent.appendChild(div);
                     }
                   }}

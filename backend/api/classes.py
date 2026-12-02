@@ -11,7 +11,7 @@ from schemas.classes import (
     ClassBatchEnrollRequest,
     ClassBatchEnrollResponse
 )
-from core.permissions import get_current_user, instructor_or_admin_required
+from core.permissions import get_current_user, instructor_or_admin_required, verify_class_access
 from database.classes_db import (
     create_class,
     get_class_by_id,
@@ -89,7 +89,7 @@ async def add_class(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Mã lớp học đã tồn tại trong hệ thống")
         if "FOREIGN KEY" in err_str.upper() or "FK_" in err_str.upper():
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Thông tin liên kết (giảng viên hoặc học kỳ) không hợp lệ")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Lỗi tạo lớp học: {err_str}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Lỗi hệ thống khi tạo lớp học")
 
 @router.get("", response_model=List[ClassResponse])
 async def list_classes(
@@ -150,11 +150,8 @@ async def get_class_details(
     class_id: str,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Lấy thông tin chi tiết một lớp học (hỗ trợ cả int ID hoặc mã lớp như 'CS101')"""
-    cls = get_class_by_id(class_id)
-    if not cls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy lớp học")
-    return cls
+    """Lấy thông tin chi tiết một lớp học (có kiểm tra quyền truy cập theo vai trò)"""
+    return verify_class_access(class_id, current_user)
 
 @router.put("/{class_id}", response_model=ClassResponse)
 async def edit_class(
@@ -210,7 +207,7 @@ async def edit_class(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Mã lớp học đã tồn tại trong hệ thống")
         if "FOREIGN KEY" in err_str.upper() or "FK_" in err_str.upper():
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Thông tin liên kết (giảng viên hoặc học kỳ) không hợp lệ")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Lỗi tạo lớp học: {err_str}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Lỗi hệ thống khi tạo lớp học")
 
 @router.delete("/{class_id}", status_code=status.HTTP_200_OK)
 async def remove_class(
@@ -243,10 +240,8 @@ async def list_class_students(
     class_id: str,
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
-    """Lấy danh sách sinh viên ghi danh trong lớp học phần"""
-    cls = get_class_by_id(class_id)
-    if not cls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy lớp học")
+    """Lấy danh sách sinh viên ghi danh trong lớp học phần (kiểm tra quyền sở hữu lớp)"""
+    verify_class_access(class_id, current_user)
     return get_class_enrolled_students(class_id)
 
 @router.get("/{class_id}/rooms")
@@ -254,10 +249,8 @@ async def list_class_rooms(
     class_id: str,
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
-    """Lấy danh sách các bài Lab và Bài kiểm tra/Thi của lớp học phần"""
-    cls = get_class_by_id(class_id)
-    if not cls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy lớp học")
+    """Lấy danh sách các bài Lab và Bài kiểm tra/Thi của lớp học phần (kiểm tra quyền sở hữu lớp)"""
+    verify_class_access(class_id, current_user)
     return get_class_rooms(class_id)
 
 @router.post("/{class_id}/students", response_model=ClassEnrollResponse)
@@ -284,6 +277,19 @@ async def enroll_student(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        err_u = str(e).upper()
+        if any(k in err_u for k in ("UNIQUE", "DUPLICATE", "2627", "2601", "UQ_")):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Sinh viên này đã được ghi danh trong lớp học phần.",
+            )
+        raise
+    if result.get("already_enrolled"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Sinh viên này đã được ghi danh trong lớp học phần.",
+        )
     try:
         u_name = current_user.get("full_name") or current_user.get("username") or "Quản trị viên"
         actor_prefix = f"Giảng viên {u_name}" if current_user.get("role") != "admin" else (f"Quản trị viên {u_name}" if "Quản trị viên" not in u_name else u_name)

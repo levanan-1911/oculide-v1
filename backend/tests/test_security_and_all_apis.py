@@ -304,6 +304,9 @@ def test_all_api_modules_functional_contracts():
          patch("api.templates.list_templates_full", return_value=[]), \
          patch("api.questions.get_room_by_id", return_value=sample_room), \
          patch("api.questions.get_questions_by_room", return_value=[]), \
+         patch("database.enrollment_db.is_student_enrolled", return_value=True), \
+         patch("database.room_db.get_student_exam_session", return_value={"session_id": 77, "room_id": 10, "student_id": 3, "status": "active"}), \
+         patch("database.room_db.get_room_by_id", return_value=sample_room), \
          patch("api.test_cases.get_question_by_id", return_value={"question_id": 1, "room_id": 10}), \
          patch("api.test_cases.get_test_cases_by_question", return_value=[]), \
          patch("api.enrollments.is_student_enrolled", return_value=True):
@@ -367,6 +370,7 @@ def test_all_api_modules_functional_contracts():
 
     with patch("api.chat.get_room_by_id", return_value=sample_room), \
          patch("api.chat.get_messages_by_room", return_value=[]), \
+         patch("database.enrollment_db.is_student_enrolled", return_value=True), \
          patch("api.support.get_support_requests_by_student", return_value=[]), \
          patch("api.notifications.get_db_connection", return_value=_FakeConn()), \
          patch("api.system_logs.get_system_logs", return_value=([], 0)):

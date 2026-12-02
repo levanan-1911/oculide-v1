@@ -132,29 +132,30 @@ function generateRandomPassword(length = 10): string {
 }
 
 const STORAGE_KEY_INITIAL_PASSWORDS = 'oculide_initial_passwords';
+// Lưu tạm mật khẩu khởi tạo chỉ trong RAM (tự xóa khi đóng tab, không ghi plaintext xuống localStorage)
+const ephemeralInitialPasswords = new Map<string, string>();
+let legacyPasswordsCleared = false;
 
-function getStoredInitialPassword(userCodeOrUsername: string): string {
-  if (typeof window === 'undefined' || !userCodeOrUsername) return '';
+function clearLegacyInitialPasswords() {
+  if (legacyPasswordsCleared || typeof window === 'undefined') return;
+  legacyPasswordsCleared = true;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_INITIAL_PASSWORDS);
-    if (!raw) return '';
-    const map = JSON.parse(raw);
-    return map[userCodeOrUsername.toLowerCase()] || '';
-  } catch {
-    return '';
-  }
-}
-
-function saveStoredInitialPassword(userCodeOrUsername: string, pass: string) {
-  if (typeof window === 'undefined' || !userCodeOrUsername || !pass) return;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_INITIAL_PASSWORDS);
-    const map = raw ? JSON.parse(raw) : {};
-    map[userCodeOrUsername.toLowerCase()] = pass;
-    localStorage.setItem(STORAGE_KEY_INITIAL_PASSWORDS, JSON.stringify(map));
+    localStorage.removeItem(STORAGE_KEY_INITIAL_PASSWORDS);
   } catch {
     // ignore
   }
+}
+
+function getStoredInitialPassword(userCodeOrUsername: string): string {
+  clearLegacyInitialPasswords();
+  if (!userCodeOrUsername) return '';
+  return ephemeralInitialPasswords.get(userCodeOrUsername.toLowerCase()) || '';
+}
+
+function saveStoredInitialPassword(userCodeOrUsername: string, pass: string) {
+  clearLegacyInitialPasswords();
+  if (!userCodeOrUsername || !pass) return;
+  ephemeralInitialPasswords.set(userCodeOrUsername.toLowerCase(), pass);
 }
 
 /**

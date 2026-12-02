@@ -1,6 +1,38 @@
 /** @type {import('next').NextConfig} */
+const isProd = process.env.NODE_ENV === 'production';
+
 const nextConfig = {
   reactStrictMode: true,
+  poweredByHeader: false,
+  async headers() {
+    const cspDirectives = [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline'" + (isProd ? '' : " 'unsafe-eval'"),
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob: https:",
+      "font-src 'self' data:",
+      "connect-src 'self' https: wss: ws:",
+      "media-src 'self' blob: https:",
+      "frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com",
+      "frame-ancestors 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join('; ');
+
+    return [
+      {
+        source: '/:path*',
+        headers: [
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'geolocation=(), payment=(), usb=()' },
+          { key: 'Strict-Transport-Security', value: 'max-age=31536000; includeSubDomains' },
+          { key: 'Content-Security-Policy', value: cspDirectives },
+        ],
+      },
+    ];
+  },
   async redirects() {
     return [
       {
@@ -57,7 +89,7 @@ const nextConfig = {
   },
   async rewrites() {
     const backendUrl = process.env.BACKEND_INTERNAL_URL || 'http://127.0.0.1:8000';
-    return [
+    const rules = [
       {
         source: '/api/:path*',
         destination: `${backendUrl}/api/:path*`,
@@ -66,15 +98,20 @@ const nextConfig = {
         source: '/uploads/:path*',
         destination: `${backendUrl}/uploads/:path*`,
       },
-      {
-        source: '/docs',
-        destination: `${backendUrl}/docs`,
-      },
-      {
-        source: '/openapi.json',
-        destination: `${backendUrl}/openapi.json`,
-      },
     ];
+    if (!isProd) {
+      rules.push(
+        {
+          source: '/docs',
+          destination: `${backendUrl}/docs`,
+        },
+        {
+          source: '/openapi.json',
+          destination: `${backendUrl}/openapi.json`,
+        }
+      );
+    }
+    return rules;
   },
 };
 

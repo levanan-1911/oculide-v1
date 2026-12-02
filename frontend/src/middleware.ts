@@ -1,35 +1,79 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
+function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
+  let base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+  while (base64.length % 4 !== 0) {
+    base64 += '=';
+  }
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 function parseJwtPayload(token: string): any | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
-    let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    while (base64.length % 4 !== 0) {
-      base64 += '=';
-    }
-    const jsonStr = atob(base64);
+    const jsonStr = new TextDecoder().decode(base64UrlToUint8Array(parts[1]));
     return JSON.parse(jsonStr);
   } catch {
     return null;
   }
 }
 
+async function verifyJwtSignatureIfConfigured(token: string): Promise<boolean> {
+  const secret = process.env.JWT_SECRET_KEY;
+  if (!secret) {
+    // Nếu chưa truyền JWT_SECRET_KEY vào Edge runtime, vẫn chỉ dựa vào payload (Backend API luôn xác minh chữ ký)
+    return true;
+  }
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(parts[0])));
+    if (header?.alg !== 'HS256') return false;
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const sigBytes = base64UrlToUint8Array(parts[2]);
+    return await crypto.subtle.verify('HMAC', key, sigBytes, enc.encode(`${parts[0]}.${parts[1]}`));
+  } catch {
+    return false;
+  }
+}
+
 function isTokenExpired(payload: any): boolean {
-  if (!payload || !payload.exp) return false;
+  if (!payload || !payload.exp) return true;
   return Date.now() >= payload.exp * 1000;
 }
 
-export function middleware(request: NextRequest) {
+export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   const rawToken = request.cookies.get('oculide_token')?.value;
-  const cookieRole = request.cookies.get('oculide_role')?.value;
 
   const payload = rawToken ? parseJwtPayload(rawToken) : null;
-  const tokenValid = Boolean(rawToken && payload && !isTokenExpired(payload));
-  const userRole = (cookieRole || payload?.role || '').toLowerCase();
+  const sigOk = rawToken && payload ? await verifyJwtSignatureIfConfigured(rawToken) : false;
+  const tokenValid = Boolean(
+    rawToken &&
+      payload &&
+      sigOk &&
+      payload.token_type !== 'refresh' &&
+      payload.role &&
+      !isTokenExpired(payload)
+  );
+  // Tuyệt đối không tin cậy cookie không ký oculide_role; chỉ lấy role từ JWT payload đã xác thực
+  const userRole = tokenValid ? String(payload?.role || '').toLowerCase() : '';
 
   // 1. Nếu đã đăng nhập hợp lệ mà truy cập trang /login -> Tự động chuyển hướng về Dashboard tương ứng
   if (pathname === '/login') {

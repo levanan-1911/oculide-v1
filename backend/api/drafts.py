@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends, status
 from typing import Dict, Any, List
 
 from schemas.draft import DraftSaveRequest, DraftResponse
-from core.permissions import get_current_user
+from core.permissions import get_current_user, verify_room_access
 from database.draft_db import upsert_code_draft, get_code_draft, get_code_drafts_by_session, delete_code_draft
 from database.session_db import get_session_by_id
 
@@ -21,6 +21,8 @@ async def save_code_draft(
     # Chống IDOR: Chỉ sinh viên sở hữu phiên thi mới được lưu nháp
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền thao tác trên phiên thi của người khác")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
     
     if session["status"] != "active":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phiên làm bài không còn hoạt động để lưu nháp")
@@ -46,6 +48,8 @@ async def get_all_session_code_drafts(
     
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập bản nháp này")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     return get_code_drafts_by_session(session_id)
 
@@ -62,6 +66,8 @@ async def get_latest_code_draft(
     
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập bản nháp này")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     draft = get_code_draft(session_id, question_id)
     if not draft:
@@ -81,6 +87,8 @@ async def remove_code_draft(
         
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xóa bản nháp này")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     delete_code_draft(session_id, question_id)
     return {"status": "success", "message": "Đã xóa bản nháp"}

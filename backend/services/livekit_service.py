@@ -75,15 +75,32 @@ class LiveKitService:
         except Exception:
             return False
 
+    def remove_participant(self, room_name: str, identity: str) -> bool:
+        """Ngắt kết nối ngay lập tức một participant khỏi LiveKit Room qua Twirp API"""
+        try:
+            url = f"{self.base_url}/twirp/livekit.RoomService/RemoveParticipant"
+            headers = {
+                "Authorization": f"Bearer {self._generate_admin_token(room_name=room_name)}",
+                "Content-Type": "application/json"
+            }
+            data = {"room": room_name, "identity": identity}
+            response = requests.post(url, json=data, headers=headers, timeout=5)
+            response.raise_for_status()
+            return True
+        except Exception:
+            return False
+
     def generate_token(
         self,
         room_name: str,
         participant_identity: str,
         participant_name: Optional[str] = None,
         can_publish: bool = True,
-        can_subscribe: bool = True
+        can_subscribe: bool = False,
+        can_publish_data: bool = False,
+        ttl_minutes: int = 180,
     ) -> str:
-        """Tạo Access Token LiveKit cho sinh viên hoặc giám thị"""
+        """Tạo Access Token LiveKit tuân thủ nguyên tắc đặc quyền tối thiểu"""
         if AccessToken is None or VideoGrants is None:
             return f"simulated_token_{participant_identity}"
         token = AccessToken(self.api_key, self.api_secret)
@@ -96,9 +113,10 @@ class LiveKitService:
             room=room_name,
             can_publish=can_publish,
             can_subscribe=can_subscribe,
-            can_publish_data=True
+            can_publish_data=can_publish_data
         ))
-        token.with_ttl(timedelta(hours=6))
+        safe_ttl = max(15, min(int(ttl_minutes or 180), 360))
+        token.with_ttl(timedelta(minutes=safe_ttl))
         return token.to_jwt()
 
 livekit_service = LiveKitService()

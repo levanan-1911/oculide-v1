@@ -1,4 +1,5 @@
 """Security boundary & API negative contract suite covering 14_UT_Security_Boundary and 18_API_Negative."""
+import asyncio
 from unittest.mock import patch
 
 import pytest
@@ -32,14 +33,13 @@ def _mock_users(monkeypatch):
 
 
 # ─── 14_UT_Security_Boundary ──────────────────────────────────────────────────
-@pytest.mark.asyncio
-async def test_ut_sec_require_roles_rejects_case_unknown_and_missing():
+def test_ut_sec_require_roles_rejects_case_unknown_and_missing():
     checker = require_roles(["admin"])
-    ok_user = await checker({"user_id": 1, "role": "ADMIN"})
+    ok_user = asyncio.run(checker({"user_id": 1, "role": "ADMIN"}))
     assert ok_user["user_id"] == 1
     for bad_role in ["proctor_guest", "", None]:
         with pytest.raises(Exception) as exc:
-            await checker({"user_id": 1, "role": bad_role})
+            asyncio.run(checker({"user_id": 1, "role": bad_role}))
         assert getattr(exc.value, "status_code", 403) == 403
 
 

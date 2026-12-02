@@ -215,27 +215,38 @@ async def update_user_by_admin(user_id: int, user_data: AdminUserUpdateRequest):
     # 5. Cập nhật vai trò nếu có thay đổi
     if user_data.role and user_data.role != existing_user.get("role"):
         update_user_role(user_id, user_data.role)
+        from services.session_manager import SessionManager
+        SessionManager.revoke_all_user_tokens(user_id)
 
     # 6. Cập nhật trạng thái kích hoạt nếu có thay đổi
     if user_data.is_active is not None and user_data.is_active != existing_user.get("is_active"):
         update_user_status(user_id, user_data.is_active)
         if not user_data.is_active:
             from services.session_manager import SessionManager
-            SessionManager.clear_session(user_id)
+            SessionManager.revoke_all_user_tokens(user_id)
 
     updated = get_user_by_id(user_id)
     return updated
 
 @router.put("/users/{user_id}/status", response_model=UserResponse)
-async def toggle_user_status(user_id: int, status_data: AdminUserStatusUpdate):
+async def toggle_user_status(
+    user_id: int,
+    status_data: AdminUserStatusUpdate,
+    current_user: Dict[str, Any] = Depends(admin_required),
+):
     """Kích hoạt hoặc vô hiệu hóa tài khoản người dùng"""
+    if user_id == current_user.get("user_id") and not status_data.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể tự vô hiệu hóa / khóa tài khoản Quản trị viên đang đăng nhập.",
+        )
     user = get_user_by_id(user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
     update_user_status(user_id, status_data.is_active)
     if not status_data.is_active:
         from services.session_manager import SessionManager
-        SessionManager.clear_session(user_id)
+        SessionManager.revoke_all_user_tokens(user_id)
     try:
         act = "kích hoạt" if status_data.is_active else "vô hiệu hóa/khóa"
         create_system_log(
@@ -256,6 +267,8 @@ async def change_user_role(user_id: int, role_data: AdminUserRoleUpdate):
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
     update_user_role(user_id, role_data.role)
+    from services.session_manager import SessionManager
+    SessionManager.revoke_all_user_tokens(user_id)
     try:
         create_system_log(
             log_level="warning",
@@ -276,8 +289,10 @@ async def reset_user_password(user_id: int, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
     
     chars = string.ascii_letters + string.digits + "!@#$%"
-    random_password = "".join(secrets.choice(chars) for _ in range(10))
+    random_password = "".join(secrets.choice(chars) for _ in range(12))
     change_user_password(user_id, random_password)
+    from services.session_manager import SessionManager
+    SessionManager.revoke_all_user_tokens(user_id)
 
     # Ghi nhận nhật ký quản trị viên đặt lại mật khẩu cho tài khoản
     try:
@@ -322,6 +337,8 @@ async def remove_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
     delete_user(user_id)
+    from services.session_manager import SessionManager
+    SessionManager.revoke_all_user_tokens(user_id)
     try:
         create_system_log(
             log_level="warning",
@@ -1094,9 +1111,10 @@ async def create_database_backup(
             "backup": bk_info
         }
     except Exception as e:
+        logger.exception("Lỗi khi thực hiện sao lưu CSDL: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Lỗi khi thực hiện sao lưu: {str(e)}"
+            detail="Lỗi hệ thống khi thực hiện sao lưu cơ sở dữ liệu"
         )
 
 @router.get("/system/backups/{filename}/download")
@@ -1642,12 +1660,11 @@ async def create_final_exam_schedule(
 ):
     """Admin tạo lịch thi kết thúc học phần (Chỉ Lập Trình, không bắt buộc gắn đề ngay để chống lộ đề)"""
     from core.config import get_db_connection
-    import random
     from datetime import datetime, timedelta
 
     clean_code = "".join(c for c in data.course_code if c.isalnum()).upper() or "EXAM"
-    room_code = f"EXAM_FINAL_{clean_code}_{random.randint(100, 999)}"
-    passcode = str(random.randint(100000, 999999))
+    room_code = f"EXAM_FINAL_{clean_code}_{100 + secrets.randbelow(900)}"
+    passcode = f"{100000 + secrets.randbelow(900000)}"
 
     try:
         dt_start = datetime.strptime(f"{data.exam_date} {data.start_time}", "%Y-%m-%d %H:%M")

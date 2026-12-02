@@ -229,12 +229,27 @@ async def update_user(
     """Cập nhật thông tin hồ sơ người dùng"""
     if current_user["role"] != "admin" and current_user["user_id"] != user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền sửa đổi tài khoản người khác")
-        
+
+    clean_email = None
+    if data.email is not None:
+        from database.user_db import get_user_by_email
+        from services.system_settings_manager import SystemSettingsManager, is_email_domain_allowed
+        clean_email = data.email.strip().lower()
+        sys_settings = SystemSettingsManager.get_settings()
+        allowed_setting = (sys_settings.allowed_email_domain or "").strip()
+        if allowed_setting and not is_email_domain_allowed(clean_email, allowed_setting):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email không thuộc tên miền hệ thống cho phép")
+        existing = get_user_by_email(clean_email)
+        if existing and existing.get("user_id") != user_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email đã được sử dụng")
+
+    safe_student_id = data.student_id if current_user["role"] == "admin" else None
+
     updated = update_user_profile(
         user_id=user_id,
         full_name=data.full_name,
-        email=data.email,
-        student_id=data.student_id
+        email=clean_email,
+        student_id=safe_student_id
     )
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng để cập nhật")

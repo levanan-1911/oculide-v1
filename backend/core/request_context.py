@@ -20,16 +20,31 @@ def normalize_ip(raw_ip: Optional[str]) -> Optional[str]:
 
 
 def extract_request_ip(request: Request) -> Optional[str]:
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        first = xff.split(",")[0].strip()
-        if first:
-            return normalize_ip(first)
-    x_real_ip = request.headers.get("x-real-ip")
-    if x_real_ip:
-        return normalize_ip(x_real_ip)
-    if request.client and request.client.host:
-        return normalize_ip(request.client.host)
+    import ipaddress
+    from core.config import settings
+
+    peer = (request.client.host if request.client and request.client.host else "").strip()
+    trusted = {h.strip() for h in str(getattr(settings, "TRUSTED_PROXIES", "")).split(",") if h.strip()}
+    trusted.update({"127.0.0.1", "::1", "testclient"})
+
+    if peer in trusted:
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            first = xff.split(",")[0].strip()
+            try:
+                ipaddress.ip_address(first)
+                return normalize_ip(first)
+            except ValueError:
+                pass
+        x_real_ip = request.headers.get("x-real-ip")
+        if x_real_ip:
+            try:
+                ipaddress.ip_address(x_real_ip.strip())
+                return normalize_ip(x_real_ip)
+            except ValueError:
+                pass
+    if peer:
+        return normalize_ip(peer)
     return None
 
 

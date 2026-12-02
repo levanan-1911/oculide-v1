@@ -1,16 +1,25 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Query, Body
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from typing import Optional, List, Dict, Any
 import base64
 import json
 import os
+import re
 import time
+import uuid
 
 from schemas.violation import (
     ViolationCreateRequest, AIViolationHookRequest, SnapshotAnalyzeRequest,
     ViolationResponse, ViolationStatsItem, ViolationReviewRequest
 )
-from core.permissions import get_current_user, instructor_or_admin_required, instructor_required, verify_room_access
+from core.permissions import (
+    get_current_user,
+    instructor_or_admin_required,
+    instructor_required,
+    verify_room_access,
+    verify_instructor_student_access,
+)
 from database.violation_db import (
     create_violation, get_violations_by_session, get_violations_by_student,
     get_violations_by_room, get_violations_by_class, update_violation_review,
@@ -24,6 +33,22 @@ from websocket.connection_manager import manager
 
 router = APIRouter()
 
+_SAFE_SNAPSHOT_PATH_RE = re.compile(r"^/uploads/snapshots/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$")
+_MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
+def _detect_image_extension(image_bytes: bytes) -> Optional[str]:
+    """Xác thực magic bytes thực tế của ảnh (JPEG/PNG/WEBP) để chống ghi file giả mạo."""
+    if len(image_bytes) < 12:
+        return None
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "webp"
+    return None
+
 
 def _persist_snapshot_if_base64(
     session_id: int,
@@ -31,27 +56,35 @@ def _persist_snapshot_if_base64(
     snapshot_url: Optional[str],
 ) -> Optional[str]:
     """
-    Cột Violations.evidence_url có giới hạn NVARCHAR(500).
-    Nếu client gửi ảnh webcam dạng Base64 Data URL, lưu ra file tĩnh trong
-    uploads/snapshots và trả về đường dẫn ngắn (/uploads/snapshots/...) để tránh lỗi tràn cột DB.
+    Xác thực chặt chẽ snapshot_url (chống XSS & ghi file tùy ý):
+    - Nếu là ảnh Base64 Data URL: kiểm tra giới hạn 2 MB và magic bytes thực tế (JPEG/PNG/WEBP),
+      lưu bằng tên file có hậu tố UUID khó đoán.
+    - Nếu là đường dẫn URL: chỉ chấp nhận đường dẫn nội bộ hợp lệ khớp _SAFE_SNAPSHOT_PATH_RE.
     """
     if not snapshot_url:
         return None
     raw = snapshot_url.strip()
     if not raw:
         return None
-    if not raw.startswith("data:image/") and len(raw) <= 500:
-        return raw
+    if not raw.startswith("data:image/"):
+        return raw if _SAFE_SNAPSHOT_PATH_RE.match(raw) else None
     try:
+        b64_payload = raw.split(",", 1)[1] if "," in raw else ""
+        if not b64_payload or len(b64_payload) > int(_MAX_SNAPSHOT_BYTES * 1.4):
+            return None
+        image_bytes = base64.b64decode(b64_payload, validate=True)
+        if len(image_bytes) > _MAX_SNAPSHOT_BYTES:
+            return None
+        ext = _detect_image_extension(image_bytes)
+        if not ext:
+            return None
+
         backend_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
         uploads_root = os.getenv("UPLOADS_DIR") or os.path.join(backend_dir, "uploads")
         upload_dir = os.path.join(uploads_root, "snapshots")
         os.makedirs(upload_dir, exist_ok=True)
 
-        b64_payload = raw.split(",", 1)[1] if "," in raw else raw
-        image_bytes = base64.b64decode(b64_payload)
-        timestamp_ms = int(time.time() * 1000)
-        filename = f"vio_s{session_id}_u{student_id}_{timestamp_ms}.jpg"
+        filename = f"vio_s{session_id}_u{student_id}_{uuid.uuid4().hex}.{ext}"
         file_path = os.path.join(upload_dir, filename)
         with open(file_path, "wb") as f:
             f.write(image_bytes)
@@ -133,6 +166,7 @@ async def ingest_ai_violation_event(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Chỉ giảng viên, quản trị viên hoặc dịch vụ AI mới được gửi sự kiện AI"
         )
+    verify_room_access(ai_event.room_id, current_user)
     session_id = ai_event.session_id
     if not session_id:
         active_sessions = get_sessions_by_student(ai_event.student_id, room_id=ai_event.room_id, active_only=True)
@@ -198,12 +232,12 @@ async def verify_student_face(
             args=[payload.snapshot_data],
             queue="proctoring",
         )
-        res = task.get(timeout=8)
-    except Exception as e:
+        res = await run_in_threadpool(task.get, timeout=8)
+    except Exception:
         return {
             "verified": False,
             "face_count": 0,
-            "message": f"Không thể kết nối dịch vụ AI xác thực khuôn mặt ({e}). Vui lòng thử lại.",
+            "message": "Không thể kết nối dịch vụ AI xác thực khuôn mặt. Vui lòng thử lại.",
         }
 
     if not res or not res.get("success"):
@@ -349,6 +383,8 @@ async def get_session_violations(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem vi phạm của phiên thi khác")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
     return get_violations_by_session(session_id)
 
 @router.get("/my", response_model=List[ViolationResponse])
@@ -370,6 +406,11 @@ async def get_student_violations(
     """Lấy các vi phạm của một sinh viên, có thể lọc theo room_id hoặc class_id (Chống IDOR)"""
     if current_user["role"] == "student" and student_id != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem vi phạm của sinh viên khác")
+    if current_user["role"] == "instructor":
+        if room_id is not None:
+            verify_room_access(room_id, current_user)
+        else:
+            verify_instructor_student_access(student_id, current_user)
     return get_violations_by_student(student_id, room_id=room_id, class_id=class_id)
 
 @router.get("/class/{class_id}", response_model=List[ViolationResponse])
@@ -480,6 +521,8 @@ async def get_session_risk(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
     if current_user.get("role") == "student" and session["student_id"] != current_user.get("user_id"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem điểm rủi ro của sinh viên khác")
+    if current_user.get("role") == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
     return get_session_risk_score(session_id)
 
 

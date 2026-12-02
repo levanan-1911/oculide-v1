@@ -5,7 +5,13 @@ from schemas.question import (
     QuestionCreateRequest, QuestionUpdateRequest, QuestionResponse,
     TestCaseCreateRequest, TestCaseResponse
 )
-from core.permissions import get_current_user, instructor_or_admin_required, instructor_required
+from core.permissions import (
+    get_current_user,
+    instructor_or_admin_required,
+    instructor_required,
+    verify_room_access,
+    verify_student_room_access,
+)
 from database.question_db import (
     create_question, get_question_by_id, get_questions_by_room,
     update_question, delete_question, get_test_cases_by_question,
@@ -53,16 +59,31 @@ async def create_new_question(
         
     return created_q
 
+def _verify_question_owner(q: Dict[str, Any], current_user: Dict[str, Any]) -> None:
+    """Đảm bảo giảng viên chỉ thao tác trên câu hỏi thuộc phòng thi do mình quản lý."""
+    room_id = q.get("room_id")
+    if not room_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền sửa đổi câu hỏi thuộc bộ đề niêm phong/hệ thống")
+    room = get_room_by_id(room_id)
+    if not room or room.get("instructor_id") != current_user["user_id"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa câu hỏi của phòng thi khác")
+
+
 @router.get("/room/{room_id}", response_model=List[QuestionResponse])
 async def list_questions_in_room(
     room_id: int,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Lấy danh sách câu hỏi trong phòng (Sinh viên sẽ không thấy test cases ẩn)"""
+    """Lấy danh sách câu hỏi trong phòng (Sinh viên phải ghi danh & phòng đã mở, không thấy test cases ẩn)"""
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
-    
+
+    if current_user["role"] == "student":
+        verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
+    else:
+        verify_room_access(room_id, current_user)
+
     is_staff = current_user["role"] in ("admin", "instructor")
     return get_questions_by_room(room_id, include_hidden_tests=is_staff)
 
@@ -71,14 +92,22 @@ async def get_question_details(
     question_id: int,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Lấy chi tiết đề bài câu hỏi"""
+    """Lấy chi tiết đề bài câu hỏi (kiểm tra quyền vào phòng thi)"""
     q = get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
-    
-    # Nếu là sinh viên thì chỉ xem test case công khai
+
+    room_id = q.get("room_id")
     if current_user["role"] == "student":
+        if not room_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập trực tiếp câu hỏi trong ngân hàng đề")
+        room = get_room_by_id(room_id)
+        if not room:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+        verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
         q["test_cases"] = [tc for tc in q.get("test_cases", []) if not tc.get("is_hidden")]
+    elif current_user["role"] == "instructor" and room_id:
+        verify_room_access(int(room_id), current_user)
     return q
 
 @router.put("/{question_id}", response_model=QuestionResponse)
@@ -91,10 +120,8 @@ async def update_question_details(
     q = get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
-    room = get_room_by_id(q["room_id"])
-    if room and room.get("instructor_id") != current_user["user_id"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa câu hỏi của phòng thi khác")
-    
+    _verify_question_owner(q, current_user)
+
     updated = update_question(question_id, **question_data.model_dump(exclude_unset=True))
     return updated
 
@@ -107,9 +134,7 @@ async def remove_question(
     q = get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
-    room = get_room_by_id(q["room_id"])
-    if room and room.get("instructor_id") != current_user["user_id"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xóa câu hỏi của phòng thi khác")
+    _verify_question_owner(q, current_user)
     delete_question(question_id)
     return None
 
@@ -123,9 +148,10 @@ async def list_test_cases(
     q = get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
-    room = get_room_by_id(q["room_id"])
-    if current_user["role"] != "admin" and room and room["instructor_id"] != current_user["user_id"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem test case của phòng này")
+    if current_user["role"] != "admin":
+        if not q.get("room_id"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem test case của bộ đề hệ thống")
+        verify_room_access(int(q["room_id"]), current_user)
     return get_test_cases_by_question(question_id, include_hidden=True)
 
 @router.post("/{question_id}/test-cases", response_model=TestCaseResponse, status_code=status.HTTP_201_CREATED)
@@ -138,9 +164,7 @@ async def add_test_case(
     q = get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
-    room = get_room_by_id(q["room_id"])
-    if room and room.get("instructor_id") != current_user["user_id"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền thêm test case cho phòng thi khác")
+    _verify_question_owner(q, current_user)
     return create_test_case(
         question_id=question_id,
         input_data=tc_data.input_data,
@@ -163,10 +187,8 @@ async def update_test_case_endpoint(
     q = get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
-    room = get_room_by_id(q["room_id"])
-    if room and room.get("instructor_id") != current_user["user_id"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa test case của phòng thi khác")
-        
+    _verify_question_owner(q, current_user)
+
     updated = update_test_case(
         test_case_id=test_case_id,
         input_data=tc_data.input_data,
@@ -189,9 +211,7 @@ async def remove_test_case(
     q = get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy câu hỏi")
-    room = get_room_by_id(q["room_id"])
-    if room and room.get("instructor_id") != current_user["user_id"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xóa test case của phòng thi khác")
+    _verify_question_owner(q, current_user)
     delete_test_case(test_case_id)
     return None
 

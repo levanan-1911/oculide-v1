@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, status
 from typing import Dict, Any, List, Optional
 
 from schemas.snapshot import SnapshotCreateRequest, SnapshotResponse
-from core.permissions import get_current_user, instructor_or_admin_required
+from core.permissions import get_current_user, instructor_or_admin_required, verify_room_access
 from database.snapshot_db import (
     create_snapshot,
     get_snapshots_by_session,
@@ -25,6 +25,8 @@ async def create_new_snapshot(
         
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền tạo snapshot cho phiên của người khác")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     created = create_snapshot(
         session_id=snapshot_data.session_id,
@@ -50,6 +52,8 @@ async def list_session_snapshots(
         
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem snapshot của sinh viên khác")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     return get_snapshots_by_session(session_id, limit=limit)
 
@@ -62,6 +66,11 @@ async def get_latest_student_snapshot(
     """Lấy ảnh chụp webcam mới nhất của sinh viên trong phiên thi"""
     if current_user["role"] == "student" and student_id != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem snapshot của sinh viên khác")
+    if current_user["role"] == "instructor":
+        session = get_session_by_id(session_id)
+        if not session:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên làm bài")
+        verify_room_access(int(session["room_id"]), current_user)
         
     snapshot = get_latest_snapshot_by_student(session_id, student_id)
     if not snapshot:
@@ -80,5 +89,9 @@ async def get_single_snapshot(
         
     if current_user["role"] == "student" and snapshot["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập snapshot này")
+    if current_user["role"] == "instructor":
+        session = get_session_by_id(snapshot["session_id"])
+        if session and session.get("room_id"):
+            verify_room_access(int(session["room_id"]), current_user)
         
     return snapshot

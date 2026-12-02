@@ -244,11 +244,12 @@ export default function LoginPage() {
       setIsPermanentlyLocked(false);
 
       if (data.access_token) {
+        const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
         localStorage.setItem('oculide_token', data.access_token);
         localStorage.setItem('oculide_user', JSON.stringify(data.user));
         localStorage.setItem('oculide_last_activity', Date.now().toString());
-        document.cookie = `oculide_token=${data.access_token}; path=/; SameSite=Lax`;
-        document.cookie = `oculide_role=${data.user?.role || ''}; path=/; SameSite=Lax`;
+        document.cookie = `oculide_token=${data.access_token}; path=/; SameSite=Lax${secureAttr}`;
+        document.cookie = `oculide_role=${data.user?.role || ''}; path=/; SameSite=Lax${secureAttr}`;
         if (data.refresh_token) {
           localStorage.setItem('oculide_refresh_token', data.refresh_token);
         }
@@ -264,10 +265,23 @@ export default function LoginPage() {
       const role = (data.user?.role || '').toLowerCase();
       const params = new URLSearchParams(window.location.search);
       const redirectUrl = params.get('redirect');
-      const isRedirectAllowedForRole =
+      let isSameOriginRedirect = false;
+      if (
         redirectUrl &&
         redirectUrl.startsWith('/') &&
         !redirectUrl.startsWith('//') &&
+        !redirectUrl.includes('\\')
+      ) {
+        try {
+          const parsed = new URL(redirectUrl, window.location.origin);
+          isSameOriginRedirect = parsed.origin === window.location.origin;
+        } catch {
+          isSameOriginRedirect = false;
+        }
+      }
+      const isRedirectAllowedForRole =
+        isSameOriginRedirect &&
+        redirectUrl &&
         ((redirectUrl.startsWith('/admin') && role === 'admin') ||
           (redirectUrl.startsWith('/instructor') && (role === 'instructor' || role === 'admin')) ||
           (redirectUrl.startsWith('/student') && role === 'student') ||

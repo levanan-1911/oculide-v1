@@ -19,6 +19,6 @@
   "backup_on_maintenance": true,
   "backup_retention_days": 30,
   "backup_max_copies": 10,
-  "updated_at": "2026-11-29T14:36:04.849818",
+  "updated_at": "2026-12-02T17:57:05.224938",
   "updated_by": "test_teardown"
 }

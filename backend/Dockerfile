@@ -41,11 +41,15 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --retries 10 --timeout 120 --upgrade pip && \
     pip install --no-cache-dir --retries 10 --timeout 120 -r requirements.txt
 
-# 3. Sao chép mã nguồn backend
+# 3. Sao chép mã nguồn backend & thiết lập người dùng không đặc quyền (non-root)
 COPY . /app
 
-# 4. Tạo thư mục lưu trữ tĩnh cho uploads và webcam snapshots
-RUN mkdir -p /app/uploads/snapshots
+# 4. Tạo thư mục lưu trữ tĩnh cho uploads/logs/data và chạy dưới user non-root
+RUN groupadd -r oculide && useradd -r -g oculide -u 1001 oculide && \
+    mkdir -p /app/uploads/snapshots /app/logs /app/data /app/backups && \
+    chown -R oculide:oculide /app
+
+USER oculide:oculide
 
 EXPOSE 8000
 

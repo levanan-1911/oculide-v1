@@ -55,13 +55,14 @@ export async function refreshAccessToken(): Promise<string | null> {
       if (data.refresh_token) {
         localStorage.setItem('oculide_refresh_token', data.refresh_token);
       }
-      document.cookie = `oculide_token=${data.access_token}; path=/; SameSite=Lax`;
+      const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie = `oculide_token=${data.access_token}; path=/; SameSite=Lax${secureAttr}`;
       const rawUser = localStorage.getItem('oculide_user');
       if (rawUser) {
         try {
           const parsed = JSON.parse(rawUser);
           if (parsed?.role) {
-            document.cookie = `oculide_role=${String(parsed.role).toLowerCase()}; path=/; SameSite=Lax`;
+            document.cookie = `oculide_role=${String(parsed.role).toLowerCase()}; path=/; SameSite=Lax${secureAttr}`;
           }
         } catch {}
       }
@@ -131,8 +132,9 @@ export async function fetchWithAuth<T = any>(
               const meData = await meRes.json();
               const freshRole = String(meData?.role || '').toLowerCase();
               if (freshRole) {
+                const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
                 localStorage.setItem('oculide_user', JSON.stringify(meData));
-                document.cookie = `oculide_role=${freshRole}; path=/; SameSite=Lax`;
+                document.cookie = `oculide_role=${freshRole}; path=/; SameSite=Lax${secureAttr}`;
                 const mismatchAdmin = currentPath.startsWith('/admin') && freshRole !== 'admin';
                 const mismatchInstructor =
                   currentPath.startsWith('/instructor') && freshRole !== 'instructor' && freshRole !== 'admin';

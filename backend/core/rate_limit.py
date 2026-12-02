@@ -1,9 +1,11 @@
+import ipaddress
 import time
 import logging
 from collections import defaultdict, deque
 from typing import Dict, Tuple
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from core.config import settings
 
 logger = logging.getLogger("oculide.ratelimit")
 
@@ -11,21 +13,44 @@ SENSITIVE_PATH_LIMITS: Dict[str, Tuple[int, int]] = {
     "/auth/login": (15, 60),
     "/auth/register": (10, 60),
     "/auth/forgot-password": (5, 60),
+    "/auth/reset-password": (5, 60),
+    "/auth/refresh": (30, 60),
     "/rooms/join": (20, 60),
+    "/submissions/run": (20, 60),
     "/violations/verify-face": (20, 60),
 }
 GLOBAL_LIMIT: Tuple[int, int] = (180, 60)
+MAX_MEMORY_BUCKETS = 10000
 
 _memory_buckets: Dict[str, deque] = defaultdict(deque)
 
 
+def _is_trusted_proxy(peer_ip: str) -> bool:
+    if not peer_ip:
+        return False
+    trusted = {h.strip() for h in str(getattr(settings, "TRUSTED_PROXIES", "")).split(",") if h.strip()}
+    return peer_ip in trusted
+
+
+def _is_valid_ip(val: str) -> bool:
+    try:
+        ipaddress.ip_address(val)
+        return True
+    except ValueError:
+        return False
+
+
 def _extract_ip(request: Request) -> str:
-    for header_name in ("cf-connecting-ip", "true-client-ip", "x-forwarded-for", "x-real-ip"):
-        val = request.headers.get(header_name)
-        if val and val.strip():
-            return val.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
+    peer_ip = (request.client.host if request.client and request.client.host else "").strip()
+    if _is_trusted_proxy(peer_ip):
+        for header_name in ("cf-connecting-ip", "true-client-ip", "x-forwarded-for", "x-real-ip"):
+            val = request.headers.get(header_name)
+            if val and val.strip():
+                cand = val.split(",")[0].strip()
+                if _is_valid_ip(cand):
+                    return cand
+    if peer_ip:
+        return peer_ip
     return "unknown"
 
 
@@ -38,8 +63,12 @@ def _match_limit(path: str) -> Tuple[str, int, int]:
 
 def _check_memory_limit(key: str, max_req: int, window_s: int) -> bool:
     now = time.monotonic()
-    q = _memory_buckets[key]
     cutoff = now - window_s
+    if len(_memory_buckets) > MAX_MEMORY_BUCKETS:
+        stale = [k for k, dq in _memory_buckets.items() if not dq or dq[-1] < cutoff]
+        for k in stale:
+            _memory_buckets.pop(k, None)
+    q = _memory_buckets[key]
     while q and q[0] < cutoff:
         q.popleft()
     if len(q) >= max_req:

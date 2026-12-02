@@ -40,21 +40,24 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# 3. Cài đặt các thư viện Deep Learning & Computer Vision chuyên dụng
-# Cài đặt PyTorch CPU (hoặc tương thích CUDA), Ultralytics YOLOv8, MediaPipe và OpenCV
+# 3. Cài đặt các thư viện Deep Learning & Computer Vision chuyên dụng (ghim phiên bản)
 RUN pip install --no-cache-dir \
-    torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
+    torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir \
-    ultralytics \
+    ultralytics==8.3.40 \
     mediapipe==0.10.18 \
-    opencv-python-headless
+    opencv-python-headless==4.10.0.84
 
-# 4. Tải trước trọng số mô hình YOLOv8n để worker có thể chạy offline hoàn toàn
-RUN mkdir -p /root/.config/ultralytics && \
+# 4. Tạo người dùng không đặc quyền và tải trước trọng số mô hình YOLOv8n
+RUN groupadd -r oculide && useradd -r -g oculide -u 1001 -m oculide && \
+    mkdir -p /home/oculide/.config/ultralytics /app/uploads/snapshots /app/logs /app/data && \
     python -c "from ultralytics import YOLO; model = YOLO('yolov8n.pt')" || true
 
-# 5. Sao chép mã nguồn backend
+# 5. Sao chép mã nguồn backend & phân quyền non-root
 COPY . /app
+RUN chown -R oculide:oculide /app /home/oculide/.config
+
+USER oculide:oculide
 
 # Khởi chạy Celery Worker lắng nghe hàng đợi 'proctoring'
 CMD ["celery", "-A", "celery_app", "worker", "-Q", "proctoring", "--loglevel=info", "--concurrency=2"]

@@ -23,6 +23,7 @@ wheels/
 .installed.cfg
 *.egg
 .pytest_cache/
+.coverage
 celerybeat-schedule*
 *.pt
 
@@ -78,3 +79,7 @@ docs/srs_tables_extracted.txt
 docs/citations.txt
 docs/domain_classes.txt
 .agents/
+
+# Runtime session cache & uploaded tutorial videos
+backend/data/active_sessions.json
+docs/demo_videos/

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Header, BackgroundTasks, Request
 from typing import Dict, Any, Optional
 from datetime import datetime, timedelta
+import ipaddress
 import logging
 import secrets
 
@@ -27,57 +28,58 @@ from core.config import settings
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+def _is_valid_ip_str(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    try:
+        ipaddress.ip_address(value.strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _is_trusted_proxy_peer(request: Request) -> bool:
+    peer = (request.client.host if request.client and request.client.host else "").strip()
+    if peer in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return True
+    trusted = {h.strip() for h in str(getattr(settings, "TRUSTED_PROXIES", "")).split(",") if h.strip()}
+    return peer in trusted
+
+
 def extract_client_ip(request: Request) -> str:
     """
-    Bóc tách địa chỉ IP thực tế của client (IP thật, tránh lưu IP ảo 127.0.0.1 hay card mạng ảo):
-    1. Header X-Client-Public-IP do frontend resolver hoặc reverse proxy truyền
-    2. Cloudflare header CF-Connecting-IP
-    3. True-Client-IP
-    4. X-Real-IP
-    5. X-Forwarded-For (lấy IP client hợp lệ đầu tiên)
-    6. Socket client host (nếu là IP thật, không phải loopback)
-    7. Fallback Local Dev: Lấy IP card mạng thật (Wi-Fi/Ethernet) đang hoạt động thay vì loopback 127.0.0.1
+    Bóc tách địa chỉ IP client an toàn (chỉ tin cậy header proxy khi peer nằm trong TRUSTED_PROXIES
+    và luôn xác thực định dạng IPv4/IPv6 để chống giả mạo IP / Log Injection).
     """
-    # 1. Header do client hoặc reverse proxy truyền
-    client_public_ip = request.headers.get("x-client-public-ip")
-    if client_public_ip and client_public_ip.strip():
-        ip = client_public_ip.split(",")[0].strip()
-        if ip and ip.lower() not in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "null", "undefined"):
-            return ip
+    if _is_trusted_proxy_peer(request):
+        # 1. Header do frontend resolver / reverse proxy truyền (chỉ chấp nhận khi qua peer tin cậy)
+        client_public_ip = request.headers.get("x-client-public-ip")
+        if client_public_ip and client_public_ip.strip():
+            ip = client_public_ip.split(",")[0].strip()
+            if _is_valid_ip_str(ip) and ip.lower() not in ("127.0.0.1", "::1", "0.0.0.0"):
+                return ip
 
-    # 2. Cloudflare
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip and cf_ip.strip():
-        return cf_ip.strip()
+        for hdr in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
+            raw = request.headers.get(hdr)
+            if raw and _is_valid_ip_str(raw.strip()):
+                return raw.strip()
 
-    # 3. True-Client-IP
-    true_ip = request.headers.get("true-client-ip")
-    if true_ip and true_ip.strip():
-        return true_ip.strip()
+        forwarded_for = request.headers.get("x-forwarded-for")
+        if forwarded_for and forwarded_for.strip():
+            ips = [i.strip() for i in forwarded_for.split(",") if _is_valid_ip_str(i.strip())]
+            for cand in ips:
+                if cand.lower() not in ("127.0.0.1", "::1", "0.0.0.0"):
+                    return cand
+            if ips:
+                return ips[0]
 
-    # 4. Nginx / Reverse Proxy Real IP
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip and real_ip.strip():
-        return real_ip.strip()
-
-    # 5. Standard X-Forwarded-For
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for and forwarded_for.strip():
-        ips = [i.strip() for i in forwarded_for.split(",") if i.strip()]
-        for cand in ips:
-            if cand.lower() not in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "null", "undefined"):
-                return cand
-        if ips:
-            return ips[0]
-
-    # 6. Socket Host
+    # 2. Socket Host trực tiếp
     if request.client and request.client.host:
         host = request.client.host.strip()
-        if host.lower() not in ("127.0.0.1", "::1", "localhost"):
+        if _is_valid_ip_str(host) and host.lower() not in ("127.0.0.1", "::1"):
             return host
 
-    # 7. Fallback khi truy cập local loopback (tránh lưu IP ảo 127.0.0.1):
-    # Lấy IP card mạng vật lý đang kết nối định tuyến ra ngoài (Wi-Fi / LAN)
+    # 3. Fallback local loopback
     try:
         import socket
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -85,7 +87,7 @@ def extract_client_ip(request: Request) -> str:
         s.connect(('8.8.8.8', 80))
         real_local_ip = s.getsockname()[0]
         s.close()
-        if real_local_ip and real_local_ip != "127.0.0.1":
+        if _is_valid_ip_str(real_local_ip) and real_local_ip != "127.0.0.1":
             return real_local_ip
     except Exception:
         pass
@@ -140,21 +142,22 @@ async def register(
             detail="Email đã được đăng ký trên hệ thống"
         )
     
+    # Ép cứng vai trò 'student' ở phía máy chủ để chặn leo thang đặc quyền khi tự đăng ký công khai
     new_user = create_user(
         username=username,
         password=user_data.password,
         email=clean_email,
         full_name=user_data.full_name,
-        role=user_data.role,
+        role="student",
         student_id=user_data.student_id
     )
 
-    # Tự động gửi email xác nhận tạo tài khoản thành công kèm thông tin đăng nhập
+    # Tự động gửi email xác nhận tạo tài khoản thành công (không gửi mật khẩu thô qua email)
     background_tasks.add_task(
         EmailService.send_account_credentials_email,
         to_email=new_user["email"],
         username=new_user["username"],
-        raw_password=user_data.password,
+        raw_password="(Đã ẩn vì lý do bảo mật — sử dụng mật khẩu bạn đã thiết lập)",
         full_name=new_user["full_name"],
         role=new_user["role"],
         ma_dinh_danh=new_user.get("student_id") or new_user.get("ma_dinh_danh")
@@ -231,6 +234,13 @@ async def login(credentials: LoginRequest, request: Request):
 
     # 3. Trường hợp sai tài khoản hoặc sai mật khẩu (KHÔNG set is_active = False)
     if not user or not is_password_valid:
+        if len(_FAILED_LOGIN_TRACKER) > 5000:
+            stale_keys = [
+                k for k, v in _FAILED_LOGIN_TRACKER.items()
+                if (now - v["last_failed"]).total_seconds() > FAILED_WINDOW_SECONDS
+            ]
+            for k in stale_keys:
+                _FAILED_LOGIN_TRACKER.pop(k, None)
         info = _FAILED_LOGIN_TRACKER.get(track_key)
         if not info or (now - info["last_failed"]).total_seconds() > FAILED_WINDOW_SECONDS:
             info = {"count": 1, "last_failed": now}
@@ -439,22 +449,62 @@ async def login(credentials: LoginRequest, request: Request):
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh_access_token(refresh_req: RefreshTokenRequest):
-    """Làm mới Access Token khi token cũ đã hết hạn bằng Refresh Token"""
+    """Làm mới Access Token bằng Refresh Token có kiểm tra thu hồi & xoay vòng (Rotation)"""
+    from services.session_manager import SessionManager
+    from services.system_settings_manager import SystemSettingsManager
+
     payload = decode_access_token(refresh_req.refresh_token)
     if not payload or payload.get("token_type") != "refresh":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token không hợp lệ hoặc đã hết hạn"
         )
-        
+
+    old_jti = payload.get("jti")
+    if SessionManager.is_jti_revoked(old_jti):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token đã được sử dụng hoặc bị thu hồi"
+        )
+
     user_id = payload.get("user_id")
-    user = get_user_by_id(int(user_id)) if user_id else None
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token không hợp lệ")
+    uid = int(user_id)
+
+    if SessionManager.is_token_issued_before_revocation(uid, payload.get("iat")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token đã hết hiệu lực do thay đổi bảo mật tài khoản"
+        )
+
+    session_id = payload.get("sessionId")
+    if session_id and not SessionManager.is_session_valid(uid, str(session_id)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Phiên làm việc đã đăng xuất hoặc bị thu hồi"
+        )
+
+    user = get_user_by_id(uid)
     if not user or not user.get("is_active", True):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản không tồn tại hoặc đã bị khóa"
         )
-        
+
+    sys_settings = SystemSettingsManager.get_settings()
+    if sys_settings.maintenance_mode and (user.get("role") or "").lower() != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "MAINTENANCE_MODE",
+                "message": sys_settings.maintenance_message or "Hệ thống đang được bảo trì định kỳ.",
+            },
+        )
+
+    # Thu hồi ngay refresh token cũ (Rotation) để chống tái sử dụng
+    SessionManager.revoke_jti(old_jti)
+
     token_data = {
         "sub": str(user["user_id"]),
         "user_id": user["user_id"],
@@ -463,7 +513,7 @@ async def refresh_access_token(refresh_req: RefreshTokenRequest):
         "email": user["email"],
         "full_name": user["full_name"],
         "must_change_password": user.get("must_change_password", False),
-        "sessionId": payload.get("sessionId"),
+        "sessionId": session_id,
     }
     new_access_token = create_access_token(token_data)
     new_refresh_token = create_refresh_token(token_data)
@@ -488,40 +538,31 @@ async def forgot_password(
     request_data: ForgotPasswordRequest,
     background_tasks: BackgroundTasks
 ):
-    """Yêu cầu khôi phục mật khẩu qua Email"""
+    """Yêu cầu khôi phục mật khẩu qua Email (trả phản hồi đồng nhất chống Account Enumeration)"""
     email = request_data.email.strip().lower()
     user = get_user_by_email(email)
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Email này chưa được đăng ký trong hệ thống."
+    if user and user.get("is_active", True):
+        reset_token = secrets.token_urlsafe(32)
+        create_password_reset_token(user["user_id"], reset_token, expires_minutes=15)
+
+        background_tasks.add_task(
+            EmailService.send_password_reset_email,
+            to_email=user["email"],
+            reset_token=reset_token,
+            full_name=user.get("full_name") or user["username"]
         )
-    if not user.get("is_active", True):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Tài khoản của bạn hiện đang bị khóa. Vui lòng liên hệ quản trị viên."
-        )
-    
-    reset_token = secrets.token_urlsafe(32)
-    create_password_reset_token(user["user_id"], reset_token, expires_minutes=15)
-    
-    # Gửi email khôi phục ngầm qua BackgroundTasks để tối ưu tốc độ phản hồi
-    background_tasks.add_task(
-        EmailService.send_password_reset_email,
-        to_email=user["email"],
-        reset_token=reset_token,
-        full_name=user.get("full_name") or user["username"]
-    )
-    
+
     return {
-        "message": f"Liên kết khôi phục mật khẩu đã được gửi tới email {email}.",
+        "message": f"Nếu email {email} đã được đăng ký và đang hoạt động, liên kết khôi phục mật khẩu đã được gửi.",
         "reset_link": None,
         "token": None
     }
 
 @router.post("/reset-password")
 async def reset_password(request_data: ResetPasswordRequest):
-    """Đặt lại mật khẩu bằng Token từ email khôi phục"""
+    """Đặt lại mật khẩu bằng Token từ email khôi phục và thu hồi toàn bộ phiên cũ"""
+    from services.session_manager import SessionManager
+
     user_id = verify_password_reset_token(request_data.token)
     if not user_id:
         raise HTTPException(
@@ -531,6 +572,7 @@ async def reset_password(request_data: ResetPasswordRequest):
     
     change_user_password(user_id, request_data.new_password)
     mark_password_reset_token_used(request_data.token)
+    SessionManager.revoke_all_user_tokens(int(user_id))
     
     try:
         user = get_user_by_id(user_id)
@@ -551,16 +593,44 @@ async def update_profile(
     profile_data: UserProfileUpdateRequest,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Cập nhật thông tin tài khoản cá nhân"""
+    """Cập nhật thông tin tài khoản cá nhân (kiểm tra tên miền/trùng email, URL avatar và không cho SV tự sửa MSSV)"""
+    from services.system_settings_manager import SystemSettingsManager, is_email_domain_allowed
+
+    clean_email = None
+    if profile_data.email is not None:
+        clean_email = profile_data.email.strip().lower()
+        sys_settings = SystemSettingsManager.get_settings()
+        allowed_setting = (sys_settings.allowed_email_domain or "").strip()
+        if allowed_setting and not is_email_domain_allowed(clean_email, allowed_setting):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Email phải thuộc tên miền được hệ thống cho phép ({allowed_setting})"
+            )
+        existing_email_owner = get_user_by_email(clean_email)
+        if existing_email_owner and existing_email_owner.get("user_id") != current_user["user_id"]:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email này đã được sử dụng")
+
+    safe_avatar_url = profile_data.avatar_url
+    if safe_avatar_url is not None and safe_avatar_url.strip():
+        av = safe_avatar_url.strip()
+        if not (av.startswith("https://") or av.startswith("/uploads/") or av.startswith("/")):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Đường dẫn avatar không hợp lệ")
+        if av.startswith("//"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Đường dẫn avatar không hợp lệ")
+        safe_avatar_url = av
+
+    # Sinh viên không được tự thay đổi mã số sinh viên (identifier_code)
+    safe_student_id = profile_data.student_id if current_user.get("role") == "admin" else None
+
     updated = update_user_profile(
         user_id=current_user["user_id"],
         full_name=profile_data.full_name,
-        email=profile_data.email,
-        student_id=profile_data.student_id,
+        email=clean_email,
+        student_id=safe_student_id,
         department=profile_data.department,
         academic_rank=profile_data.academic_rank,
         phone_number=profile_data.phone_number,
-        avatar_url=profile_data.avatar_url
+        avatar_url=safe_avatar_url
     )
     return updated
 
@@ -569,7 +639,9 @@ async def change_password(
     password_data: ChangePasswordRequest,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Đổi mật khẩu người dùng"""
+    """Đổi mật khẩu người dùng và thu hồi toàn bộ phiên cũ"""
+    from services.session_manager import SessionManager
+
     user = get_user_by_id(current_user["user_id"])
     if not user or not verify_password(password_data.current_password, user["password_hash"]):
         raise HTTPException(
@@ -577,6 +649,7 @@ async def change_password(
             detail="Mật khẩu hiện tại không chính xác"
         )
     change_user_password(current_user["user_id"], password_data.new_password)
+    SessionManager.revoke_all_user_tokens(int(current_user["user_id"]))
     
     try:
         create_system_log(
@@ -656,14 +729,18 @@ async def session_heartbeat(
 
 @router.post("/logout")
 async def logout_session(request: Request):
-    """Đăng xuất chủ động và giải phóng ngay activeSessionId để thiết bị khác đăng nhập được luôn."""
+    """Đăng xuất chủ động, thu hồi JTI và giải phóng activeSessionId khi khớp phiên hiện tại."""
     from services.session_manager import SessionManager
 
     auth_header = request.headers.get("authorization") or ""
     token = auth_header.replace("Bearer ", "").strip()
     payload = decode_access_token(token) if token else None
-    if payload and payload.get("user_id"):
-        SessionManager.clear_session(int(payload["user_id"]))
+    if payload and payload.get("user_id") and payload.get("token_type") == "access":
+        uid = int(payload["user_id"])
+        token_sid = payload.get("sessionId")
+        if token_sid is None or SessionManager.is_session_valid(uid, str(token_sid)):
+            SessionManager.clear_session(uid)
+        SessionManager.revoke_jti(payload.get("jti"))
 
     return {"message": "Đã đăng xuất và giải phóng phiên làm việc."}
 

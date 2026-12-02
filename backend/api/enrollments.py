@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends, status
 from typing import List, Dict, Any
 
 from schemas.enrollment import EnrollmentCreateRequest, EnrollmentResponse
-from core.permissions import get_current_user, instructor_or_admin_required
+from core.permissions import get_current_user, instructor_or_admin_required, verify_room_access
 from database.enrollment_db import (
     enroll_student,
     get_enrollments_by_room,
@@ -44,6 +44,8 @@ async def list_room_enrollments(
         
     if current_user["role"] == "student" and not is_student_enrolled(room_id, current_user["user_id"]):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bạn chưa được ghi danh trong phòng này")
+    if current_user["role"] == "instructor":
+        verify_room_access(room_id, current_user)
         
     return get_enrollments_by_room(room_id)
 
@@ -72,6 +74,11 @@ async def check_student_enrolled(
     student_id: int,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Kiểm tra sinh viên đã được ghi danh trong phòng hay chưa"""
+    """Kiểm tra sinh viên đã được ghi danh trong phòng hay chưa (chống thăm dò sinh viên khác)"""
+    role = (current_user.get("role") or "").lower()
+    if role == "student" and student_id != current_user["user_id"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền kiểm tra ghi danh của sinh viên khác")
+    if role == "instructor":
+        verify_room_access(room_id, current_user)
     enrolled = is_student_enrolled(room_id, student_id)
     return {"enrolled": enrolled}

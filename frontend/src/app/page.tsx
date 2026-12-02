@@ -14,15 +14,51 @@ import {
   CheckCircle2,
   GraduationCap,
   ShieldCheck,
-  FileText
+  FileText,
+  PlayCircle,
+  UserCheck,
+  ExternalLink
 } from 'lucide-react';
 import InstitutionalFooter from '@/components/common/InstitutionalFooter';
 import BrandLogo from '@/components/common/BrandLogo';
 import HeroInteractivePreview from '@/components/home/HeroInteractivePreview';
 
+const GUIDE_CONTENT = {
+  student: {
+    label: 'Dành cho Sinh viên',
+    embedUrl: 'https://www.youtube-nocookie.com/embed/6AKgRU1FIsk?rel=0',
+    watchUrl: 'https://youtu.be/6AKgRU1FIsk',
+    title: 'Quy trình tham gia ca thi & nộp bài trên Oculide',
+    steps: [
+      'Đăng nhập bằng tài khoản hoặc email @dtu.edu.vn và theo dõi lịch thi trên Dashboard.',
+      'Mở mục Phòng thi, chọn phòng đang mở hoặc nhập Mã phòng & Passcode.',
+      'Hoàn tất bước Kiểm tra Camera, Micro & kết nối mạng trước khi vào thi.',
+      'Đọc đề, lập trình trực tiếp trên IDE (Python/C++/Java), chạy thử và nộp bài chấm tự động.',
+      'Theo dõi trạng thái chấm (AC/WA/TLE), điểm số và nhật ký giám sát AI minh bạch.',
+      'Cập nhật hồ sơ cá nhân và đổi mật khẩu định kỳ để bảo mật tài khoản.',
+    ],
+  },
+  instructor: {
+    label: 'Dành cho Giảng viên',
+    embedUrl: 'https://www.youtube-nocookie.com/embed/j6iJZx8Nsr4?rel=0',
+    watchUrl: 'https://youtu.be/j6iJZx8Nsr4',
+    title: 'Quy trình tổ chức thi, Import Excel & Giám sát AI',
+    steps: [
+      'Đăng nhập tài khoản Giảng viên và theo dõi tổng quan lớp học phần, ca thi đang mở.',
+      'Tạo lớp học phần mới và Import danh sách sinh viên từ file Excel (@dtu.edu.vn).',
+      'Xây dựng Ngân hàng câu hỏi lập trình (test case công khai/ẩn) và bộ đề thi.',
+      'Tạo phòng Thực hành (LAB) / Giữa kỳ (MIDTERM), cài đặt Passcode và Mở/Đóng phòng.',
+      'Giám sát trực tiếp qua lưới webcam LiveKit, điểm rủi ro AI, chat riêng và mở khóa phiên.',
+      'Xem bảng điểm tổng hợp, quét đạo văn mã nguồn, công bố điểm và xuất báo cáo Excel.',
+    ],
+  },
+} as const;
+
 export default function HomePage() {
   const [theme, setTheme] = useState<'dark' | 'light'>('light');
   const [mounted, setMounted] = useState(false);
+  const [guideRole, setGuideRole] = useState<'student' | 'instructor'>('student');
+  const activeGuide = GUIDE_CONTENT[guideRole];
 
   useEffect(() => {
     setMounted(true);
@@ -93,6 +129,7 @@ export default function HomePage() {
           <div className="flex items-center gap-6 pr-12">
             <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-slate-700 dark:text-slate-300">
               <a href="#features" className="hover:text-brand-700 dark:hover:text-[#deb5c0]">Cấu trúc nghiệp vụ</a>
+              <a href="#guide" className="hover:text-brand-700 dark:hover:text-[#deb5c0]">Hướng dẫn sử dụng</a>
               <a href="#standards" className="hover:text-brand-700 dark:hover:text-[#deb5c0]">Quy chuẩn học thuật</a>
               <a href="#footer" className="hover:text-brand-700 dark:hover:text-[#deb5c0]">Đặc tả kỹ thuật</a>
             </nav>
@@ -286,6 +323,109 @@ export default function HomePage() {
                 </div>
               </div>
 
+            </div>
+          </div>
+        </section>
+
+        {/* ── HƯỚNG DẪN SỬ DỤNG TRỰC QUAN (SINH VIÊN & GIẢNG VIÊN) ── */}
+        <section id="guide" className="border-t border-slate-300 bg-slate-50/70 py-14 sm:py-16 dark:border-white/10 dark:bg-[#121015]">
+          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+            <div className="mb-8 flex flex-col gap-4 border-b border-slate-300 pb-6 sm:flex-row sm:items-end sm:justify-between dark:border-white/10">
+              <div>
+                <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-brand-700 dark:text-[#deb5c0]">
+                  HƯỚNG DẪN SỬ DỤNG TRỰC QUAN
+                </span>
+                <h2 className="mt-1 font-serif text-2xl font-bold text-slate-900 dark:text-white">
+                  Video Hướng Dẫn Theo Vai Trò
+                </h2>
+              </div>
+
+              <div className="flex flex-wrap gap-2" role="tablist" aria-label="Chọn vai trò xem video hướng dẫn">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={guideRole === 'student'}
+                  onClick={() => setGuideRole('student')}
+                  className={`inline-flex items-center gap-2 rounded border px-4 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                    guideRole === 'student'
+                      ? 'border-brand-700 bg-brand-700 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-white/15 dark:bg-[#1c1820] dark:text-slate-300 dark:hover:bg-[#25202b]'
+                  }`}
+                >
+                  <GraduationCap className="h-4 w-4" />
+                  Dành cho Sinh viên
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={guideRole === 'instructor'}
+                  onClick={() => setGuideRole('instructor')}
+                  className={`inline-flex items-center gap-2 rounded border px-4 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                    guideRole === 'instructor'
+                      ? 'border-brand-700 bg-brand-700 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-white/15 dark:bg-[#1c1820] dark:text-slate-300 dark:hover:bg-[#25202b]'
+                  }`}
+                >
+                  <UserCheck className="h-4 w-4" />
+                  Dành cho Giảng viên
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-6 lg:grid-cols-12 lg:items-stretch">
+              <div className="lg:col-span-7">
+                <div className="aspect-video h-full w-full overflow-hidden rounded border border-slate-300 bg-black shadow-sm dark:border-white/15">
+                  <iframe
+                    key={guideRole}
+                    src={activeGuide.embedUrl}
+                    title={activeGuide.title}
+                    className="h-full w-full"
+                    loading="lazy"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allowFullScreen
+                  />
+                </div>
+              </div>
+
+              <div className="lg:col-span-5">
+                <div className="flex h-full flex-col justify-between rounded border border-slate-300 bg-white p-4 dark:border-white/10 dark:bg-[#1c1820]">
+                  <div>
+                    <div className="mb-2.5 flex items-center gap-2 border-b border-slate-200 pb-2 dark:border-white/10">
+                      <PlayCircle className="h-4 w-4 shrink-0 text-brand-700 dark:text-[#deb5c0]" />
+                      <h3 className="font-serif text-sm font-bold text-slate-900 dark:text-white">
+                        {activeGuide.title}
+                      </h3>
+                    </div>
+
+                    <ol className="space-y-1.5 text-xs leading-snug text-slate-700 dark:text-slate-300 font-serif">
+                      {activeGuide.steps.map((step, idx) => (
+                        <li key={idx} className="flex items-start gap-2.5">
+                          <span className="mt-0.5 flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-brand-50 font-mono text-[10px] font-bold text-brand-700 border border-brand-200 dark:bg-[#deb5c0]/10 dark:text-[#deb5c0] dark:border-[#deb5c0]/30">
+                            {idx + 1}
+                          </span>
+                          <span>{step}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+
+                  <div className="mt-2.5 flex items-center justify-between border-t border-slate-200 pt-2 text-[11px] dark:border-white/10">
+                    <span className="font-mono text-slate-500 dark:text-slate-400">
+                      {activeGuide.label}
+                    </span>
+                    <a
+                      href={activeGuide.watchUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-brand-700 hover:underline dark:text-[#deb5c0]"
+                    >
+                      Mở trên YouTube
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </section>

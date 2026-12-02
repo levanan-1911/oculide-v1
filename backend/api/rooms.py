@@ -10,7 +10,14 @@ from schemas.room import (
     RoomTemplateAssignRequest, RoomPublishStateUpdateRequest
 )
 from schemas.auth import JoinRoomRequest
-from core.permissions import get_current_user, instructor_or_admin_required, instructor_required, verify_room_access
+from core.permissions import (
+    get_current_user,
+    instructor_or_admin_required,
+    instructor_required,
+    verify_room_access,
+    verify_student_room_access,
+    sanitize_room_for_role,
+)
 from database.room_db import (
     create_room, get_room_by_id, get_room_by_code, get_rooms_by_instructor,
     get_all_rooms, get_rooms_for_student, update_room, delete_room, get_room_dashboard_data,
@@ -97,9 +104,9 @@ def _is_before_lobby_open(open_time: datetime) -> bool:
 @router.get("/templates")
 async def list_exam_templates(
     room_type: Optional[str] = None,
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
-    """Lấy danh sách các bộ đề mẫu có trong CSDL (BoDeMau)"""
+    """Lấy danh sách các bộ đề mẫu có trong CSDL (chỉ Giảng viên / Admin)"""
     instructor_id = current_user["user_id"] if current_user.get("role") == "instructor" else None
     return get_exam_templates(instructor_id=instructor_id, room_type=room_type)
 
@@ -112,7 +119,14 @@ async def get_lobby_room_info(
     lobby_data = get_room_lobby_details(room_code)
     if not lobby_data:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng chờ")
-    if _is_room_expired(lobby_data):
+
+    role = (current_user.get("role") or "").lower()
+    if role == "student":
+        verify_student_room_access(lobby_data, current_user)
+    else:
+        verify_room_access(int(lobby_data["room_id"]), current_user)
+
+    if _is_room_expired(lobby_data) or role == "student":
         lobby_data["passcode"] = None
 
     lobby_open_time = _room_lobby_opens_at(lobby_data)
@@ -121,12 +135,20 @@ async def get_lobby_room_info(
         room_status not in ("dang_dien_ra", "in_progress", "active")
         and lobby_open_time
         and _is_before_lobby_open(lobby_open_time)
-        and current_user.get("role") == "student"
+        and role == "student"
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Phòng chờ sẽ mở từ {lobby_open_time.strftime('%H:%M %d/%m/%Y')} (15 phút trước giờ bắt đầu)."
         )
+
+    if role == "student" and isinstance(lobby_data.get("attendees"), list):
+        uid = current_user.get("user_id")
+        lobby_data["attendees"] = [
+            {**att, "student_email": None}
+            for att in lobby_data["attendees"]
+            if att.get("user_id") == uid
+        ]
 
     return lobby_data
 
@@ -386,8 +408,9 @@ async def join_room_authenticated(
     existing_sess = get_student_exam_session(room["room_id"], student_id)
     session_id = existing_sess["session_id"] if existing_sess else None
 
+    safe_room = sanitize_room_for_role(room, current_user.get("role"))
     return {
-        **room,
+        **safe_room,
         "session_id": session_id,
         "class_code": class_meta.get("class_code") if class_meta else None,
         "class_name": class_meta.get("class_name") if class_meta else None,
@@ -408,6 +431,8 @@ async def save_device_check_endpoint(
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    if current_user.get("role") == "student":
+        verify_student_room_access(room, current_user)
 
     browser_info = payload.browser_info or request.headers.get("user-agent")
     device_res = save_student_device_check(
@@ -514,8 +539,9 @@ async def list_rooms(
     elif current_user["role"] == "instructor":
         return get_rooms_by_instructor(current_user["user_id"], skip=skip, limit=limit, room_type=room_type)
     else:
-        # Sinh viên: Lấy danh sách phòng theo lớp học phần / phiên thi của sinh viên
-        return get_rooms_for_student(current_user["user_id"], skip=skip, limit=limit, room_type=room_type)
+        # Sinh viên: Lấy danh sách phòng theo lớp học phần / phiên thi của sinh viên (ẩn passcode)
+        student_rooms = get_rooms_for_student(current_user["user_id"], skip=skip, limit=limit, room_type=room_type)
+        return [sanitize_room_for_role(r, "student") for r in student_rooms]
 
 @router.get("/public/{room_code}", response_model=PublicRoomResponse)
 async def get_public_room_info(room_code: str):
@@ -551,10 +577,14 @@ async def get_room_details(
     room_id: int,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Xem cấu hình chi tiết của phòng"""
+    """Xem cấu hình chi tiết của phòng (kiểm tra quyền truy cập và ẩn passcode với sinh viên)"""
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    if current_user.get("role") == "student":
+        verify_student_room_access(room, current_user)
+        return sanitize_room_for_role(room, "student")
+    verify_room_access(room_id, current_user)
     return room
 
 @router.put("/{room_id}", response_model=RoomResponse)
@@ -602,6 +632,27 @@ async def update_room_details(
     updated = update_room(room_id, **dumped)
     return updated
 
+def _verify_template_assignable(template_id: Optional[int], current_user: Dict[str, Any]) -> None:
+    """Chặn giảng viên gán bộ đề cuối kỳ niêm phong hoặc bộ đề thuộc quyền sở hữu người khác."""
+    if template_id is None or current_user.get("role") == "admin":
+        return
+    from database.template_db import get_template_detail
+    tpl = get_template_detail(str(template_id))
+    if not tpl:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bộ đề mẫu")
+    tpl_type = str(tpl.get("type") or "").lower()
+    if tpl_type in ("final", "final_exam", "cuoi_ky"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Giảng viên không có quyền gán đề thi cuối kỳ niêm phong"
+        )
+    if tpl.get("instructor_id") and tpl.get("instructor_id") != current_user.get("user_id"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Không có quyền sử dụng bộ đề của giảng viên khác"
+        )
+
+
 @router.patch("/{room_id}/template")
 async def assign_room_template(
     room_id: int,
@@ -614,6 +665,7 @@ async def assign_room_template(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
     if current_user["role"] != "admin" and room["instructor_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa phòng này")
+    _verify_template_assignable(payload.template_id, current_user)
 
     updated = update_room(room_id, template_id=payload.template_id)
     return {
@@ -634,6 +686,7 @@ async def assign_room_template_by_code(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
     if current_user["role"] != "admin" and room["instructor_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa phòng này")
+    _verify_template_assignable(payload.template_id, current_user)
 
     updated = update_room(room["room_id"], template_id=payload.template_id)
     return {
@@ -796,6 +849,23 @@ async def get_scoreboard(
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    if current_user.get("role") == "student":
+        verify_student_room_access(room, current_user)
+        import json
+        cfg = {}
+        raw_cfg = room.get("proctoring_config")
+        if isinstance(raw_cfg, dict):
+            cfg = raw_cfg
+        elif isinstance(raw_cfg, str) and raw_cfg.strip():
+            try:
+                cfg = json.loads(raw_cfg)
+            except Exception:
+                cfg = {}
+        default_pub = cfg.get("autoPublishResults", str(room.get("room_type") or "").lower() != "exam")
+        if not cfg.get("results_published", default_pub):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bảng điểm phòng thi chưa được công bố")
+    else:
+        verify_room_access(room_id, current_user)
     return get_room_scoreboard(room_id)
 
 @router.get("/{room_id}/exam-content")
@@ -808,7 +878,7 @@ async def get_room_exam_content(
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
 
-    # Quy chế khảo thí: Nếu sinh viên đã nộp bài hoặc bị khóa do vi phạm, chặn truy cập lại nội dung đề thi
+    # Quy chế khảo thí: Chặn sinh viên chưa ghi danh, phòng chưa mở, đã nộp bài, hoặc đang bị khóa
     if current_user.get("role") == "student":
         student_id = current_user["user_id"]
         if is_student_already_submitted(room_id, student_id):
@@ -823,6 +893,9 @@ async def get_room_exam_content(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bài thi của bạn đang bị khóa do vi phạm quy chế. Vui lòng liên hệ Giảng viên để được phê duyệt mở khóa từ xa."
             )
+        verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
+    else:
+        verify_room_access(room_id, current_user)
 
     include_hidden = current_user.get("role") in ("instructor", "admin")
     return get_exam_content_for_room(room_id, include_hidden_tests=include_hidden)
@@ -941,6 +1014,7 @@ async def list_room_enrollments(
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
     """Lấy danh sách sinh viên ghi danh trong phòng"""
+    verify_room_access(room_id, current_user)
     return get_enrollments_by_room(room_id)
 
 @router.post("/{room_id}/enrollments")
@@ -950,6 +1024,7 @@ async def add_room_enrollments(
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
     """Ghi danh danh sách sinh viên vào phòng"""
+    verify_room_access(room_id, current_user)
     added = 0
     for sid in data.student_ids:
         try:
@@ -966,5 +1041,6 @@ async def remove_student_from_room(
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
     """Xóa sinh viên khỏi phòng"""
+    verify_room_access(room_id, current_user)
     remove_enrollment(room_id, student_id)
     return None

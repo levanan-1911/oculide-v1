@@ -48,6 +48,12 @@ class BackupService:
         else:
             abs_target_path = str(target_path.resolve()).replace("\\", "/")
 
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_]+", str(settings.DATABASE_NAME or "")):
+            raise ValueError("Tên cơ sở dữ liệu không hợp lệ cho lệnh sao lưu")
+        if "'" in abs_target_path or ";" in abs_target_path or "\n" in abs_target_path or "\r" in abs_target_path:
+            raise ValueError("Đường dẫn tệp sao lưu chứa ký tự không hợp lệ")
+
         conn_str = _build_connection_string(settings.DATABASE_SERVER)
         try:
             # SQL Server bắt buộc chạy câu lệnh BACKUP ngoài Transaction

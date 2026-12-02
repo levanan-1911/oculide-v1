@@ -801,7 +801,14 @@ def enroll_student_to_class(
         """, (real_class_id, real_student_id))
         existing = cursor.fetchone()
         if existing:
-            return {"enrollment_id": existing[0], "ma_dong": existing[0], "status": existing[1], "already_enrolled": True}
+            return {
+                "enrollment_id": existing[0],
+                "ma_dong": existing[0],
+                "class_id": real_class_id,
+                "student_id": real_student_id,
+                "status": existing[1],
+                "already_enrolled": True,
+            }
 
         cursor.execute("""
             INSERT INTO ClassEnrollments (class_id, student_id, enrolled_by, status, enrolled_at)

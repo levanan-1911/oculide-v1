@@ -532,8 +532,15 @@ def delete_user(user_id: int) -> bool:
         conn.close()
 
 # ─── PASSWORD RESET TOKEN FUNCTIONS (DÙNG CHO FORGOT/RESET PASSWORD) ──────────
+def _hash_reset_token(token: str) -> str:
+    """Băm SHA-256 token đặt lại mật khẩu trước khi lưu/đối chiếu trong CSDL."""
+    import hashlib
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+
+
 def create_password_reset_token(user_id: int, token: str, expires_minutes: int = 15) -> bool:
-    """Lưu token khôi phục mật khẩu vào bảng AuthTokens"""
+    """Lưu mã băm SHA-256 của token khôi phục mật khẩu vào bảng AuthTokens"""
+    token_digest = _hash_reset_token(token)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -544,11 +551,11 @@ def create_password_reset_token(user_id: int, token: str, expires_minutes: int =
             WHERE user_id = ? AND token_type = 'reset_password' AND is_used = 0
         """, (user_id,))
         
-        # Thêm token mới
+        # Thêm token mới dưới dạng SHA-256 digest
         cursor.execute("""
             INSERT INTO AuthTokens (user_id, token_hash, token_type, expires_at, is_used, is_revoked)
             VALUES (?, ?, 'reset_password', DATEADD(minute, ?, GETDATE()), 0, 0)
-        """, (user_id, token, expires_minutes))
+        """, (user_id, token_digest, expires_minutes))
         conn.commit()
         return True
     finally:
@@ -557,6 +564,7 @@ def create_password_reset_token(user_id: int, token: str, expires_minutes: int =
 
 def verify_password_reset_token(token: str) -> Optional[int]:
     """Kiểm tra token reset có hợp lệ, chưa sử dụng và chưa hết hạn không. Trả về user_id"""
+    token_digest = _hash_reset_token(token)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -568,7 +576,7 @@ def verify_password_reset_token(token: str) -> Optional[int]:
               AND is_used = 0 
               AND is_revoked = 0 
               AND expires_at > GETDATE()
-        """, (token,))
+        """, (token_digest,))
         row = cursor.fetchone()
         if row:
             return row[0]
@@ -579,6 +587,7 @@ def verify_password_reset_token(token: str) -> Optional[int]:
 
 def mark_password_reset_token_used(token: str) -> bool:
     """Đánh dấu token reset mật khẩu đã được sử dụng"""
+    token_digest = _hash_reset_token(token)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -586,7 +595,7 @@ def mark_password_reset_token_used(token: str) -> bool:
             UPDATE AuthTokens 
             SET is_used = 1, revoked_at = GETDATE()
             WHERE token_hash = ?
-        """, (token,))
+        """, (token_digest,))
         conn.commit()
         return cursor.rowcount > 0
     finally:

@@ -6,9 +6,44 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+try:
+    import redis as _redis_sync
+except ImportError:
+    _redis_sync = None
+
 HEARTBEAT_TIMEOUT_SECONDS = 60
+REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 3600
 SESSIONS_FILE = Path(__file__).resolve().parent.parent / "data" / "active_sessions.json"
 _LOCK = threading.Lock()
+_REVOKED_JTIS_MEM: Dict[str, float] = {}
+_REVOKED_BEFORE_MEM: Dict[str, float] = {}
+_REDIS_CLIENT = None
+_REDIS_INIT_ATTEMPTED = False
+
+
+def _get_redis():
+    global _REDIS_CLIENT, _REDIS_INIT_ATTEMPTED
+    if _redis_sync is None:
+        return None
+    if _REDIS_INIT_ATTEMPTED:
+        return _REDIS_CLIENT
+    _REDIS_INIT_ATTEMPTED = True
+    try:
+        from core.config import settings
+        client = _redis_sync.Redis(
+            host=settings.REDIS_HOST,
+            port=settings.REDIS_PORT,
+            password=settings.REDIS_PASSWORD if settings.REDIS_PASSWORD else None,
+            db=settings.REDIS_DB,
+            socket_timeout=0.5,
+            socket_connect_timeout=0.5,
+            decode_responses=True,
+        )
+        client.ping()
+        _REDIS_CLIENT = client
+    except Exception:
+        _REDIS_CLIENT = None
+    return _REDIS_CLIENT
 
 
 def parse_device_info(user_agent: str, client_ip: str = "") -> str:
@@ -64,6 +99,15 @@ class SessionManager:
 
     @classmethod
     def get_session(cls, user_id: int) -> Optional[Dict[str, Any]]:
+        r = _get_redis()
+        if r is not None:
+            try:
+                raw = r.get(f"oculide:session:{user_id}")
+                if raw:
+                    return json.loads(raw)
+                return None
+            except Exception:
+                pass
         with _LOCK:
             data = cls._load_all()
             return data.get(str(user_id))
@@ -76,20 +120,37 @@ class SessionManager:
         return (time.time() - last_hb) < HEARTBEAT_TIMEOUT_SECONDS
 
     @classmethod
+    def is_session_valid(cls, user_id: int, session_id: str) -> bool:
+        """Kiểm tra sessionId trong JWT vẫn khớp với phiên đang được phép hoạt động của user."""
+        if not session_id:
+            return False
+        rec = cls.get_session(user_id)
+        if not rec:
+            return False
+        return rec.get("activeSessionId") == session_id
+
+    @classmethod
     def create_session(
         cls,
         user_id: int,
         device_info: str,
         is_locked_in_exam: bool = False,
     ) -> Dict[str, Any]:
+        record = {
+            "activeSessionId": str(uuid.uuid4()),
+            "lastHeartbeatAt": time.time(),
+            "deviceInfo": device_info,
+            "isLockedInExam": bool(is_locked_in_exam),
+        }
+        r = _get_redis()
+        if r is not None:
+            try:
+                r.set(f"oculide:session:{user_id}", json.dumps(record), ex=REFRESH_TOKEN_TTL_SECONDS)
+                return record
+            except Exception:
+                pass
         with _LOCK:
             data = cls._load_all()
-            record = {
-                "activeSessionId": str(uuid.uuid4()),
-                "lastHeartbeatAt": time.time(),
-                "deviceInfo": device_info,
-                "isLockedInExam": bool(is_locked_in_exam),
-            }
             data[str(user_id)] = record
             cls._save_all(data)
             return record
@@ -103,6 +164,23 @@ class SessionManager:
     ) -> bool:
         if not session_id:
             return False
+        r = _get_redis()
+        if r is not None:
+            try:
+                key = f"oculide:session:{user_id}"
+                raw = r.get(key)
+                if not raw:
+                    return False
+                record = json.loads(raw)
+                if record.get("activeSessionId") != session_id:
+                    return False
+                record["lastHeartbeatAt"] = time.time()
+                if is_locked_in_exam is not None:
+                    record["isLockedInExam"] = bool(is_locked_in_exam)
+                r.set(key, json.dumps(record), ex=REFRESH_TOKEN_TTL_SECONDS)
+                return True
+            except Exception:
+                pass
         with _LOCK:
             data = cls._load_all()
             record = data.get(str(user_id))
@@ -117,6 +195,12 @@ class SessionManager:
 
     @classmethod
     def clear_session(cls, user_id: int) -> None:
+        r = _get_redis()
+        if r is not None:
+            try:
+                r.delete(f"oculide:session:{user_id}")
+            except Exception:
+                pass
         with _LOCK:
             data = cls._load_all()
             if str(user_id) in data:
@@ -124,11 +208,100 @@ class SessionManager:
                 cls._save_all(data)
 
     @classmethod
+    def revoke_all_user_tokens(cls, user_id: int) -> None:
+        """Thu hồi toàn bộ token đã cấp trước thời điểm hiện tại (khi đổi/reset mật khẩu hoặc khóa)."""
+        cls.clear_session(user_id)
+        now = time.time()
+        r = _get_redis()
+        if r is not None:
+            try:
+                r.set(f"oculide:revoked_before:{user_id}", str(now), ex=REFRESH_TOKEN_TTL_SECONDS)
+            except Exception:
+                pass
+        with _LOCK:
+            _REVOKED_BEFORE_MEM[str(user_id)] = now
+
+    @classmethod
+    def is_token_issued_before_revocation(cls, user_id: int, iat: Optional[float]) -> bool:
+        if iat is None:
+            return False
+        revoked_at: Optional[float] = None
+        r = _get_redis()
+        if r is not None:
+            try:
+                raw = r.get(f"oculide:revoked_before:{user_id}")
+                if raw is not None:
+                    revoked_at = float(raw)
+            except Exception:
+                pass
+        if revoked_at is None:
+            revoked_at = _REVOKED_BEFORE_MEM.get(str(user_id))
+        if revoked_at is None:
+            return False
+        return float(iat) < revoked_at
+
+    @classmethod
+    def revoke_jti(cls, jti: Optional[str], ttl_seconds: int = REFRESH_TOKEN_TTL_SECONDS) -> None:
+        if not jti:
+            return
+        r = _get_redis()
+        if r is not None:
+            try:
+                r.set(f"oculide:revoked_jti:{jti}", "1", ex=max(60, int(ttl_seconds)))
+                return
+            except Exception:
+                pass
+        with _LOCK:
+            now = time.time()
+            # Dọn key hết hạn để chống rò rỉ bộ nhớ
+            if len(_REVOKED_JTIS_MEM) > 5000:
+                expired = [k for k, exp_ts in _REVOKED_JTIS_MEM.items() if exp_ts <= now]
+                for k in expired:
+                    _REVOKED_JTIS_MEM.pop(k, None)
+            _REVOKED_JTIS_MEM[jti] = now + max(60, int(ttl_seconds))
+
+    @classmethod
+    def is_jti_revoked(cls, jti: Optional[str]) -> bool:
+        if not jti:
+            return False
+        r = _get_redis()
+        if r is not None:
+            try:
+                if r.exists(f"oculide:revoked_jti:{jti}"):
+                    return True
+            except Exception:
+                pass
+        exp_ts = _REVOKED_JTIS_MEM.get(jti)
+        if exp_ts is None:
+            return False
+        if exp_ts <= time.time():
+            _REVOKED_JTIS_MEM.pop(jti, None)
+            return False
+        return True
+
+    @classmethod
     def list_active_sessions(cls) -> Dict[str, Dict[str, Any]]:
+        now = time.time()
+        result: Dict[str, Dict[str, Any]] = {}
+        r = _get_redis()
+        if r is not None:
+            try:
+                for key in r.scan_iter(match="oculide:session:*"):
+                    uid = key.split(":")[-1]
+                    raw = r.get(key)
+                    if not raw:
+                        continue
+                    rec = json.loads(raw)
+                    last_hb = float(rec.get("lastHeartbeatAt") or 0)
+                    result[uid] = {
+                        **rec,
+                        "isOnline": bool(rec.get("activeSessionId")) and (now - last_hb) < HEARTBEAT_TIMEOUT_SECONDS,
+                    }
+                return result
+            except Exception:
+                pass
         with _LOCK:
             data = cls._load_all()
-            now = time.time()
-            result: Dict[str, Dict[str, Any]] = {}
             for uid, rec in data.items():
                 last_hb = float(rec.get("lastHeartbeatAt") or 0)
                 is_online = bool(rec.get("activeSessionId")) and (now - last_hb) < HEARTBEAT_TIMEOUT_SECONDS

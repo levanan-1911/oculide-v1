@@ -19,7 +19,7 @@ def _clean_language(v: Any) -> str:
 class SubmissionCreateRequest(BaseModel):
     room_id: int
     question_id: int
-    code_content: str = Field(..., min_length=1)
+    code_content: str = Field(..., min_length=1, max_length=65536)
     language: str = Field(default="cpp")
     attempt_number: int = Field(default=1, ge=1)
 
@@ -28,18 +28,10 @@ class SubmissionCreateRequest(BaseModel):
     def validate_lang(cls, v):
         return _clean_language(v)
 
-class SubmissionStatusUpdateRequest(BaseModel):
-    status: str = Field(
-        ...,
-        min_length=1,
-        max_length=30,
-        pattern="^(pending|grading|completed|failed|saved|system_error|SYSTEM_ERROR)$",
-    )
-
 class CodeRunRequest(BaseModel):
-    code_content: str = Field(..., min_length=1)
+    code_content: str = Field(..., min_length=1, max_length=65536)
     language: str = Field(default="cpp")
-    custom_input: str = ""
+    custom_input: str = Field(default="", max_length=65536)
 
     @field_validator('language', mode='before')
     @classmethod

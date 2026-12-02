@@ -40,9 +40,14 @@ class AIProctorDetector:
         # 1. Khởi tạo mô hình YOLOv8 nếu khả dụng
         if HAS_YOLO and enable_yolo:
             try:
+                resolved_model = yolo_model_name
+                if yolo_model_name == "yolov8n.pt":
+                    bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "yolov8n.pt")
+                    if os.path.exists(bundled):
+                        resolved_model = bundled
                 # Tải hoặc nạp trọng số mô hình YOLO nano (nhẹ, tốc độ inference cao)
-                self.yolo_model = YOLO(yolo_model_name)
-                logger.info(f"Đã nạp thành công mô hình YOLOv8: {yolo_model_name}")
+                self.yolo_model = YOLO(resolved_model)
+                logger.info(f"Đã nạp thành công mô hình YOLOv8: {resolved_model}")
             except Exception as e:
                 logger.warning(f"Không thể khởi tạo YOLOv8 ({e}), vô hiệu hóa nhận diện vật thể cấm")
                 self.yolo_model = None

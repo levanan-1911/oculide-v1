@@ -7,6 +7,16 @@
  */
 
 const STORAGE_KEY_INITIAL_PASSWORDS = 'oculide_initial_passwords';
+// Lưu mật khẩu tạm thời chỉ trong bộ nhớ phiên hiện tại (không lưu plaintext vào localStorage)
+const _ephemeralPasswordStore = new Map<string, string>();
+
+if (typeof window !== 'undefined') {
+  try {
+    localStorage.removeItem(STORAGE_KEY_INITIAL_PASSWORDS);
+  } catch {
+    // ignore
+  }
+}
 
 /**
  * Sinh chuỗi mật khẩu ngẫu nhiên bảo mật cao
@@ -60,33 +70,19 @@ export function generateSecureRandomPassword(length = 10): string {
 }
 
 /**
- * Lấy mật khẩu đã lưu trong localStorage
+ * Lấy mật khẩu tạm trong bộ nhớ phiên hiện tại (không đọc từ localStorage)
  */
 export function getStoredPassword(userCodeOrUsername: string): string {
-  if (typeof window === 'undefined' || !userCodeOrUsername) return '';
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_INITIAL_PASSWORDS);
-    if (!raw) return '';
-    const map = JSON.parse(raw);
-    return map[userCodeOrUsername.toLowerCase()] || '';
-  } catch {
-    return '';
-  }
+  if (!userCodeOrUsername) return '';
+  return _ephemeralPasswordStore.get(userCodeOrUsername.toLowerCase()) || '';
 }
 
 /**
- * Lưu mật khẩu vào localStorage
+ * Lưu mật khẩu tạm thời trong RAM của tab hiện tại (tự xóa khi tải lại/đóng trang)
  */
 export function saveStoredPassword(userCodeOrUsername: string, pass: string): void {
-  if (typeof window === 'undefined' || !userCodeOrUsername || !pass) return;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_INITIAL_PASSWORDS);
-    const map = raw ? JSON.parse(raw) : {};
-    map[userCodeOrUsername.toLowerCase()] = pass;
-    localStorage.setItem(STORAGE_KEY_INITIAL_PASSWORDS, JSON.stringify(map));
-  } catch {
-    // ignore
-  }
+  if (!userCodeOrUsername || !pass) return;
+  _ephemeralPasswordStore.set(userCodeOrUsername.toLowerCase(), pass);
 }
 
 /**

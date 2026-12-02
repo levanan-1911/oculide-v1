@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends, status
 from typing import Dict, Any, List
 
 from schemas.device_check import DeviceCheckCreateRequest, DeviceCheckResponse, RoomDeviceCheckItem
-from core.permissions import get_current_user, instructor_or_admin_required
+from core.permissions import get_current_user, instructor_or_admin_required, verify_room_access
 from database.device_check_db import (
     save_device_check,
     get_device_check_by_session,
@@ -25,6 +25,8 @@ async def submit_device_check(
         
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền cập nhật phiên thi này")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     result = save_device_check(
         session_id=data.session_id,
@@ -50,6 +52,8 @@ async def get_session_device_check(
         
     if current_user["role"] == "student" and session["student_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xem thông tin phiên thi này")
+    if current_user["role"] == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     result = get_device_check_by_session(session_id)
     if not result:

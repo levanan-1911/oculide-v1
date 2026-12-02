@@ -34,18 +34,48 @@ def test_protected_endpoints_require_authentication():
         assert res.status_code in (401, 403, 404), f"Endpoint {ep} không được bảo vệ xác thực!"
 
 def test_livekit_webhook_relay():
-    # Kiểm tra endpoint Webhook LiveKit SFU tiếp nhận và xử lý gói tin an toàn
+    # Kiểm tra endpoint Webhook LiveKit SFU từ chối gói tin không ký và tiếp nhận gói tin ký hợp lệ
+    import base64
+    import hashlib
+    import json
+    import jwt as pyjwt
+    from core.config import settings
+
     payload = {
         "event": "participant_joined",
         "room": {"name": "room_test_123"},
         "participant": {"identity": "user_99"}
     }
-    with patch("api.livekit._get_redis_client") as mock_redis_getter:
+    raw_body = json.dumps(payload).encode("utf-8")
+
+    # 1. Không có chữ ký -> 401
+    unsigned_res = client.post("/api/v1/livekit/webhook", content=raw_body, headers={"Content-Type": "application/json"})
+    assert unsigned_res.status_code == 401
+
+    # 2. Có chữ ký JWT LiveKit hợp lệ + SHA-256 body hash -> 200
+    body_sha = base64.b64encode(hashlib.sha256(raw_body).digest()).decode("ascii")
+    with patch.object(settings, "LIVEKIT_API_KEY", "test_lk_key"), \
+         patch.object(settings, "LIVEKIT_API_SECRET", "test_lk_secret_32_bytes_minimum_!"), \
+         patch("api.livekit.get_room_by_code", return_value={"room_id": 123}), \
+         patch("api.livekit._get_redis_client") as mock_redis_getter:
         mock_redis = MagicMock()
         mock_redis_getter.return_value = mock_redis
-        response = client.post("/api/v1/livekit/webhook", json=payload)
+        sig_token = pyjwt.encode(
+            {"iss": "test_lk_key", "sha256": body_sha},
+            "test_lk_secret_32_bytes_minimum_!",
+            algorithm="HS256",
+        )
+        response = client.post(
+            "/api/v1/livekit/webhook",
+            content=raw_body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {sig_token}",
+            },
+        )
         assert response.status_code == 200
         assert response.json().get("status") == "received"
+        mock_redis.publish.assert_called_once()
 
 def test_refresh_token_endpoint(monkeypatch):
     # 1. Thử gửi refresh token không hợp lệ

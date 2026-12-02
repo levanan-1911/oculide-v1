@@ -7,7 +7,7 @@ class SessionCreateRequest(BaseModel):
     browser_fingerprint: Optional[str] = None
 
 class SessionStatusUpdate(BaseModel):
-    status: str = Field(..., pattern="^(active|completed|terminated|abandoned)$")
+    status: str = Field(..., pattern="^(active|completed|terminated|abandoned|locked)$")
 
 class SessionResponse(BaseModel):
     session_id: int

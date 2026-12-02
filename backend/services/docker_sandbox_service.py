@@ -21,7 +21,7 @@ class DockerSandboxService:
 
     def _init_docker_client(self):
         try:
-            self.docker_client = docker.from_env(timeout=3)
+            self.docker_client = docker.from_env(timeout=30)
             self.docker_client.ping()
         except (DockerException, Exception):
             # Fallback sang Subprocess Runner nếu Docker daemon chưa sẵn sàng
@@ -81,6 +81,36 @@ class DockerSandboxService:
             
         return False
 
+    MAX_CODE_BYTES = 65536
+    MAX_STDIN_BYTES = 65536
+    MAX_OUTPUT_BYTES = 65536
+
+    @staticmethod
+    def _read_bounded_logs(container, *, stdout: bool, stderr: bool, max_bytes: int) -> str:
+        chunks = []
+        total = 0
+        for chunk in container.logs(stdout=stdout, stderr=stderr, stream=True):
+            if not chunk:
+                continue
+            remaining = max_bytes - total
+            if remaining <= 0:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                total += remaining
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _build_safe_subprocess_env() -> Dict[str, str]:
+        safe_keys = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "HOME", "LANG", "LC_ALL")
+        env = {k: os.environ[k] for k in safe_keys if k in os.environ}
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        return env
+
     def execute_code(
         self,
         code: str,
@@ -90,19 +120,27 @@ class DockerSandboxService:
         memory_limit_mb: int = 128
     ) -> Dict[str, Any]:
         """
-        Thực thi mã nguồn sinh viên trong môi trường cô lập tuyệt đối.
+        Thực thi mã nguồn sinh viên trong môi trường cô lập tuyệt đối (fail-closed).
+        Chỉ cho phép chạy subprocess cục bộ khi ALLOW_UNSAFE_LOCAL_SUBPROCESS=True.
         """
+        if len((code or "").encode("utf-8")) > self.MAX_CODE_BYTES:
+            raise ValueError(f"Mã nguồn vượt quá giới hạn tối đa {self.MAX_CODE_BYTES} bytes")
+        if len((stdin_data or "").encode("utf-8")) > self.MAX_STDIN_BYTES:
+            raise ValueError(f"Dữ liệu đầu vào vượt quá giới hạn tối đa {self.MAX_STDIN_BYTES} bytes")
+
         language = language.lower().strip()
         time_limit = max(1, min(time_limit, settings.SANDBOX_TIME_LIMIT_S))
         memory_limit_mb = max(32, min(memory_limit_mb, 256))
 
         # Ưu tiên chạy qua Docker Container Sandbox nếu Docker daemon khả dụng
         if self.docker_client is not None:
-            try:
-                return self._run_in_docker(code, language, stdin_data, time_limit, memory_limit_mb)
-            except Exception as e:
-                # Nếu Docker gặp lỗi, fallback an toàn sang Subprocess
-                pass
+            return self._run_in_docker(code, language, stdin_data, time_limit, memory_limit_mb)
+
+        # Fail-closed: Tuyệt đối không tự động fallback sang subprocess không cô lập trên production
+        if not getattr(settings, "ALLOW_UNSAFE_LOCAL_SUBPROCESS", False):
+            raise RuntimeError(
+                "Docker Sandbox không khả dụng. Hệ thống từ chối thực thi mã nguồn ngoài môi trường cô lập."
+            )
 
         return self._run_in_subprocess(code, language, stdin_data, time_limit, memory_limit_mb)
 
@@ -172,8 +210,8 @@ class DockerSandboxService:
             try:
                 result = container.wait(timeout=time_limit)
                 exit_code = result.get("StatusCode", 0)
-                stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
-                stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+                stdout = self._read_bounded_logs(container, stdout=True, stderr=False, max_bytes=self.MAX_OUTPUT_BYTES)
+                stderr = self._read_bounded_logs(container, stdout=False, stderr=True, max_bytes=self.MAX_OUTPUT_BYTES)
             except Exception:
                 # Timeout quá thời gian cho phép
                 try:
@@ -246,12 +284,14 @@ class DockerSandboxService:
                 f.write(code)
 
             try:
+                safe_env = self._build_safe_subprocess_env()
                 compile_timeout = max(time_limit, 15)
                 # Nếu là C++ hoặc Java, cần biên dịch trước
                 if language in ("cpp", "c++"):
                     compile_res = subprocess.run(
                         cmd,
                         cwd=temp_dir,
+                        env=safe_env,
                         capture_output=True,
                         text=True,
                         timeout=compile_timeout
@@ -275,6 +315,7 @@ class DockerSandboxService:
                     compile_res = subprocess.run(
                         cmd,
                         cwd=temp_dir,
+                        env=safe_env,
                         capture_output=True,
                         text=True,
                         timeout=compile_timeout
@@ -292,11 +333,12 @@ class DockerSandboxService:
                         }
                     cmd = ["java", f"-Xmx{memory_limit_mb}m", "Solution"]
 
-                # Chạy chương trình với stdin
+                # Chạy chương trình với stdin trong môi trường đã loại bỏ biến mật của backend
                 run_res = subprocess.run(
                     cmd,
                     input=stdin_data,
                     cwd=temp_dir,
+                    env=safe_env,
                     capture_output=True,
                     text=True,
                     timeout=time_limit

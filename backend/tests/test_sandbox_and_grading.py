@@ -1,7 +1,15 @@
 import pytest
 import shutil
+from core.config import settings
 from services.docker_sandbox_service import sandbox_service
 from celery_app import celery_app
+
+
+@pytest.fixture(autouse=True)
+def _enable_local_subprocess_when_no_docker(monkeypatch):
+    """Chỉ bật subprocess fallback cục bộ trong bài unit test này khi máy chạy test không bật Docker."""
+    if sandbox_service.docker_client is None:
+        monkeypatch.setattr(settings, "ALLOW_UNSAFE_LOCAL_SUBPROCESS", True)
 
 def test_normalize_and_compare_output():
     # 1. Chuẩn hóa khoảng trắng và ngắt dòng

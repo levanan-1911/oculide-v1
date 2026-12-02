@@ -4,6 +4,9 @@ import pyodbc
 import pytest
 
 from core.database import _odbc_conn_str
+from tests.conftest import is_db_available
+
+pytestmark = pytest.mark.skipif(not is_db_available(), reason="Requires live SQL Server instance")
 
 
 @pytest.fixture

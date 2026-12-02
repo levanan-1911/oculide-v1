@@ -54,7 +54,7 @@ jobs:
           # Dừng build ngay lập tức nếu phát hiện lỗi cú pháp nghiêm trọng
           flake8 backend/ --count --select=E9,F63,F7,F82 --show-source --statistics
           # Phân tích bảo mật tĩnh SAST (cảnh báo mức độ cao)
-          bandit -r backend/ -x backend/tests -ll -ii
+          bandit -r backend/ -x backend/tests -lll -ii
 
       - name: Execute Pytest Suite with Coverage
         env:

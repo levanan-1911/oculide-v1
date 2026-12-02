@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from tests.conftest import is_db_available
 
 from core.permissions import require_roles
 from core.security import create_access_token
@@ -157,6 +158,7 @@ def test_api_neg_auth_rooms_questions_submissions_and_malformed_body():
     ).status_code == 422
 
 
+@pytest.mark.skipif(not is_db_available(), reason="Requires live SQL Server instance")
 def test_api_neg_remaining_contracts():
     adm_hdr = _auth(1, "admin", "admin")
     inst_hdr = _auth(2, "instructor", "instructor")
@@ -227,6 +229,7 @@ def test_api_neg_remaining_contracts():
         assert client.delete("/api/v1/livekit/rooms/nonexistent_room", headers=inst_hdr).status_code in (200, 404)
 
 
+@pytest.mark.skipif(not is_db_available(), reason="Requires live SQL Server instance")
 def test_phase1_remaining_security_and_api_negative_contracts():
     from concurrent.futures import ThreadPoolExecutor
     from core.security import get_password_hash, verify_password

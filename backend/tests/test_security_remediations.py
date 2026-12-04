@@ -11,7 +11,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core.config import settings
-from core.rate_limit import _extract_ip as rl_extract_ip
+from core.rate_limit import (
+    _extract_authenticated_user_id as rl_extract_user_id,
+    _extract_ip as rl_extract_ip,
+)
 from core.security import (
     create_access_token,
     create_refresh_token,
@@ -353,3 +356,141 @@ def test_med06_email_service_escapes_html_injection():
         )
     assert "<script>" not in captured["html"]
     assert "&lt;script&gt;" in captured["html"]
+
+
+def test_rate_limit_trusts_docker_bridge_cidr_and_rejects_untrusted_ip():
+    docker_proxy_req = SimpleNamespace(
+        client=SimpleNamespace(host="172.20.0.2"),
+        headers={"cf-connecting-ip": "198.51.100.24", "x-forwarded-for": "198.51.100.25"},
+    )
+    assert rl_extract_ip(docker_proxy_req) == "198.51.100.24"
+
+    xff_proxy_req = SimpleNamespace(
+        client=SimpleNamespace(host="172.20.0.2"),
+        headers={"x-forwarded-for": "198.51.100.25, 172.20.0.2"},
+    )
+    assert rl_extract_ip(xff_proxy_req) == "198.51.100.25"
+
+    untrusted_req = SimpleNamespace(
+        client=SimpleNamespace(host="203.0.113.50"),
+        headers={"cf-connecting-ip": "1.2.3.4", "x-forwarded-for": "5.6.7.8"},
+    )
+    assert rl_extract_ip(untrusted_req) == "203.0.113.50"
+
+
+def test_rate_limit_extracts_user_id_from_access_token_header_or_cookie():
+    access_tok = create_access_token({"user_id": 42, "role": "instructor", "username": "gv"})
+    refresh_tok = create_refresh_token({"user_id": 42, "role": "instructor", "username": "gv"})
+
+    header_req = SimpleNamespace(headers={"authorization": f"Bearer {access_tok}"}, cookies={})
+    assert rl_extract_user_id(header_req) == 42
+
+    cookie_req = SimpleNamespace(headers={}, cookies={"oculide_token": access_tok})
+    assert rl_extract_user_id(cookie_req) == 42
+
+    refresh_req = SimpleNamespace(headers={"authorization": f"Bearer {refresh_tok}"}, cookies={})
+    assert rl_extract_user_id(refresh_req) is None
+
+    invalid_req = SimpleNamespace(headers={"authorization": "Bearer invalid.jwt.token"}, cookies={})
+    assert rl_extract_user_id(invalid_req) is None
+
+
+def test_rate_limit_handles_ipv4_mapped_proxy_and_request_context_cidr():
+    from api.auth import extract_client_ip
+    from core.request_context import extract_request_ip
+
+    mapped_proxy_req = SimpleNamespace(
+        client=SimpleNamespace(host="::ffff:172.20.0.2"),
+        headers={"cf-connecting-ip": "198.51.100.42", "x-forwarded-for": "198.51.100.43"},
+    )
+    assert rl_extract_ip(mapped_proxy_req) == "198.51.100.42"
+    assert extract_request_ip(mapped_proxy_req) == "198.51.100.42"
+
+    docker_proxy_req = SimpleNamespace(
+        client=SimpleNamespace(host="172.20.0.2"),
+        headers={"cf-connecting-ip": "198.51.100.24", "x-forwarded-for": "198.51.100.25"},
+    )
+    assert extract_request_ip(docker_proxy_req) == "198.51.100.24"
+    assert extract_client_ip(docker_proxy_req) == "198.51.100.24"
+
+
+def test_shared_nat_login_30_requests_allowed_and_status_endpoints_exempt():
+    with patch("api.auth.get_user_by_username", return_value=None), \
+         patch("api.auth.get_user_by_email", return_value=None), \
+         patch("api.auth.create_system_log"):
+        for idx in range(30):
+            res = client.post(
+                "/api/v1/auth/login",
+                json={"username": f"student_{idx}", "password": "wrong"},
+            )
+            assert res.status_code == 401
+
+    for _ in range(25):
+        r1 = client.get("/api/v1/auth/maintenance-status")
+        assert r1.status_code == 200
+        r2 = client.get("/api/v1/system/public-config")
+        assert r2.status_code == 200
+
+
+def test_rate_limit_429_headers_contextual_message_and_redis_ttl_recovery():
+    import asyncio
+    from core import rate_limit
+
+    async def _ok_next(_req):
+        return SimpleNamespace(status_code=200)
+
+    # 1. Non-login endpoint hitting memory limit returns Retry-After & non-login message
+    with patch.dict(rate_limit.SENSITIVE_PATH_LIMITS, {"/violations/verify-face": (2, 60)}):
+        for i in range(2):
+            req = SimpleNamespace(
+                method="POST",
+                url=SimpleNamespace(path="/api/v1/violations/verify-face"),
+                client=SimpleNamespace(host="172.20.0.2"),
+                headers={"cf-connecting-ip": "198.51.100.99"},
+                cookies={},
+                app=SimpleNamespace(state=SimpleNamespace(redis_client=None)),
+            )
+            resp = asyncio.run(rate_limit.rate_limit_middleware(req, _ok_next))
+            assert resp.status_code == 200
+
+        blocked_req = SimpleNamespace(
+            method="POST",
+            url=SimpleNamespace(path="/api/v1/violations/verify-face"),
+            client=SimpleNamespace(host="172.20.0.2"),
+            headers={"cf-connecting-ip": "198.51.100.99"},
+            cookies={},
+            app=SimpleNamespace(state=SimpleNamespace(redis_client=None)),
+        )
+        blocked_resp = asyncio.run(rate_limit.rate_limit_middleware(blocked_req, _ok_next))
+        assert blocked_resp.status_code == 429
+        assert int(blocked_resp.headers["Retry-After"]) >= 1
+        body = json.loads(blocked_resp.body.decode("utf-8"))
+        assert body["retry_after_seconds"] >= 1
+        assert "đăng nhập quá nhiều lần" not in body["message"]
+
+    # 2. Redis key with missing TTL (-1) gets expire() repaired instead of staying stuck forever
+    fake_redis = MagicMock()
+    async def _incr(_key):
+        return 999
+    async def _ttl(_key):
+        return -1
+    expire_calls = []
+    async def _expire(key, seconds):
+        expire_calls.append((key, seconds))
+        return True
+    fake_redis.incr = _incr
+    fake_redis.ttl = _ttl
+    fake_redis.expire = _expire
+
+    redis_req = SimpleNamespace(
+        method="POST",
+        url=SimpleNamespace(path="/api/v1/auth/login"),
+        client=SimpleNamespace(host="172.20.0.2"),
+        headers={"cf-connecting-ip": "198.51.100.88"},
+        cookies={},
+        app=SimpleNamespace(state=SimpleNamespace(redis_client=fake_redis)),
+    )
+    redis_resp = asyncio.run(rate_limit.rate_limit_middleware(redis_req, _ok_next))
+    assert redis_resp.status_code == 429
+    assert int(redis_resp.headers["Retry-After"]) == 60
+    assert expire_calls == [("rl:sensitive:/auth/login:198.51.100.88", 60)]

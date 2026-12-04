@@ -932,7 +932,7 @@ def get_class_enrolled_students(class_id: Any) -> List[Dict]:
             JOIN Users u ON svl.student_id = u.user_id
             JOIN Roles r ON u.role_id = r.role_id
             WHERE svl.class_id = ? AND LOWER(r.role_name) = 'student'
-            ORDER BY u.full_name ASC
+            ORDER BY svl.enrollment_id ASC
         """, (real_class_id,))
         rows = cursor.fetchall()
         columns = [column[0] for column in cursor.description]

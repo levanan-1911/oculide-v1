@@ -106,7 +106,7 @@ export interface RoomAttendee {
   studentId: string;
   studentName: string;
   studentEmail: string;
-  status: 'waiting' | 'in_exam' | 'absent' | 'late';
+  status: 'waiting' | 'in_exam' | 'absent' | 'late' | 'pending_late';
   joinedAt?: string;
   cameraReady?: boolean;
 }

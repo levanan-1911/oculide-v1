@@ -88,6 +88,7 @@ services:
       LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
       JWT_SECRET_KEY: "${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}"
       ALLOW_UNSAFE_LOCAL_SUBPROCESS: "False"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000,http://localhost:3001,https://oculide.id.vn,https://api.oculide.id.vn}"
       FRONTEND_URL: "${FRONTEND_URL:-https://oculide.id.vn}"
       SMTP_HOST: "${SMTP_HOST:-smtp.gmail.com}"

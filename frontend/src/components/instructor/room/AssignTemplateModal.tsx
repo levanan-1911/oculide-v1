@@ -19,6 +19,7 @@ import { fetchWithAuth } from '@/services/apiClient';
 
 export interface TemplateItem {
   id: string | number;
+  numericId?: number;
   code?: string;
   title: string;
   type?: string;
@@ -99,17 +100,22 @@ export default function AssignTemplateModal({
         }
         if (isCancelled) return;
 
-        const normalized: TemplateItem[] = (list || []).map((t: any) => ({
-          id: t.id || t.template_id,
-          code: t.code || t.template_code || `TPL-${t.id || t.template_id}`,
-          title: t.title || `Bộ đề #${t.id || t.template_id}`,
-          type: t.type || t.room_type || 'lab',
-          category: t.category || (t.type === 'lab' ? 'Thực hành' : 'Thi'),
-          language: t.language || 'C/C++/Java/Python',
-          durationMinutes: t.durationMinutes || t.duration_minutes || 60,
-          questionCount: t.questionCount || t.question_count || (Array.isArray(t.questions) ? t.questions.length : 1),
-          description: t.description || 'Bộ đề thực hành / thi lập trình trên máy.',
-        }));
+        const normalized: TemplateItem[] = (list || []).map((t: any) => {
+          const parsedNum = Number(t.template_id);
+          const numericId = Number.isInteger(parsedNum) && parsedNum > 0 ? parsedNum : undefined;
+          return {
+            id: numericId ?? t.id ?? t.template_id,
+            numericId,
+            code: t.code || t.template_code || `TPL-${t.id || t.template_id}`,
+            title: t.title || `Bộ đề #${t.id || t.template_id}`,
+            type: t.type || t.room_type || 'lab',
+            category: t.category || (t.type === 'lab' ? 'Thực hành' : 'Thi'),
+            language: t.language || 'C/C++/Java/Python',
+            durationMinutes: t.durationMinutes || t.duration_minutes || 60,
+            questionCount: t.questionCount || t.question_count || (Array.isArray(t.questions) ? t.questions.length : 1),
+            description: t.description || 'Bộ đề thực hành / thi lập trình trên máy.',
+          };
+        });
 
         setTemplates(normalized);
       } catch (err: any) {
@@ -162,22 +168,28 @@ export default function AssignTemplateModal({
     setErrorMessage(null);
 
     try {
+      const matched = templates.find(
+        (t) =>
+          selectedTemplateId !== null &&
+          (String(t.id) === String(selectedTemplateId) ||
+            String(t.code) === String(selectedTemplateId) ||
+            (t.numericId !== undefined && String(t.numericId) === String(selectedTemplateId)))
+      );
+
       // 1. Gọi API Backend cập nhật template_id cho phòng vào SQL Server
+      const payloadTemplateId = selectedTemplateId
+        ? matched?.numericId ?? selectedTemplateId
+        : null;
       await fetchWithAuth(`/api/v1/rooms/by-code/${encodeURIComponent(roomCode)}/template`, {
         method: 'PATCH',
         body: JSON.stringify({
-          template_id: selectedTemplateId ? String(selectedTemplateId) : null,
+          template_id: payloadTemplateId,
         }),
       });
 
-      // 2. Tìm thông tin bộ đề vừa chọn
-      const matched = templates.find(
-        (t) => String(t.id) === String(selectedTemplateId) || String(t.code) === String(selectedTemplateId)
-      );
-
       const updatedInfo = matched
         ? {
-            id: String(matched.id),
+            id: String(matched.numericId ?? matched.id),
             code: matched.code,
             title: matched.title,
             language: matched.language,
@@ -333,8 +345,10 @@ export default function AssignTemplateModal({
             ) : (
               filteredTemplates.map((tpl) => {
                 const isSelected =
-                  String(selectedTemplateId) === String(tpl.id) ||
-                  String(selectedTemplateId) === String(tpl.code);
+                  selectedTemplateId !== null &&
+                  (String(selectedTemplateId) === String(tpl.id) ||
+                    String(selectedTemplateId) === String(tpl.code) ||
+                    (tpl.numericId !== undefined && String(selectedTemplateId) === String(tpl.numericId)));
 
                 const typeBadge =
                   tpl.type === 'final' || tpl.type === 'final_exam'

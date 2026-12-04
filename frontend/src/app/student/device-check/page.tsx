@@ -49,6 +49,9 @@ export default function StudentDeviceCheckPage() {
   // Xác thực AI Face ID & YOLOv8 nhận diện người
   const [isVerifyingFace, setIsVerifyingFace] = useState(false);
   const [faceVerified, setFaceVerified] = useState(false);
+  const isVerifyingFaceRef = useRef(false);
+  const faceVerifiedRef = useRef(false);
+  const pollBackoffUntilRef = useRef(0);
   const [faceError, setFaceError] = useState<string | null>(null);
   const [personBoxes, setPersonBoxes] = useState<
     Array<{ x: number; y: number; w: number; h: number; confidence: number }>
@@ -113,6 +116,7 @@ export default function StudentDeviceCheckPage() {
     setCamStatus("idle");
     setCameraError(null);
     setFaceVerified(false);
+    faceVerifiedRef.current = false;
     setFaceError(null);
     setPersonBoxes([]);
     setPersonCount(0);
@@ -141,6 +145,50 @@ export default function StudentDeviceCheckPage() {
       startCamera();
     } else {
       setCamStatus("idle");
+    }
+
+    // Đồng bộ cấu hình mới nhất từ backend (bao gồm trường hợp giảng viên miễn camera cho sinh viên hư cam)
+    try {
+      const saved = sessionStorage.getItem("oculide_student_pending_exam");
+      const parsed = saved ? JSON.parse(saved) : null;
+      const rId = parsed?.roomId;
+      if (rId) {
+        fetchWithAuth<any>(`/api/v1/rooms/${rId}/config`)
+          .then((cfgData) => {
+            if (!cfgData?.proctoring_config) return;
+            let liveCfg = cfgData.proctoring_config;
+            if (typeof liveCfg === "string") {
+              try {
+                liveCfg = JSON.parse(liveCfg);
+              } catch {
+                liveCfg = null;
+              }
+            }
+            if (!liveCfg || typeof liveCfg !== "object") return;
+            const rawUser = localStorage.getItem("oculide_user");
+            const uid = rawUser ? JSON.parse(rawUser)?.user_id : null;
+            const isExempt = Boolean(uid && liveCfg?.studentOverrides?.[String(uid)]?.cameraExempt);
+            setSessionInfo((prev) =>
+              prev ? ({ ...prev, proctoringConfig: liveCfg } as any) : prev
+            );
+            try {
+              const curSaved = sessionStorage.getItem("oculide_student_pending_exam");
+              if (curSaved) {
+                const curParsed = JSON.parse(curSaved);
+                sessionStorage.setItem(
+                  "oculide_student_pending_exam",
+                  JSON.stringify({ ...curParsed, proctoringConfig: liveCfg })
+                );
+              }
+            } catch {}
+            if (isExempt || liveCfg.requireCamera === false || liveCfg.webcam_required === false) {
+              stopCamera();
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore
     }
 
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -172,7 +220,15 @@ export default function StudentDeviceCheckPage() {
     let inFlight = false;
 
     const scanPerson = async () => {
-      if (cancelled || inFlight || isVerifyingFace) return;
+      if (
+        cancelled ||
+        inFlight ||
+        isVerifyingFaceRef.current ||
+        faceVerifiedRef.current ||
+        Date.now() < pollBackoffUntilRef.current
+      ) {
+        return;
+      }
       const videoEl = videoRef.current;
       const b64 = videoEl ? captureAndCompressFrame(videoEl, 320, 0.6) : null;
       if (!b64) return;
@@ -189,24 +245,30 @@ export default function StudentDeviceCheckPage() {
           setPersonBoxes(Array.isArray(res.person_boxes) ? res.person_boxes : []);
           setPersonCount(typeof res.person_count === "number" ? res.person_count : 0);
         }
-      } catch {
-        // Bỏ qua lỗi tạm thời khi polling nền
+      } catch (err) {
+        if ((err as any)?.status === 429) {
+          const waitMs = Math.max(15000, (Number((err as any)?.retryAfter) || 15) * 1000);
+          pollBackoffUntilRef.current = Date.now() + waitMs;
+        }
       } finally {
         inFlight = false;
       }
     };
 
     const initialTimer = setTimeout(scanPerson, 500);
-    const interval = setInterval(scanPerson, 4000);
+    const interval = setInterval(scanPerson, 5000);
     return () => {
       cancelled = true;
       clearTimeout(initialTimer);
       clearInterval(interval);
     };
-  }, [camStatus, isVerifyingFace]);
+  }, [camStatus]);
 
   // Xử lý xác thực khuôn mặt AI thật qua backend AI Proctoring
   const handleVerifyFace = async () => {
+    if (isVerifyingFaceRef.current) return;
+    isVerifyingFaceRef.current = true;
+    faceVerifiedRef.current = false;
     setIsVerifyingFace(true);
     setFaceVerified(false);
     setFaceError(null);
@@ -239,16 +301,30 @@ export default function StudentDeviceCheckPage() {
       }
 
       if (res?.verified) {
+        faceVerifiedRef.current = true;
         setFaceVerified(true);
         setFaceError(null);
+        try {
+          const curSaved = sessionStorage.getItem("oculide_student_pending_exam");
+          if (curSaved) {
+            const curParsed = JSON.parse(curSaved);
+            sessionStorage.setItem(
+              "oculide_student_pending_exam",
+              JSON.stringify({ ...curParsed, faceVerified: true })
+            );
+          }
+        } catch {}
       } else {
+        faceVerifiedRef.current = false;
         setFaceVerified(false);
         setFaceError(res?.message || "Không phát hiện khuôn mặt hợp lệ trong khung hình.");
       }
     } catch (err) {
+      faceVerifiedRef.current = false;
       setFaceVerified(false);
       setFaceError(err instanceof Error ? err.message : "Lỗi xác thực khuôn mặt AI. Vui lòng thử lại.");
     } finally {
+      isVerifyingFaceRef.current = false;
       setIsVerifyingFace(false);
     }
   };
@@ -303,11 +379,12 @@ export default function StudentDeviceCheckPage() {
         });
 
         try {
+          const statusTarget = encodeURIComponent(sessionInfo.roomCode || String(sessionInfo.roomId));
           const statusRes = await fetchWithAuth<{
             status?: string;
             is_late?: boolean;
             attendance_status?: string;
-          }>(`/api/v1/rooms/${sessionInfo.roomId}/student-status`);
+          }>(`/api/v1/rooms/${statusTarget}/student-status`);
           const liveStatus = String(statusRes?.status || "").toLowerCase();
           if (liveStatus === "in_progress" || liveStatus === "dang_dien_ra" || statusRes?.is_late) {
             roomAlreadyStarted = true;
@@ -346,16 +423,33 @@ export default function StudentDeviceCheckPage() {
     router.push(sessionInfo?.roomId ? `/student/waiting-room?roomId=${sessionInfo.roomId}` : "/student/waiting-room");
   };
 
+  const currentUserId = (() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const raw = localStorage.getItem("oculide_user");
+      return raw ? JSON.parse(raw)?.user_id ?? null : null;
+    } catch {
+      return null;
+    }
+  })();
+  const isCameraExemptForMe = Boolean(
+    currentUserId &&
+      (sessionInfo as any)?.proctoringConfig?.studentOverrides?.[String(currentUserId)]?.cameraExempt
+  );
   const isCameraRequired =
-    (sessionInfo as any)?.proctoringConfig?.requireCamera === true ||
-    (sessionInfo as any)?.proctoringConfig?.webcam_required === true ||
-    ((sessionInfo as any)?.roomType !== 'lab' &&
-      (sessionInfo as any)?.proctoringConfig?.requireCamera !== false &&
-      (sessionInfo as any)?.proctoringConfig?.webcam_required !== false);
+    !isCameraExemptForMe &&
+    ((sessionInfo as any)?.proctoringConfig?.requireCamera === true ||
+      (sessionInfo as any)?.proctoringConfig?.webcam_required === true ||
+      ((sessionInfo as any)?.roomType !== 'lab' &&
+        (sessionInfo as any)?.proctoringConfig?.requireCamera !== false &&
+        (sessionInfo as any)?.proctoringConfig?.webcam_required !== false));
+  const isRoomAlreadyStarted =
+    ["in_progress", "dang_dien_ra"].includes(String((sessionInfo as any)?.status || "").toLowerCase()) ||
+    Boolean((sessionInfo as any)?.isLate);
   const isCamReady = !isCameraRequired || (camStatus === "success" && faceVerified);
 
   const isAllReady =
-    isCamReady &&
+    (!isRoomAlreadyStarted || isCamReady) &&
     !isSavingCheck;
 
   return (
@@ -651,9 +745,13 @@ export default function StudentDeviceCheckPage() {
                       <>
                         Phòng học này không yêu cầu Camera. Bạn có thể bấm <strong>Tiếp tục</strong> để vào phòng chờ (hoặc vào thẳng phòng làm bài nếu đã bắt đầu).
                       </>
+                    ) : faceVerified ? (
+                      <>
+                        Xác thực khuôn mặt AI đã hoàn tất. Nhấn <strong>Tiếp tục</strong> để vào phòng chờ thi.
+                      </>
                     ) : (
                       <>
-                        Bạn cần hoàn thành kiểm tra thiết bị và Xác thực khuôn mặt AI trước khi bấm <strong>Tiếp tục</strong>.
+                        Bạn có thể nhấn <strong>Xác thực khuôn mặt AI</strong> ngay tại đây hoặc bấm <strong>Tiếp tục</strong> để vào phòng chờ rồi thực hiện xác thực AI.
                       </>
                     )}
                   </p>

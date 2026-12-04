@@ -19,6 +19,7 @@ import {
   Sparkles,
   Layers,
   Lock,
+  Upload,
 } from 'lucide-react';
 import {
   QuestionTemplate,
@@ -29,6 +30,7 @@ import {
   syncClassesWithTemplate,
 } from '@/components/instructor/classes/types';
 import { fetchWithAuth } from '@/services/apiClient';
+import ImportExamTemplateModal from './ImportExamTemplateModal';
 
 interface TemplateUsageRecord {
   template_id: string | number;
@@ -100,6 +102,8 @@ export default function InstructorQuestionsManagerView() {
   // Modal State for Editing / Creating
   const [editingTemplate, setEditingTemplate] = useState<QuestionTemplate | null>(null);
   const [isCreatingNew, setIsCreatingNew] = useState(false);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
   const [editQuestions, setEditQuestions] = useState<TemplateQuestionItem[]>([]);
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
 
@@ -154,7 +158,7 @@ export default function InstructorQuestionsManagerView() {
     return () => {
       isCancelled = true;
     };
-  }, [directTemplateId, searchParams]);
+  }, [directTemplateId, searchParams, reloadTick]);
 
   useEffect(() => {
     let isCancelled = false;
@@ -725,6 +729,15 @@ function handleUpdateTestCaseField(
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setIsImportModalOpen(true)}
+            className="inline-flex h-9 items-center gap-2 rounded-md border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-white/15 dark:bg-neutral-900 dark:text-slate-200 dark:hover:bg-white/10 cursor-pointer shadow-xs"
+          >
+            <Upload className="h-4 w-4" />
+            Tải đề thi lên (Theo mẫu)
+          </button>
+
           {isAdminView ? (
             <button
               type="button"
@@ -1620,6 +1633,16 @@ function handleUpdateTestCaseField(
           </div>
         </div>
       )}
+
+      <ImportExamTemplateModal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        isAdminView={isAdminView}
+        onImported={() => {
+          setReloadTick((n) => n + 1);
+          setNotification({ message: 'Đã tải đề thi từ tệp mẫu lên ngân hàng đề thành công!', type: 'success' });
+        }}
+      />
     </div>
   );
 }

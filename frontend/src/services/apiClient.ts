@@ -170,14 +170,33 @@ export async function fetchWithAuth<T = any>(
         }
       }
     }
+    const rawRetryAfter = data?.retry_after_seconds ?? res.headers.get('retry-after');
+    const parsedRetry = Number(rawRetryAfter);
+    const retryAfterSec =
+      Number.isFinite(parsedRetry) && parsedRetry > 0 ? Math.ceil(parsedRetry) : undefined;
+
     let errorMsg = 'Lỗi khi gọi API hệ thống';
+    const objectDetail =
+      data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
+        ? data.detail
+        : null;
     if (res.status === 429) {
-      errorMsg = 'Bạn đã thao tác quá nhanh hoặc thử đăng nhập quá nhiều lần. Vui lòng đợi 1 phút rồi thử lại.';
+      if (typeof data.message === 'string' && data.message.trim()) {
+        errorMsg = data.message.trim();
+      } else if (
+        typeof data.detail === 'string' &&
+        data.detail.trim() &&
+        data.detail.trim() !== 'Too Many Requests'
+      ) {
+        errorMsg = data.detail.trim();
+      } else if (typeof objectDetail?.message === 'string' && objectDetail.message.trim()) {
+        errorMsg = objectDetail.message.trim();
+      } else {
+        errorMsg = retryAfterSec
+          ? `Hệ thống đang tạm giới hạn tần suất yêu cầu. Vui lòng đợi ${retryAfterSec} giây rồi thử lại.`
+          : 'Hệ thống đang tạm giới hạn tần suất yêu cầu. Vui lòng đợi vài giây rồi thử lại.';
+      }
     } else {
-      const objectDetail =
-        data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
-          ? data.detail
-          : null;
       if (typeof data.detail === 'string') {
         errorMsg = data.detail;
       } else if (Array.isArray(data.detail)) {
@@ -190,13 +209,12 @@ export async function fetchWithAuth<T = any>(
         errorMsg = res.statusText;
       }
     }
-    const objectDetail =
-      data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
-        ? data.detail
-        : null;
     const error = new Error(errorMsg);
     if (objectDetail) Object.assign(error, objectDetail);
-    Object.assign(error, { status: res.status });
+    Object.assign(error, {
+      status: res.status,
+      ...(retryAfterSec ? { retryAfter: retryAfterSec } : {}),
+    });
     throw error;
   }
 

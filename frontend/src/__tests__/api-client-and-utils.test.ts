@@ -78,6 +78,50 @@ describe('apiClient utilities', () => {
 
     await expect(fetchWithAuth('/api/v1/submissions')).rejects.toThrow('Phòng thi đã đóng');
   });
+
+  it('fetchWithAuth uses server message on 429 and attaches retryAfter', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          message: 'Bạn đang thao tác quá nhanh. Vui lòng đợi 12 giây rồi thử lại.',
+          retry_after_seconds: 12,
+        }),
+        { status: 429, headers: { 'Retry-After': '12' } }
+      )
+    );
+
+    let caught: any;
+    try {
+      await fetchWithAuth('/api/v1/violations/verify-face', { method: 'POST' });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught.message).toBe('Bạn đang thao tác quá nhanh. Vui lòng đợi 12 giây rồi thử lại.');
+    expect(caught.status).toBe(429);
+    expect(caught.retryAfter).toBe(12);
+  });
+
+  it('fetchWithAuth falls back on 429 using Retry-After without false login wording', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: 'Too Many Requests' }), {
+        status: 429,
+        headers: { 'Retry-After': '18' },
+      })
+    );
+
+    let caught: any;
+    try {
+      await fetchWithAuth('/api/v1/violations/verify-face', { method: 'POST' });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught.message).toContain('18 giây');
+    expect(caught.message).not.toContain('thử đăng nhập quá nhiều lần');
+    expect(caught.status).toBe(429);
+    expect(caught.retryAfter).toBe(18);
+  });
 });
 
 describe('WebSocket URL utilities', () => {

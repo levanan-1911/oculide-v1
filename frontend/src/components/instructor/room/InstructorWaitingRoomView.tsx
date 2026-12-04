@@ -60,7 +60,7 @@ export default function InstructorWaitingRoomView({
   const [lobbyLoadError, setLobbyLoadError] = useState<string | null>(null);
   const [isActionLoading, setIsActionLoading] = useState(false);
   const [search, setSearch] = useState('');
-  const [filterStatus, setFilterStatus] = useState<'all' | 'waiting' | 'absent'>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'waiting' | 'late' | 'absent'>('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const startRoomHandlerRef = useRef<() => Promise<void>>(async () => {});
@@ -107,14 +107,18 @@ export default function InstructorWaitingRoomView({
     if (!room) return;
     const updatedRoom: RoomSession = {
       ...room,
-      templateId: newTemplate.id || undefined,
+      templateId: newTemplate.id ? (newTemplate.code || newTemplate.id) : undefined,
       templateTitle: newTemplate.title,
       templateLanguage: newTemplate.language || room.templateLanguage,
       durationMinutes: newTemplate.durationMinutes || room.durationMinutes,
     };
     setRoom(updatedRoom);
 
-    showToast(`Đã gán thành công bộ đề: ${newTemplate.title}`);
+    showToast(
+      newTemplate.id
+        ? `Đã gán thành công bộ đề: ${newTemplate.title}`
+        : 'Đã gỡ bộ đề khỏi phòng chờ (Chế độ tự do)'
+    );
   };
 
   // Nạp dữ liệu phòng chờ và danh sách sinh viên thực tế từ Backend CSDL SQL Server
@@ -165,7 +169,14 @@ export default function InstructorWaitingRoomView({
           studentId: String(a.student_id),
           studentName: a.student_name,
           studentEmail: a.student_email || '',
-          status: a.status === 'late' ? 'late' : (a.status === 'waiting' || a.status === 'completed') ? 'waiting' : 'absent',
+          status:
+            a.status === 'pending_late'
+              ? 'pending_late'
+              : a.status === 'late'
+              ? 'late'
+              : a.status === 'waiting' || a.status === 'completed'
+              ? 'waiting'
+              : 'absent',
           joinedAt: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : undefined,
           cameraReady: Boolean(a.camera_ready),
         }));
@@ -360,13 +371,16 @@ export default function InstructorWaitingRoomView({
         a.studentEmail.toLowerCase().includes(search.toLowerCase());
 
       if (!matchSearch) return false;
-      if (filterStatus === 'waiting') return a.status === 'waiting' || a.status === 'late';
+      if (filterStatus === 'waiting') return a.status === 'waiting';
+      if (filterStatus === 'late') return a.status === 'late' || a.status === 'pending_late';
       if (filterStatus === 'absent') return a.status === 'absent';
       return true;
     });
   }, [attendees, search, filterStatus]);
 
-  const waitingCount = attendees.filter((a) => a.status === 'waiting' || a.status === 'late').length;
+  const presentOnTimeCount = attendees.filter((a) => a.status === 'waiting').length;
+  const lateCount = attendees.filter((a) => a.status === 'late' || a.status === 'pending_late').length;
+  const waitingCount = presentOnTimeCount + lateCount;
   const absentCount = attendees.filter((a) => a.status === 'absent').length;
   const attendancePercent = attendees.length > 0 ? Math.round((waitingCount / attendees.length) * 100) : 0;
   const endTimeMs = room?.endTime ? Date.parse(room.endTime) : Number.NaN;
@@ -924,6 +938,16 @@ export default function InstructorWaitingRoomView({
             </div>
           </div>
 
+          {!isRoomExpired && room.status === 'waiting' && (
+            <button
+              type="button"
+              onClick={() => setIsAssignTemplateModalOpen(true)}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 py-2 text-xs font-bold text-slate-700 transition shadow-2xs cursor-pointer dark:border-white/10 dark:bg-neutral-900 dark:text-slate-200 dark:hover:bg-white/10"
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              <span>{room.templateId ? 'Đổi Bộ Đề Thi' : 'Chọn & Gán Bộ Đề Thi'}</span>
+            </button>
+          )}
         </div>
 
         {/* Box 3: Tỷ lệ Điểm Danh Thời Gian Thực */}
@@ -1063,7 +1087,17 @@ export default function InstructorWaitingRoomView({
                     : 'text-slate-600 hover:text-slate-900 dark:hover:text-white'
                   }`}
               >
-                Có mặt ({waitingCount})
+                Đã có mặt ({presentOnTimeCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterStatus('late')}
+                className={`rounded px-2.5 py-1 transition cursor-pointer font-mono text-[11px] ${filterStatus === 'late'
+                    ? 'system-selected-module shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+              >
+                Vô trễ ({lateCount})
               </button>
               <button
                 type="button"
@@ -1073,7 +1107,7 @@ export default function InstructorWaitingRoomView({
                     : 'text-slate-600 hover:text-slate-900 dark:hover:text-white'
                   }`}
               >
-                Chưa vào ({absentCount})
+                Chưa vào phòng ({absentCount})
               </button>
             </div>
 
@@ -1117,15 +1151,20 @@ export default function InstructorWaitingRoomView({
                       <td className="px-4 py-3 font-bold text-slate-900 dark:text-white">{a.studentName}</td>
                       <td className="px-4 py-3 font-mono text-[11px] text-slate-500">{a.studentEmail}</td>
                       <td className="px-4 py-3 text-center">
-                        {a.status === 'late' ? (
+                        {a.status === 'pending_late' ? (
+                          <span className="inline-flex items-center gap-1.5 rounded border border-rose-300 bg-rose-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+                            <Clock className="h-3 w-3" />
+                            Vô trễ (Chờ duyệt){a.joinedAt ? ` (${a.joinedAt})` : ''}
+                          </span>
+                        ) : a.status === 'late' ? (
                           <span className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
                             <Clock className="h-3 w-3" />
-                            Điểm danh muộn{a.joinedAt ? ` (${a.joinedAt})` : ''}
+                            Vô trễ{a.joinedAt ? ` (${a.joinedAt})` : ''}
                           </span>
                         ) : isPresent ? (
-                          <span className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-slate-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300">
+                          <span className="inline-flex items-center gap-1.5 rounded border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
                             <CheckCircle2 className="h-3 w-3" />
-                            Có mặt{a.joinedAt ? ` (${a.joinedAt})` : ''}
+                            Đã có mặt{a.joinedAt ? ` (${a.joinedAt})` : ''}
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-medium text-slate-500 dark:border-white/10 dark:bg-white/10 dark:text-slate-400">

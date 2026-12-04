@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Query, Request, Body
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Union
 from datetime import datetime, timedelta
 
 from schemas.room import (
@@ -7,7 +7,7 @@ from schemas.room import (
     RoomDashboardResponse, RoomDashboardStudentItem, RoomEnrollmentRequest,
     RoomStatusUpdateRequest, RoomLobbyResponse, RoomManualAttendanceRequest,
     StudentJoinRoomResponse, DeviceCheckRequest, StudentRoomStatusResponse,
-    RoomTemplateAssignRequest, RoomPublishStateUpdateRequest
+    RoomTemplateAssignRequest, RoomPublishStateUpdateRequest, RoomProctoringConfigPatchRequest
 )
 from schemas.auth import JoinRoomRequest
 from core.permissions import (
@@ -128,19 +128,6 @@ async def get_lobby_room_info(
 
     if _is_room_expired(lobby_data) or role == "student":
         lobby_data["passcode"] = None
-
-    lobby_open_time = _room_lobby_opens_at(lobby_data)
-    room_status = str(lobby_data.get("status") or "").lower()
-    if (
-        room_status not in ("dang_dien_ra", "in_progress", "active")
-        and lobby_open_time
-        and _is_before_lobby_open(lobby_open_time)
-        and role == "student"
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Phòng chờ sẽ mở từ {lobby_open_time.strftime('%H:%M %d/%m/%Y')} (15 phút trước giờ bắt đầu)."
-        )
 
     if role == "student" and isinstance(lobby_data.get("attendees"), list):
         uid = current_user.get("user_id")
@@ -355,24 +342,6 @@ async def join_room_authenticated(
                 detail="Mật khẩu vào phòng (passcode) không chính xác"
             )
 
-    lobby_open_time = _room_lobby_opens_at(room)
-    room_status = str(room.get("status") or "").lower()
-    if current_user.get("role") == "student" and room_status in ("scheduled", "chua_mo"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Phòng chưa được giảng viên mở. Vui lòng chờ giảng viên nhấn Mở phòng trên lịch học."
-        )
-    if (
-        current_user.get("role") == "student"
-        and room_status not in ("dang_dien_ra", "in_progress", "active", "waiting")
-        and lobby_open_time
-        and _is_before_lobby_open(lobby_open_time)
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Phòng chờ sẽ mở từ {lobby_open_time.strftime('%H:%M %d/%m/%Y')} (15 phút trước giờ bắt đầu)."
-        )
-
     # Khi giảng viên đã mở lớp (phòng đang diễn ra), đóng phòng chờ; sinh viên vào sau sẽ được ghi nhận là điểm danh muộn.
     is_late_entry = False
     if current_user.get("role") == "student":
@@ -470,7 +439,10 @@ async def get_student_room_status(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """Endpoint nhẹ cho màn hình Phòng Chờ Sinh Viên polling trạng thái bắt đầu thi từ Giảng viên"""
-    room = get_room_by_code(room_code.strip().upper())
+    raw_identifier = room_code.strip()
+    room = get_room_by_code(raw_identifier.upper())
+    if not room and raw_identifier.isdigit():
+        room = get_room_by_id(int(raw_identifier))
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
     is_expired = _is_room_expired(room)
@@ -494,20 +466,32 @@ async def get_student_room_status(
     has_sub = False
     is_late = False
     att_status = "co_mat"
+    late_approval_status = "none"
 
     if current_user.get("role") == "student":
         student_id = current_user["user_id"]
         has_sub = is_student_already_submitted(room["room_id"], student_id)
         sess = get_student_exam_session(room["room_id"], student_id)
         if sess:
-            if str(sess.get("status", "")).lower() in ("late", "muon", "diem_danh_muon"):
+            sess_st = str(sess.get("status", "")).lower()
+            if sess_st == "pending_late":
+                is_late = True
+                att_status = "cho_duyet_muon"
+                late_approval_status = "pending"
+            elif sess_st == "rejected_late":
+                is_late = True
+                att_status = "tu_choi_muon"
+                late_approval_status = "rejected"
+            elif sess_st in ("late", "muon", "diem_danh_muon"):
                 is_late = True
                 att_status = "muon"
+                late_approval_status = "approved"
         else:
             r_st = (room.get("status") or "").lower()
             if r_st in ("dang_dien_ra", "in_progress"):
                 is_late = True
-                att_status = "muon"
+                att_status = "cho_duyet_muon"
+                late_approval_status = "pending"
 
     return {
         "room_id": room["room_id"],
@@ -523,6 +507,7 @@ async def get_student_room_status(
         "has_submitted": has_sub,
         "is_late": is_late,
         "attendance_status": att_status,
+        "late_approval_status": late_approval_status,
         "has_template": bool(room.get("template_id")),
     }
 
@@ -546,7 +531,10 @@ async def list_rooms(
 @router.get("/public/{room_code}", response_model=PublicRoomResponse)
 async def get_public_room_info(room_code: str):
     """Lấy thông tin công khai của phòng thi trước khi đăng nhập hoặc nhập passcode"""
-    room = get_room_by_code(room_code.strip().upper())
+    raw_identifier = room_code.strip()
+    room = get_room_by_code(raw_identifier.upper())
+    if not room and raw_identifier.isdigit():
+        room = get_room_by_id(int(raw_identifier))
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
     if _is_room_expired(room):
@@ -632,25 +620,32 @@ async def update_room_details(
     updated = update_room(room_id, **dumped)
     return updated
 
-def _verify_template_assignable(template_id: Optional[int], current_user: Dict[str, Any]) -> None:
-    """Chặn giảng viên gán bộ đề cuối kỳ niêm phong hoặc bộ đề thuộc quyền sở hữu người khác."""
-    if template_id is None or current_user.get("role") == "admin":
-        return
+def _verify_template_assignable(
+    template_id: Optional[Union[int, str]],
+    current_user: Dict[str, Any],
+) -> Optional[int]:
+    """Giải mã và kiểm tra quyền gán bộ đề (chấp nhận cả template_id số nguyên hoặc template_code)."""
+    if template_id is None:
+        return None
     from database.template_db import get_template_detail
     tpl = get_template_detail(str(template_id))
     if not tpl:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bộ đề mẫu")
-    tpl_type = str(tpl.get("type") or "").lower()
-    if tpl_type in ("final", "final_exam", "cuoi_ky"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Giảng viên không có quyền gán đề thi cuối kỳ niêm phong"
-        )
-    if tpl.get("instructor_id") and tpl.get("instructor_id") != current_user.get("user_id"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Không có quyền sử dụng bộ đề của giảng viên khác"
-        )
+
+    if current_user.get("role") != "admin":
+        tpl_type = str(tpl.get("type") or "").lower()
+        if tpl_type in ("final", "final_exam", "cuoi_ky"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Giảng viên không có quyền gán đề thi cuối kỳ niêm phong"
+            )
+        if tpl.get("instructor_id") and tpl.get("instructor_id") != current_user.get("user_id"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Không có quyền sử dụng bộ đề của giảng viên khác"
+            )
+
+    return int(tpl["template_id"])
 
 
 @router.patch("/{room_id}/template")
@@ -665,9 +660,9 @@ async def assign_room_template(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
     if current_user["role"] != "admin" and room["instructor_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa phòng này")
-    _verify_template_assignable(payload.template_id, current_user)
+    resolved_tpl_id = _verify_template_assignable(payload.template_id, current_user)
 
-    updated = update_room(room_id, template_id=payload.template_id)
+    updated = update_room(room_id, template_id=resolved_tpl_id)
     return {
         "success": True,
         "message": "Đã cập nhật bộ đề thành công cho phòng",
@@ -686,9 +681,9 @@ async def assign_room_template_by_code(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
     if current_user["role"] != "admin" and room["instructor_id"] != current_user["user_id"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền chỉnh sửa phòng này")
-    _verify_template_assignable(payload.template_id, current_user)
+    resolved_tpl_id = _verify_template_assignable(payload.template_id, current_user)
 
-    updated = update_room(room["room_id"], template_id=payload.template_id)
+    updated = update_room(room["room_id"], template_id=resolved_tpl_id)
     return {
         "success": True,
         "message": "Đã cập nhật bộ đề thành công cho phòng",
@@ -886,14 +881,43 @@ async def get_room_exam_content(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bạn đã hoàn thành và nộp bài thi cho phòng này. Không thể truy cập lại môi trường làm bài."
             )
-        # Kiểm tra phiên thi của sinh viên có đang bị khóa do vi phạm hay không
+        # Kiểm tra phiên thi của sinh viên có đang chờ duyệt vào trễ, bị từ chối, hoặc bị khóa hay không
         sess = get_student_exam_session(room_id, student_id)
-        if sess and str(sess.get("status") or "").lower() in ("locked", "bi_khoa", "disqualified", "kicked"):
+        if sess:
+            sess_st = str(sess.get("status") or "").lower()
+            if sess_st == "pending_late":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "LATE_APPROVAL_PENDING",
+                        "message": "Bạn vào phòng trễ giờ. Yêu cầu đã được gửi đến Giảng viên, vui lòng chờ duyệt.",
+                        "room_code": room.get("room_code"),
+                    },
+                )
+            if sess_st == "rejected_late":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "LATE_ENTRY_REJECTED",
+                        "message": "Giảng viên đã từ chối yêu cầu vào phòng trễ của bạn.",
+                        "room_code": room.get("room_code"),
+                    },
+                )
+            if sess_st in ("locked", "bi_khoa", "disqualified", "kicked"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Bài thi của bạn đang bị khóa do vi phạm quy chế. Vui lòng liên hệ Giảng viên để được phê duyệt mở khóa từ xa."
+                )
+        verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
+        if not sess and str(room.get("status") or "").lower() in ("dang_dien_ra", "in_progress"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Bài thi của bạn đang bị khóa do vi phạm quy chế. Vui lòng liên hệ Giảng viên để được phê duyệt mở khóa từ xa."
+                detail={
+                    "code": "LATE_APPROVAL_PENDING",
+                    "message": "Bạn vào phòng trễ giờ. Yêu cầu đã được gửi đến Giảng viên, vui lòng chờ duyệt.",
+                    "room_code": room.get("room_code"),
+                },
             )
-        verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
     else:
         verify_room_access(room_id, current_user)
 
@@ -982,6 +1006,86 @@ async def submit_exam_endpoint(
     }
 
 
+@router.patch("/{room_id}/proctoring-config")
+async def patch_room_proctoring_config(
+    room_id: int,
+    payload: RoomProctoringConfigPatchRequest,
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required),
+):
+    """Cập nhật cấu hình giám sát phòng thi theo thời gian thực hoặc miễn camera cho sinh viên gặp sự cố."""
+    import json
+    room = verify_room_access(room_id, current_user)
+    cfg: Dict[str, Any] = {}
+    raw_cfg = room.get("proctoring_config")
+    if isinstance(raw_cfg, dict):
+        cfg = dict(raw_cfg)
+    elif isinstance(raw_cfg, str) and raw_cfg.strip():
+        try:
+            parsed = json.loads(raw_cfg)
+            if isinstance(parsed, dict):
+                cfg = parsed
+        except Exception:
+            cfg = {}
+
+    if payload.requireCamera is not None:
+        cfg["requireCamera"] = payload.requireCamera
+        cfg["webcam_required"] = payload.requireCamera
+    if payload.lockdownFullscreen is not None:
+        cfg["lockdownFullscreen"] = payload.lockdownFullscreen
+    if payload.allowTabSwitch is not None:
+        cfg["allowTabSwitch"] = payload.allowTabSwitch
+        if payload.blockTabSwitch is None:
+            cfg["blockTabSwitch"] = not payload.allowTabSwitch
+    if payload.blockTabSwitch is not None:
+        cfg["blockTabSwitch"] = payload.blockTabSwitch
+        if payload.allowTabSwitch is None:
+            cfg["allowTabSwitch"] = not payload.blockTabSwitch
+    if payload.aiFaceDetection is not None:
+        cfg["aiFaceDetection"] = payload.aiFaceDetection
+    if payload.aiObjectDetection is not None:
+        cfg["aiObjectDetection"] = payload.aiObjectDetection
+    if payload.requireScreenShare is not None:
+        cfg["requireScreenShare"] = payload.requireScreenShare
+
+    if payload.student_id is not None and payload.camera_exempt is not None:
+        overrides = cfg.get("studentOverrides")
+        if not isinstance(overrides, dict):
+            overrides = {}
+        overrides[str(payload.student_id)] = {
+            "cameraExempt": bool(payload.camera_exempt),
+            "reason": payload.reason or ("Hư camera / sự cố thiết bị" if payload.camera_exempt else ""),
+            "updatedAt": datetime.now().isoformat(),
+            "updatedBy": current_user["user_id"],
+        }
+        cfg["studentOverrides"] = overrides
+
+    update_room(room_id, proctoring_config=json.dumps(cfg, ensure_ascii=False))
+
+    try:
+        if payload.student_id is not None and payload.camera_exempt is not None:
+            await manager.send_personal_message(
+                json.dumps({
+                    "type": "student_config_update",
+                    "room_id": room_id,
+                    "student_id": payload.student_id,
+                    "cameraExempt": bool(payload.camera_exempt),
+                    "proctoringConfig": cfg,
+                }),
+                room_id,
+                str(payload.student_id),
+            )
+        await manager.broadcast_json(room_id, {
+            "type": "room_config_update",
+            "room_id": room_id,
+            "requireCamera": cfg.get("requireCamera"),
+            "proctoringConfig": cfg,
+        })
+    except Exception:
+        pass
+
+    return {"success": True, "proctoring_config": cfg}
+
+
 @router.get("/{room_id}/config")
 async def get_room_config(
     room_id: int,
@@ -1001,6 +1105,7 @@ async def get_room_config(
         "max_attempts": room["max_attempts"],
         "allowed_languages": ["python", "cpp", "java"],
         "ai_proctoring_enabled": room["room_type"] == "exam",
+        "proctoring_config": room.get("proctoring_config"),
         "sandbox_limits": {
             "time_limit_seconds": settings.SANDBOX_TIME_LIMIT_S,
             "memory_limit": settings.SANDBOX_MEM_LIMIT

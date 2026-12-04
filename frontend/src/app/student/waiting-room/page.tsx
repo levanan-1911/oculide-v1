@@ -17,6 +17,7 @@ import {
   LoaderCircle,
   Lock,
   Radio,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   UserCheck,
@@ -39,11 +40,13 @@ interface PendingExamSession {
   isLate?: boolean;
   attendanceStatus?: string;
   proctoringConfig?: any;
+  faceVerified?: boolean;
 }
 
 export default function StudentWaitingRoomPage() {
   const router = useRouter();
   const [session, setSession] = useState<PendingExamSession | null>(null);
+  const [currentUserId, setCurrentUserId] = useState<number | null>(null);
   const [studentProfile, setStudentProfile] = useState<{ name: string; studentId: string }>({
     name: "Sinh viên",
     studentId: "---",
@@ -53,16 +56,32 @@ export default function StudentWaitingRoomPage() {
   const [isLecturerUnlocked, setIsLecturerUnlocked] = useState(false);
   const [isRoomClosed, setIsRoomClosed] = useState(false);
   const [isLateEntry, setIsLateEntry] = useState(false);
+  const [lateApprovalStatus, setLateApprovalStatus] = useState<string>("none");
   const [hasSubmitted, setHasSubmitted] = useState(false);
   const [isEntering, setIsEntering] = useState(false);
   const [hasTemplate, setHasTemplate] = useState(true);
 
-  // Xác định giảng viên có yêu cầu bắt buộc camera hay không
+  // Xác thực khuôn mặt AI ngay tại phòng chờ
+  const [faceVerified, setFaceVerified] = useState(false);
+  const [isVerifyingFace, setIsVerifyingFace] = useState(false);
+  const [faceError, setFaceError] = useState<string | null>(null);
+  const isVerifyingFaceRef = useRef(false);
+  const faceVerifiedRef = useRef(false);
+
+  // Xác định giảng viên có yêu cầu bắt buộc camera hay không (tính cả miễn camera cho SV hư cam)
+  const isCameraExemptForMe = Boolean(
+    currentUserId &&
+      session?.proctoringConfig?.studentOverrides?.[String(currentUserId)]?.cameraExempt
+  );
   const isCameraExplicitlyRequired =
-    session?.proctoringConfig?.requireCamera === true ||
-    session?.proctoringConfig?.webcam_required === true ||
-    (session?.roomType === "exam" && session?.proctoringConfig?.requireCamera !== false && session?.proctoringConfig?.webcam_required !== false);
+    !isCameraExemptForMe &&
+    (session?.proctoringConfig?.requireCamera === true ||
+      session?.proctoringConfig?.webcam_required === true ||
+      (session?.roomType === "exam" &&
+        session?.proctoringConfig?.requireCamera !== false &&
+        session?.proctoringConfig?.webcam_required !== false));
   const isCameraOffAllowed = !isCameraExplicitlyRequired;
+  const needsFaceVerification = isCameraExplicitlyRequired && !faceVerified;
   const [isWaitingCamOff, setIsWaitingCamOff] = useState<boolean>(false);
   const waitingCamContainerRef = useRef<HTMLDivElement | null>(null);
   const [waitingPersonBoxes, setWaitingPersonBoxes] = useState<
@@ -90,7 +109,74 @@ export default function StudentWaitingRoomPage() {
     await toggleCamera(!nextState);
   };
 
-  // Quét YOLOv8 nhận diện người tại phòng chờ khi camera đang bật
+  const handleVerifyWaitingFace = async () => {
+    if (isVerifyingFaceRef.current) return;
+    const videoEl = waitingCamContainerRef.current?.querySelector("video") as HTMLVideoElement | null;
+    if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+      setFaceError("Camera đang khởi động. Vui lòng chờ luồng hình ảnh hiển thị rồi thử lại.");
+      return;
+    }
+
+    isVerifyingFaceRef.current = true;
+    setIsVerifyingFace(true);
+    setFaceError(null);
+
+    try {
+      const scale = Math.min(1, 640 / videoEl.videoWidth);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(videoEl.videoWidth * scale);
+      canvas.height = Math.round(videoEl.videoHeight * scale);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        setFaceError("Không thể chụp khung hình từ camera.");
+        return;
+      }
+      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      const b64 = canvas.toDataURL("image/jpeg", 0.7);
+
+      const res = await fetchWithAuth<{
+        verified?: boolean;
+        person_count?: number;
+        person_boxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number }>;
+        message?: string;
+      }>("/api/v1/violations/verify-face", {
+        method: "POST",
+        body: JSON.stringify({ snapshot_data: b64 }),
+      });
+
+      if (res) {
+        setWaitingPersonBoxes(Array.isArray(res.person_boxes) ? res.person_boxes : []);
+        setWaitingPersonCount(typeof res.person_count === "number" ? res.person_count : 0);
+      }
+
+      if (res?.verified) {
+        faceVerifiedRef.current = true;
+        setFaceVerified(true);
+        setFaceError(null);
+        try {
+          const curSaved = sessionStorage.getItem("oculide_student_pending_exam");
+          if (curSaved) {
+            const curParsed = JSON.parse(curSaved);
+            sessionStorage.setItem(
+              "oculide_student_pending_exam",
+              JSON.stringify({ ...curParsed, faceVerified: true })
+            );
+          }
+        } catch {}
+      } else {
+        faceVerifiedRef.current = false;
+        setFaceVerified(false);
+        setFaceError(res?.message || "Không phát hiện khuôn mặt hợp lệ. Vui lòng nhìn thẳng vào camera.");
+      }
+    } catch (err) {
+      setFaceError(err instanceof Error ? err.message : "Lỗi xác thực khuôn mặt AI. Vui lòng thử lại.");
+    } finally {
+      isVerifyingFaceRef.current = false;
+      setIsVerifyingFace(false);
+    }
+  };
+
+  // Quét YOLOv8 nhận diện người tại phòng chờ khi camera đang bật (tạm dừng khi đã xác thực AI)
   useEffect(() => {
     if (isWaitingCamOff || !localVideoTrack) {
       setWaitingPersonBoxes([]);
@@ -99,9 +185,18 @@ export default function StudentWaitingRoomPage() {
     }
     let cancelled = false;
     let inFlight = false;
+    let backoffUntil = 0;
 
     const scanWaitingPerson = async () => {
-      if (cancelled || inFlight) return;
+      if (
+        cancelled ||
+        inFlight ||
+        isVerifyingFaceRef.current ||
+        faceVerifiedRef.current ||
+        Date.now() < backoffUntil
+      ) {
+        return;
+      }
       const videoEl = waitingCamContainerRef.current?.querySelector("video") as HTMLVideoElement | null;
       if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0) return;
 
@@ -127,15 +222,18 @@ export default function StudentWaitingRoomPage() {
           setWaitingPersonBoxes(Array.isArray(res.person_boxes) ? res.person_boxes : []);
           setWaitingPersonCount(typeof res.person_count === "number" ? res.person_count : 0);
         }
-      } catch {
-        // Bỏ qua lỗi tạm thời khi polling nền
+      } catch (err) {
+        if ((err as any)?.status === 429) {
+          const waitMs = Math.max(15000, (Number((err as any)?.retryAfter) || 15) * 1000);
+          backoffUntil = Date.now() + waitMs;
+        }
       } finally {
         inFlight = false;
       }
     };
 
     const initialTimer = setTimeout(scanWaitingPerson, 1000);
-    const interval = setInterval(scanWaitingPerson, 3000);
+    const interval = setInterval(scanWaitingPerson, 6000);
     return () => {
       cancelled = true;
       clearTimeout(initialTimer);
@@ -154,6 +252,39 @@ export default function StudentWaitingRoomPage() {
       if (savedData) {
         const parsed = JSON.parse(savedData);
         setSession(parsed);
+        if (parsed.faceVerified === true) {
+          faceVerifiedRef.current = true;
+          setFaceVerified(true);
+        }
+
+        // Đồng bộ cấu hình mới nhất từ backend (hỗ trợ miễn cam SV hư cam)
+        if (parsed.roomId) {
+          fetchWithAuth<any>(`/api/v1/rooms/${parsed.roomId}/config`)
+            .then((cfgData) => {
+              if (!cfgData?.proctoring_config) return;
+              let liveCfg = cfgData.proctoring_config;
+              if (typeof liveCfg === "string") {
+                try {
+                  liveCfg = JSON.parse(liveCfg);
+                } catch {
+                  liveCfg = null;
+                }
+              }
+              if (!liveCfg || typeof liveCfg !== "object") return;
+              setSession((prev) => (prev ? { ...prev, proctoringConfig: liveCfg } : prev));
+              try {
+                const curSaved = sessionStorage.getItem("oculide_student_pending_exam");
+                if (curSaved) {
+                  const curParsed = JSON.parse(curSaved);
+                  sessionStorage.setItem(
+                    "oculide_student_pending_exam",
+                    JSON.stringify({ ...curParsed, proctoringConfig: liveCfg })
+                  );
+                }
+              } catch {}
+            })
+            .catch(() => {});
+        }
 
         // Kiểm tra xem thí sinh đã nộp bài phòng này chưa
         if (parsed.roomId && localStorage.getItem(`oculide_submitted_room_${parsed.roomId}`) === "true") {
@@ -179,6 +310,7 @@ export default function StudentWaitingRoomPage() {
       const rawUser = localStorage.getItem("oculide_user");
       if (rawUser) {
         const u = JSON.parse(rawUser);
+        if (u.user_id) setCurrentUserId(Number(u.user_id));
         setStudentProfile({
           name: u.full_name || u.fullName || u.name || "Sinh viên",
           studentId:
@@ -207,6 +339,7 @@ export default function StudentWaitingRoomPage() {
     }>("/api/v1/auth/me")
       .then((me) => {
         if (me) {
+          if (me.user_id) setCurrentUserId(Number(me.user_id));
           setStudentProfile((prev) => ({
             name: me.full_name || prev.name,
             studentId:
@@ -221,12 +354,15 @@ export default function StudentWaitingRoomPage() {
       .catch(() => {});
   }, []);
 
-  // Polling 3 giây/lần kiểm tra trạng thái bắt đầu thi thật từ Giảng viên
+  // Polling trạng thái bắt đầu thi thật từ Giảng viên
   useEffect(() => {
-    if (!session?.roomCode) return;
+    const statusTarget = session?.roomCode || (session?.roomId ? String(session.roomId) : "");
+    if (!statusTarget) return;
 
     let isCancelled = false;
+    let backoffUntil = 0;
     const pollRoomStatus = async () => {
+      if (Date.now() < backoffUntil) return;
       try {
         const res = await fetchWithAuth<{
           status: string;
@@ -237,8 +373,9 @@ export default function StudentWaitingRoomPage() {
           has_submitted?: boolean;
           is_late?: boolean;
           attendance_status?: string;
+          late_approval_status?: string;
           has_template?: boolean;
-        }>(`/api/v1/rooms/${encodeURIComponent(session.roomCode!)}/student-status`);
+        }>(`/api/v1/rooms/${encodeURIComponent(statusTarget)}/student-status`);
 
         if (isCancelled) return;
         setHasTemplate(res.has_template !== false);
@@ -262,33 +399,40 @@ export default function StudentWaitingRoomPage() {
           (!isWaiting && Number.isFinite(Date.parse(res.end_time)) && Date.parse(res.end_time) <= Date.now());
         setRoomStatus(expired ? 'completed' : res.status);
 
+        if (res.late_approval_status) {
+          setLateApprovalStatus(res.late_approval_status);
+        }
+
         if (expired) {
           setIsRoomClosed(true);
           setIsLecturerUnlocked(false);
           setIsLateEntry(false);
         } else if (res.status === "dang_dien_ra" || res.status === "in_progress") {
-          if (res.is_late || res.attendance_status === "muon" || isLateEntry) {
+          if (res.is_late || res.attendance_status === "muon" || res.attendance_status === "cho_duyet_muon" || isLateEntry) {
             setIsLateEntry(true);
           } else {
             setIsLecturerUnlocked(true);
           }
         }
-      } catch {
-        // Bỏ qua lỗi mạng tạm thời khi polling
+      } catch (err) {
+        if ((err as any)?.status === 429) {
+          const waitMs = Math.max(15000, (Number((err as any)?.retryAfter) || 15) * 1000);
+          backoffUntil = Date.now() + waitMs;
+        }
       }
     };
 
     pollRoomStatus();
-    const interval = setInterval(pollRoomStatus, 3000);
+    const interval = setInterval(pollRoomStatus, 5000);
     return () => {
       isCancelled = true;
       clearInterval(interval);
     };
-  }, [session?.roomCode, isLateEntry]);
+  }, [session?.roomCode, session?.roomId, isLateEntry]);
 
-  // Tự động chuyển vào phòng thi khi Giảng viên đã bấm Bắt đầu hoặc sinh viên vào muộn
+  // Tự động chuyển vào phòng thi khi Giảng viên đã bấm Bắt đầu hoặc sinh viên vào muộn (chỉ chuyển khi đã xác thực khuôn mặt AI hoặc không bắt buộc cam)
   useEffect(() => {
-    if ((isLecturerUnlocked || isLateEntry) && !isEntering) {
+    if ((isLecturerUnlocked || isLateEntry) && !isEntering && !needsFaceVerification) {
       const autoTimer = setTimeout(() => {
         setIsEntering(true);
         if (session?.roomId) {
@@ -300,10 +444,14 @@ export default function StudentWaitingRoomPage() {
       }, isLateEntry ? 2500 : 1500);
       return () => clearTimeout(autoTimer);
     }
-  }, [isLecturerUnlocked, isLateEntry, isEntering, router, session?.roomId]);
+  }, [isLecturerUnlocked, isLateEntry, isEntering, needsFaceVerification, router, session?.roomId]);
 
   // Xử lý Chuyển tiếp vào Màn hình Làm bài thi IDE
   const handleStartExam = () => {
+    if (needsFaceVerification) {
+      setFaceError("Vui lòng nhấn 'Xác thực khuôn mặt AI' bên phải trước khi vào làm bài.");
+      return;
+    }
     setIsEntering(true);
     if (session?.roomId) {
       try {
@@ -425,18 +573,31 @@ export default function StudentWaitingRoomPage() {
                 </h3>
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-amber-50 border border-amber-200 text-amber-800 dark:bg-amber-950/40 dark:border-amber-800/40 dark:text-amber-300 font-mono text-xs font-bold">
                   <AlertCircle size={14} />
-                  <span>Trạng thái ghi nhận: ĐIỂM DANH MUỘN</span>
+                  <span>
+                    {lateApprovalStatus === "approved"
+                      ? "Trạng thái ghi nhận: ĐIỂM DANH MUỘN (ĐÃ DUYỆT)"
+                      : "Trạng thái ghi nhận: VÀO TRỄ — CHỜ GIẢNG VIÊN DUYỆT"}
+                  </span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 max-w-md mx-auto leading-relaxed">
-                  Phòng chờ đã đóng do ca thi đã bắt đầu. Hệ thống ghi nhận trạng thái: <strong>Điểm danh muộn</strong>. Bạn đang được chuyển tiếp tự động vào không gian làm bài thi.
+                  {lateApprovalStatus === "approved"
+                    ? "Giảng viên đã duyệt yêu cầu vào phòng trễ. Bạn đang được chuyển tiếp vào không gian làm bài thi."
+                    : "Phòng chờ đã đóng do ca thi đã bắt đầu. Bạn đang được chuyển sang màn hình gửi yêu cầu để Giảng viên xem xét duyệt vào phòng."}
                 </p>
                 <div className="pt-2">
                   <button
                     type="button"
+                    disabled={needsFaceVerification}
                     onClick={handleStartExam}
-                    className="system-primary-action inline-flex items-center gap-2 rounded-md bg-amber-600 hover:bg-amber-700 px-6 py-3 font-serif text-xs font-bold text-white shadow-2xs cursor-pointer transition"
+                    className="system-primary-action inline-flex items-center gap-2 rounded-md bg-amber-600 hover:bg-amber-700 px-6 py-3 font-serif text-xs font-bold text-white shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition"
                   >
-                    <span>VÀO LÀM BÀI THI NGAY</span>
+                    <span>
+                      {needsFaceVerification
+                        ? "Vui lòng xác thực khuôn mặt AI trước"
+                        : lateApprovalStatus === "approved"
+                        ? "VÀO LÀM BÀI THI NGAY"
+                        : "TIẾP TỤC CHỜ DUYỆT VÀO PHÒNG"}
+                    </span>
                     <ArrowRight size={16} />
                   </button>
                 </div>
@@ -510,7 +671,7 @@ export default function StudentWaitingRoomPage() {
           <div className="space-y-3">
             <button
               type="button"
-              disabled={!isLecturerUnlocked || isEntering}
+              disabled={!isLecturerUnlocked || isEntering || needsFaceVerification}
               onClick={handleStartExam}
               className="system-primary-action w-full flex items-center justify-center gap-2 rounded-md bg-slate-900 py-4 font-serif text-sm font-bold text-white shadow-2xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
             >
@@ -518,6 +679,11 @@ export default function StudentWaitingRoomPage() {
                 <>
                   <LoaderCircle size={18} className="animate-spin" />
                   <span>Đang khởi tạo không gian IDE...</span>
+                </>
+              ) : needsFaceVerification ? (
+                <>
+                  <Lock size={18} />
+                  <span>Vui lòng xác thực khuôn mặt AI bên phải...</span>
                 </>
               ) : !isLecturerUnlocked ? (
                 <>
@@ -535,6 +701,15 @@ export default function StudentWaitingRoomPage() {
                 </>
               )}
             </button>
+
+            {needsFaceVerification && !isRoomClosed && (
+              <div className="rounded-md border border-indigo-300 bg-indigo-50 px-3.5 py-2.5 text-xs text-indigo-900 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200 flex items-start gap-2">
+                <Sparkles size={15} className="shrink-0 mt-0.5" />
+                <span>
+                  Bạn đã vào phòng chờ và có thể bấm <strong>Xác thực khuôn mặt AI</strong> ngay ở khung camera bên phải mà không cần chờ Giảng viên mở phòng.
+                </span>
+              </div>
+            )}
 
             {!hasTemplate && !isLecturerUnlocked && !isRoomClosed && (
               <div className="rounded-md border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200 flex items-start gap-2">
@@ -576,9 +751,19 @@ export default function StudentWaitingRoomPage() {
               </div>
               <div className="rounded-md bg-slate-50 dark:bg-neutral-950 border border-slate-300 dark:border-white/10 p-3 space-y-1">
                 <span className="text-slate-500 text-[11px]">AI Face ID</span>
-                <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                  <CheckCircle2 size={13} /> Khớp 99.4%
-                </p>
+                {isCameraExemptForMe || !isCameraExplicitlyRequired ? (
+                  <p className="font-mono font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1">
+                    <CheckCircle2 size={13} /> {isCameraExemptForMe ? "Đã miễn camera" : "Không bắt buộc"}
+                  </p>
+                ) : faceVerified ? (
+                  <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                    <CheckCircle2 size={13} /> Đã xác thực hợp lệ
+                  </p>
+                ) : (
+                  <p className="font-mono font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                    <AlertCircle size={13} /> Chưa xác thực
+                  </p>
+                )}
               </div>
               <div className="rounded-md bg-slate-50 dark:bg-neutral-950 border border-slate-300 dark:border-white/10 p-3 space-y-1">
                 <span className="text-slate-500 text-[11px]">Thời lượng thi</span>
@@ -670,6 +855,50 @@ export default function StudentWaitingRoomPage() {
               </div>
             </div>
 
+            {isCameraExplicitlyRequired && !isWaitingCamOff && (
+              <div className="space-y-2">
+                {faceError && (
+                  <p className="rounded border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                    {faceError}
+                  </p>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-[#9F9690]">
+                    {faceVerified
+                      ? "Khuôn mặt đã được AI xác thực sẵn sàng."
+                      : "Xác thực khuôn mặt ngay tại phòng chờ:"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleVerifyWaitingFace}
+                    disabled={isVerifyingFace || !localVideoTrack}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 font-serif text-xs font-bold transition disabled:opacity-50 cursor-pointer ${
+                      faceVerified
+                        ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                        : "bg-slate-900 text-white hover:bg-slate-800 dark:bg-white dark:text-slate-900"
+                    }`}
+                  >
+                    {isVerifyingFace ? (
+                      <>
+                        <LoaderCircle size={13} className="animate-spin" />
+                        <span>Đang xác thực...</span>
+                      </>
+                    ) : faceVerified ? (
+                      <>
+                        <RefreshCw size={13} />
+                        <span>Quét lại khuôn mặt</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles size={13} />
+                        <span>Xác thực khuôn mặt AI</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <p className="text-[11px] text-slate-500 dark:text-[#9F9690] leading-relaxed">
               {isCameraOffAllowed
                 ? "💡 Phòng thi này không bắt buộc bật Camera. Bạn có thể chủ động tắt hoặc bật camera theo nhu cầu."
@@ -689,7 +918,7 @@ export default function StudentWaitingRoomPage() {
                 Không được rời khỏi màn hình làm bài thi. Hành vi <strong>Chuyển Tab</strong> sẽ bị AI ghi nhận tự động.
               </li>
               <li>
-                Hệ thống <strong>chặn hoàn toàn thao tác Dán code (Paste)</strong> từ bên ngoài.
+                Hệ thống <strong>cho phép sao chép và dán tối đa 5 dòng</strong> mỗi lần trong trình soạn code; dán vượt quá 5 dòng sẽ bị chặn và ghi nhận cảnh báo.
               </li>
               <li>
                 Nếu vi phạm quá <strong>3 lần</strong>, bài thi sẽ bị <strong>Treo máy</strong> và bắt buộc phải có Giảng viên phê duyệt mới được làm tiếp.

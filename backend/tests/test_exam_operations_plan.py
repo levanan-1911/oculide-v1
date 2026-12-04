@@ -256,7 +256,10 @@ def test_p1_live_proctoring_config_and_camera_exemption_skips_ai():
 
 
 def test_waiting_room_entry_and_ai_verification_without_room_open():
-    now = datetime.now()
+    from api.rooms import _get_current_time
+
+    # api.rooms sử dụng giờ VN (UTC+7), còn GitHub Actions runner chạy UTC+0; dùng _get_current_time() để test độc lập múi giờ
+    now = _get_current_time()
     unopened_room = {
         "room_id": 40,
         "room_code": "WAIT40",
@@ -328,14 +331,16 @@ def test_waiting_room_entry_and_ai_verification_without_room_open():
         assert res_lobby.status_code == 200
         assert res_lobby.json()["room_code"] == "WAIT40"
 
-    # 3. student-status resolves both room_code and numeric room_id
+    # 3. student-status resolves both room_code and numeric room_id without touching live DB
     with patch("api.rooms.get_room_by_code", return_value=None), \
          patch("api.rooms.get_room_by_id", return_value=unopened_room), \
+         patch("api.rooms.update_room_status") as mock_upd_status, \
          patch("api.rooms.is_student_already_submitted", return_value=False), \
          patch("api.rooms.get_student_exam_session", return_value=None):
         res_st_id = client.get("/api/v1/rooms/40/student-status", headers=STUDENT_HDR)
         assert res_st_id.status_code == 200
         assert res_st_id.json()["room_code"] == "WAIT40"
+        mock_upd_status.assert_not_called()
 
     # 4. exam-content blocks late student if sess is None on dang_dien_ra room (closes race condition)
     running_room = {

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import InstitutionalFooter from '@/components/common/InstitutionalFooter';
 import BrandLogo from '@/components/common/BrandLogo';
@@ -30,6 +30,7 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lockoutSeconds, setLockoutSeconds] = useState<number | null>(null);
   const [isPermanentlyLocked, setIsPermanentlyLocked] = useState(false);
@@ -175,6 +176,7 @@ export default function LoginPage() {
   // ── XỬ LÝ ĐĂNG NHẬP ──
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
     setErrorMessage(null);
 
     if (!email.trim()) {
@@ -186,6 +188,7 @@ export default function LoginPage() {
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsLoading(true);
 
     try {
@@ -207,7 +210,15 @@ export default function LoginPage() {
       if (!response.ok) {
         if (response.status === 429) {
           setIsPermanentlyLocked(false);
-          throw new Error('Bạn đã thao tác quá nhanh hoặc thử đăng nhập quá nhiều lần. Vui lòng đợi 1 phút rồi thử lại.');
+          const serverMsg = typeof data?.message === 'string' && data.message.trim() ? data.message.trim() : null;
+          const retryRaw = Number(data?.retry_after_seconds ?? response.headers.get('retry-after'));
+          const retrySec = Number.isFinite(retryRaw) && retryRaw > 0 ? Math.ceil(retryRaw) : null;
+          throw new Error(
+            serverMsg ||
+              (retrySec
+                ? `Hệ thống đang xử lý nhiều yêu cầu đăng nhập cùng lúc. Vui lòng đợi ${retrySec} giây rồi thử lại.`
+                : 'Hệ thống đang xử lý nhiều yêu cầu đăng nhập cùng lúc. Vui lòng đợi giây lát rồi thử lại.')
+          );
         }
         if (response.status === 423 || data?.errorCode === 'ACCOUNT_TEMP_LOCKED' || data?.detail?.code === 'ACCOUNT_TEMP_LOCKED') {
           setIsPermanentlyLocked(false);
@@ -305,6 +316,7 @@ export default function LoginPage() {
     } catch (err: any) {
       setErrorMessage(err.message || 'Không thể kết nối đến máy chủ. Vui lòng thử lại sau.');
     } finally {
+      isSubmittingRef.current = false;
       setIsLoading(false);
     }
   };

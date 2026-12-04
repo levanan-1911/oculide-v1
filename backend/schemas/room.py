@@ -57,11 +57,53 @@ class RoomUpdateRequest(BaseModel):
         return self
 
 class RoomTemplateAssignRequest(BaseModel):
-    template_id: Optional[int] = Field(
+    template_id: Optional[Union[int, str]] = Field(
         None,
-        ge=1,
         validation_alias=AliasChoices("template_id", "templateId"),
     )
+
+    @model_validator(mode="after")
+    def normalize_template_id(self):
+        if isinstance(self.template_id, str):
+            cleaned = self.template_id.strip()
+            if not cleaned or cleaned.lower() in ("none", "null", "undefined", "0"):
+                self.template_id = None
+            else:
+                self.template_id = cleaned
+        elif self.template_id == 0:
+            self.template_id = None
+        return self
+
+class RoomProctoringConfigPatchRequest(BaseModel):
+    requireCamera: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("requireCamera", "require_camera")
+    )
+    lockdownFullscreen: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("lockdownFullscreen", "lockdown_fullscreen")
+    )
+    allowTabSwitch: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("allowTabSwitch", "allow_tab_switch")
+    )
+    blockTabSwitch: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("blockTabSwitch", "block_tab_switch")
+    )
+    aiFaceDetection: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("aiFaceDetection", "ai_face_detection")
+    )
+    aiObjectDetection: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("aiObjectDetection", "ai_object_detection")
+    )
+    requireScreenShare: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("requireScreenShare", "require_screen_share")
+    )
+    student_id: Optional[int] = Field(
+        None, validation_alias=AliasChoices("student_id", "studentId")
+    )
+    camera_exempt: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("camera_exempt", "cameraExempt")
+    )
+    reason: Optional[str] = Field(None, max_length=300)
+
 
 class RoomPublishStateUpdateRequest(BaseModel):
     results_published: Optional[bool] = Field(
@@ -232,5 +274,6 @@ class StudentRoomStatusResponse(BaseModel):
     has_submitted: Optional[bool] = False
     is_late: Optional[bool] = False
     attendance_status: Optional[str] = "co_mat"
+    late_approval_status: Optional[str] = "none"
     has_template: Optional[bool] = True
 

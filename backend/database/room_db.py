@@ -737,6 +737,8 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                        u.email AS student_email,
                        CASE 
                            WHEN pl.status IN ('completed', 'da_nop', 'submitted') THEN 'completed'
+                           WHEN pl.status = 'pending_late' THEN 'pending_late'
+                           WHEN pl.status = 'rejected_late' THEN 'absent'
                            WHEN pl.status IN ('late', 'muon', 'diem_danh_muon') THEN 'late'
                            WHEN pl.status IN ('active', 'dang_lam') THEN 'waiting'
                            ELSE 'absent'
@@ -757,7 +759,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                     GROUP BY session_id, student_id
                 ) kt ON kt.session_id = pl.session_id AND kt.student_id = u.user_id
                 WHERE svl.class_id = ?
-                ORDER BY u.full_name ASC
+                ORDER BY svl.enrollment_id ASC
             """, (room_id, real_class_id))
             att_rows = cursor.fetchall()
             att_cols = [col[0] for col in cursor.description]
@@ -774,6 +776,8 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                        u.email AS student_email,
                        CASE 
                            WHEN pl.status IN ('completed', 'da_nop', 'submitted') THEN 'completed'
+                           WHEN pl.status = 'pending_late' THEN 'pending_late'
+                           WHEN pl.status = 'rejected_late' THEN 'absent'
                            WHEN pl.status IN ('late', 'muon', 'diem_danh_muon') THEN 'late'
                            WHEN pl.status IN ('active', 'dang_lam') THEN 'waiting'
                            ELSE 'absent'
@@ -799,7 +803,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                     GROUP BY session_id, student_id
                 ) kt ON kt.session_id = pl.session_id AND kt.student_id = u.user_id
                 WHERE pl.rn = 1
-                ORDER BY u.full_name ASC
+                ORDER BY pl.session_id ASC
             """, (room_id,))
             att_rows = cursor.fetchall()
             att_cols = [col[0] for col in cursor.description]

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { useSearchParams, useRouter } from 'next/navigation';
 import {
@@ -29,8 +29,11 @@ import {
   LogOut,
   ChevronDown,
   ArrowLeft,
+  Camera,
   CameraOff,
   Bell,
+  Settings2,
+  ClipboardList,
 } from 'lucide-react';
 import {
   RoomSession,
@@ -41,6 +44,8 @@ import ExtendSessionModal from '@/components/instructor/monitoring/ExtendSession
 import SendNotificationModal from '@/components/instructor/monitoring/SendNotificationModal';
 import StudentDetailModal, { StudentDetailInfo } from '@/components/instructor/monitoring/StudentDetailModal';
 import InstructorRoomChat from '@/components/instructor/monitoring/InstructorRoomChat';
+import RoomAttendanceModal from '@/components/instructor/monitoring/RoomAttendanceModal';
+import LiveRoomConfigModal, { LiveProctoringConfigState } from '@/components/instructor/monitoring/LiveRoomConfigModal';
 import { fetchWithAuth, getAuthToken } from '@/services/apiClient';
 import { buildRoomWebSocketUrl } from '@/utils/websocket';
 import { useLiveKitRoom } from '@/hooks/useLiveKitRoom';
@@ -59,6 +64,8 @@ function InstructorMonitoringContent() {
   const [isLoadingRooms, setIsLoadingRooms] = useState<boolean>(true);
   const [isClassSwitcherOpen, setIsClassSwitcherOpen] = useState<boolean>(false);
   const [selectedRoomNotice, setSelectedRoomNotice] = useState<string | null>(null);
+  const [reloadTrigger, setReloadTrigger] = useState<number>(0);
+  const hasLoadedRoomRef = useRef<boolean>(false);
 
   const {
     session,
@@ -124,6 +131,7 @@ function InstructorMonitoringContent() {
 
   // Chỉ xác minh và mở phòng đang thực sự diễn ra từ Backend.
   useEffect(() => {
+    hasLoadedRoomRef.current = false;
     if (!roomIdParam) {
       setActiveRoomSession(null);
       setRealRoomId(null);
@@ -134,12 +142,15 @@ function InstructorMonitoringContent() {
 
     if (typeof window === 'undefined') return;
     let isCancelled = false;
+    let retryTimer: number | null = null;
+    let retryCount = 0;
 
     const loadRealRoom = async () => {
       try {
         const data = await fetchWithAuth<any>(`/api/v1/rooms/lobby/${encodeURIComponent(roomIdParam)}`);
         if (isCancelled) return;
         if (!data || !isRoomCurrentlyRunning(data)) {
+          hasLoadedRoomRef.current = false;
           setActiveRoomSession(null);
           setRealRoomId(null);
           setRealStudents(null);
@@ -151,6 +162,8 @@ function InstructorMonitoringContent() {
           return;
         }
 
+        hasLoadedRoomRef.current = true;
+        retryCount = 0;
         setSelectedRoomNotice(null);
         setRealRoomId(data.room_id);
         setSessionType(data.room_type === 'exam' ? 'EXAM' : 'LAB');
@@ -160,9 +173,20 @@ function InstructorMonitoringContent() {
           userId: a.user_id,
           name: a.student_name,
           studentClass: data.class_code || 'Lớp học phần',
-          status: (a.status === 'completed' ? 'submitted' : a.status === 'locked' ? 'critical' : 'normal') as 'normal' | 'warning' | 'critical' | 'submitted',
-          statusText: a.status === 'locked' ? 'Đã bị khóa' : a.status === 'late' ? 'Điểm danh muộn (Live)' : a.status === 'waiting' ? 'Đang làm bài (Live)' : a.status === 'completed' ? 'Đã nộp bài' : 'Vắng mặt',
-          isLate: a.status === 'late',
+          status: (a.status === 'completed' ? 'submitted' : a.status === 'locked' ? 'critical' : a.status === 'pending_late' ? 'warning' : 'normal') as 'normal' | 'warning' | 'critical' | 'submitted',
+          statusText:
+            a.status === 'locked'
+              ? 'Đã bị khóa'
+              : a.status === 'pending_late'
+              ? 'Chờ duyệt vào trễ'
+              : a.status === 'late'
+              ? 'Điểm danh muộn (Live)'
+              : a.status === 'waiting'
+              ? 'Đang làm bài (Live)'
+              : a.status === 'completed'
+              ? 'Đã nộp bài'
+              : 'Vắng mặt',
+          isLate: a.status === 'late' || a.status === 'pending_late',
           isLocked: a.status === 'locked',
           violationsCount: 0,
           entryTime: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : 'Chưa vào phòng',
@@ -178,6 +202,17 @@ function InstructorMonitoringContent() {
           timeline: [],
           logs: [],
         }));
+
+        const pendingLateFromApi = (data.attendees || [])
+          .filter((a: any) => a.status === 'pending_late' && a.user_id)
+          .map((a: any) => ({
+            studentId: String(a.student_id || a.user_id),
+            userId: Number(a.user_id),
+            studentName: a.student_name || `SV #${a.user_id}`,
+            studentCode: String(a.student_id || a.user_id),
+            requestedAt: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : new Date().toLocaleTimeString('vi-VN'),
+          }));
+        setPendingLateRequests(pendingLateFromApi);
 
         setRealStudents((prev) => {
           const prevByUid = new Map((prev || []).map((s) => [s.userId, s]));
@@ -220,12 +255,29 @@ function InstructorMonitoringContent() {
           proctoringConfig: parsedConfig,
           attendees: [],
         });
-      } catch {
+      } catch (err: any) {
         if (isCancelled) return;
+        const errStatus = typeof err?.status === 'number' ? err.status : undefined;
+        if (hasLoadedRoomRef.current && errStatus !== 403 && errStatus !== 404) {
+          console.warn('Tạm thời không đồng bộ được trạng thái phòng:', err);
+          return;
+        }
+        if (!hasLoadedRoomRef.current && (errStatus === 429 || !errStatus || errStatus >= 500) && retryCount < 2) {
+          retryCount += 1;
+          retryTimer = window.setTimeout(loadRealRoom, 1500 * retryCount);
+          return;
+        }
+        hasLoadedRoomRef.current = false;
         setActiveRoomSession(null);
         setRealRoomId(null);
         setRealStudents(null);
-        setSelectedRoomNotice('Không thể xác minh trạng thái phòng. Vui lòng tải lại hoặc quay về danh sách giám sát.');
+        if (errStatus === 429) {
+          setSelectedRoomNotice('Hệ thống đang xử lý nhiều yêu cầu. Vui lòng bấm Thử tải lại sau vài giây.');
+        } else if (errStatus === 403) {
+          setSelectedRoomNotice('Bạn không có quyền truy cập phòng giám sát này.');
+        } else {
+          setSelectedRoomNotice('Không thể xác minh trạng thái phòng. Vui lòng tải lại hoặc quay về danh sách giám sát.');
+        }
       }
     };
 
@@ -233,16 +285,27 @@ function InstructorMonitoringContent() {
     const interval = window.setInterval(loadRealRoom, 10000);
     return () => {
       isCancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       window.clearInterval(interval);
     };
-  }, [roomIdParam, setSessionType]);
+  }, [roomIdParam, setSessionType, reloadTrigger]);
 
   // Modals state
   const [isExtendModalOpen, setIsExtendModalOpen] = useState(false);
   const [isEndLabModalOpen, setIsEndLabModalOpen] = useState(false);
   const [isEndingLab, setIsEndingLab] = useState(false);
   const [isSendNoticeModalOpen, setIsSendNoticeModalOpen] = useState(false);
+  const [isAttendanceModalOpen, setIsAttendanceModalOpen] = useState(false);
+  const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [targetedStudent, setTargetedStudent] = useState<{ id: string; name: string } | null>(null);
+  const [pendingLateRequests, setPendingLateRequests] = useState<Array<{
+    studentId: string;
+    userId: number;
+    studentName: string;
+    studentCode: string;
+    requestedAt: string;
+  }>>([]);
 
   // State Giám sát chi tiết / Phóng to sinh viên (Màn hình + Webcam)
   const [focusedStudent, setFocusedStudent] = useState<StudentDetailInfo | null>(null);
@@ -255,7 +318,12 @@ function InstructorMonitoringContent() {
   const [activeSideTab, setActiveSideTab] = useState<'violations' | 'announcements' | 'chat'>('violations');
   const [realViolations, setRealViolations] = useState<ViolationAlert[] | null>(null);
   const [previewEvidenceViolation, setPreviewEvidenceViolation] = useState<ViolationAlert | null>(null);
+  const [evidenceImgError, setEvidenceImgError] = useState<boolean>(false);
   const [unlockNotice, setUnlockNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEvidenceImgError(false);
+  }, [previewEvidenceViolation?.id]);
   const [unlockRequests, setUnlockRequests] = useState<Array<{
     request_id: number;
     student_id: number;
@@ -434,6 +502,35 @@ function InstructorMonitoringContent() {
               );
               setActiveSideTab('violations');
               setUnlockNotice(`${req.student_name || `Sinh viên #${req.student_id}`} vừa gửi yêu cầu mở khóa bài thi!`);
+            } else if (msg.type === 'late_entry_request' && msg.student_id) {
+              const uid = Number(msg.student_id);
+              const lateItem = {
+                studentId: String(msg.student_code || uid),
+                userId: uid,
+                studentName: msg.student_name || `Sinh viên #${uid}`,
+                studentCode: String(msg.student_code || uid),
+                requestedAt: msg.requested_at
+                  ? new Date(msg.requested_at).toLocaleTimeString('vi-VN')
+                  : new Date().toLocaleTimeString('vi-VN'),
+              };
+              setPendingLateRequests((prev) => {
+                if (prev.some((x) => x.userId === uid)) return prev;
+                return [lateItem, ...prev];
+              });
+              setActiveSideTab('violations');
+              setUnlockNotice(`Sinh viên ${lateItem.studentName} vào phòng trễ và đang chờ duyệt!`);
+              setTimeout(() => setUnlockNotice(null), 5000);
+            } else if (msg.type === 'late_entry_resolved' && msg.student_id) {
+              const uid = Number(msg.student_id);
+              setPendingLateRequests((prev) => prev.filter((x) => x.userId !== uid));
+              setReloadTrigger((n) => n + 1);
+            } else if (msg.type === 'room_config_update' && msg.proctoringConfig) {
+              setActiveRoomSession((prev) =>
+                prev ? { ...prev, proctoringConfig: msg.proctoringConfig } : prev
+              );
+              if (typeof msg.proctoringConfig.requireCamera === 'boolean') {
+                setRequireCamera(msg.proctoringConfig.requireCamera);
+              }
             }
           } catch {
             // ignore
@@ -565,24 +662,111 @@ function InstructorMonitoringContent() {
     if (activeRoomSession?.id) {
       localStorage.setItem(`oculide_room_${activeRoomSession.id}_require_cam`, String(checked));
     }
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'room_config_update',
-          requireCamera: checked,
-        })
-      );
-    }
     if (realRoomId) {
-      fetchWithAuth(`/api/v1/rooms/${realRoomId}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          proctoring_config: {
-            ...((activeRoomSession?.proctoringConfig as any) || {}),
-            requireCamera: checked,
-          },
-        }),
-      }).catch(() => null);
+      try {
+        const res = await fetchWithAuth<{ proctoring_config?: any }>(
+          `/api/v1/rooms/${realRoomId}/proctoring-config`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ requireCamera: checked }),
+          }
+        );
+        if (res?.proctoring_config) {
+          setActiveRoomSession((prev) =>
+            prev ? { ...prev, proctoringConfig: res.proctoring_config } : prev
+          );
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleSaveLiveRoomConfig = async (nextConfig: LiveProctoringConfigState) => {
+    if (!realRoomId) return;
+    setIsSavingConfig(true);
+    try {
+      const res = await fetchWithAuth<{ proctoring_config?: any }>(
+        `/api/v1/rooms/${realRoomId}/proctoring-config`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(nextConfig),
+        }
+      );
+      setRequireCamera(nextConfig.requireCamera);
+      if (activeRoomSession?.id) {
+        localStorage.setItem(`oculide_room_${activeRoomSession.id}_require_cam`, String(nextConfig.requireCamera));
+      }
+      setActiveRoomSession((prev) =>
+        prev ? { ...prev, proctoringConfig: res?.proctoring_config || { ...prev.proctoringConfig, ...nextConfig } } : prev
+      );
+      setIsConfigModalOpen(false);
+      setUnlockNotice('Đã cập nhật cấu hình giám sát phòng thi theo thời gian thực.');
+      setTimeout(() => setUnlockNotice(null), 4000);
+    } catch (err: any) {
+      setUnlockNotice(err?.message || 'Không thể cập nhật cấu hình phòng thi.');
+      setTimeout(() => setUnlockNotice(null), 4000);
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
+
+  const handleToggleStudentCameraExempt = async (
+    studentUserId: number,
+    exempt: boolean,
+    studentName?: string
+  ) => {
+    if (!realRoomId || !studentUserId) return;
+    setIsSavingConfig(true);
+    try {
+      const res = await fetchWithAuth<{ proctoring_config?: any }>(
+        `/api/v1/rooms/${realRoomId}/proctoring-config`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            student_id: studentUserId,
+            camera_exempt: exempt,
+            reason: exempt ? 'Sự cố / hư webcam' : '',
+          }),
+        }
+      );
+      if (res?.proctoring_config) {
+        setActiveRoomSession((prev) =>
+          prev ? { ...prev, proctoringConfig: res.proctoring_config } : prev
+        );
+      }
+      setUnlockNotice(
+        exempt
+          ? `Đã cho phép ${studentName || `SV #${studentUserId}`} tắt camera (miễn kiểm tra cam).`
+          : `Đã bật lại yêu cầu camera cho ${studentName || `SV #${studentUserId}`}.`
+      );
+      setTimeout(() => setUnlockNotice(null), 4000);
+    } catch (err: any) {
+      setUnlockNotice(err?.message || 'Không thể cập nhật miễn camera cho sinh viên.');
+      setTimeout(() => setUnlockNotice(null), 4000);
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
+
+  const handleLateApproval = async (studentUserId: number, action: 'approve' | 'reject', studentName?: string) => {
+    if (!realRoomId || !studentUserId) return;
+    try {
+      await fetchWithAuth(`/api/v1/sessions/room/${realRoomId}/late-approval/${studentUserId}`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
+      setPendingLateRequests((prev) => prev.filter((x) => x.userId !== studentUserId));
+      setReloadTrigger((n) => n + 1);
+      setUnlockNotice(
+        action === 'approve'
+          ? `Đã duyệt cho ${studentName || `SV #${studentUserId}`} vào phòng thi trễ.`
+          : `Đã từ chối yêu cầu vào trễ của ${studentName || `SV #${studentUserId}`}.`
+      );
+      setTimeout(() => setUnlockNotice(null), 4000);
+    } catch (err: any) {
+      setUnlockNotice(err?.message || 'Không thể xử lý yêu cầu vào trễ.');
+      setTimeout(() => setUnlockNotice(null), 4000);
     }
   };
 
@@ -591,19 +775,6 @@ function InstructorMonitoringContent() {
   const activeCount = camerasSource.filter((c) => c.status !== 'submitted').length;
   const warningCount = camerasSource.filter((c) => c.status === 'warning' || c.status === 'critical').length;
   const submittedCount = camerasSource.filter((c) => c.status === 'submitted').length;
-
-  const filteredCameras = camerasSource.filter((c) => {
-    const matchesSearch =
-      c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.id.toLowerCase().includes(searchQuery.toLowerCase());
-
-    if (!matchesSearch) return false;
-
-    if (statusFilter === 'active') return c.status !== 'submitted';
-    if (statusFilter === 'warning') return c.status === 'warning' || c.status === 'critical';
-    if (statusFilter === 'submitted') return c.status === 'submitted';
-    return true; // 'all'
-  });
 
   const resolveStudentTracks = (student: (StudentDetailInfo & { userId?: number }) | null) => {
     if (!student || student.status === 'submitted') {
@@ -638,6 +809,34 @@ function InstructorMonitoringContent() {
     return { camTrack, screenTrack };
   };
 
+  const filteredCameras = useMemo(() => {
+    const matched = camerasSource.filter((c) => {
+      const matchesSearch =
+        c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        c.id.toLowerCase().includes(searchQuery.toLowerCase());
+
+      if (!matchesSearch) return false;
+
+      if (statusFilter === 'active') return c.status !== 'submitted';
+      if (statusFilter === 'warning') return c.status === 'warning' || c.status === 'critical';
+      if (statusFilter === 'submitted') return c.status === 'submitted';
+      return true; // 'all'
+    });
+
+    const getPriority = (student: StudentDetailInfo) => {
+      if (student.status === 'submitted') return 3;
+      const { camTrack, screenTrack } = resolveStudentTracks(student);
+      if (screenTrack) return 0; // Ưu tiên sinh viên đang chia sẻ màn hình lên đầu
+      if (camTrack) return 1;
+      return 2;
+    };
+
+    return matched
+      .map((student, index) => ({ student, index, priority: getPriority(student) }))
+      .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.index - b.index))
+      .map((item) => item.student);
+  }, [camerasSource, searchQuery, statusFilter, participantTracks, remoteTracks]);
+
   const handleNextStudent = () => {
     if (!focusedStudent) return;
     const currentIndex = filteredCameras.findIndex((c) => c.id === focusedStudent.id);
@@ -665,13 +864,27 @@ function InstructorMonitoringContent() {
         <h1 className="text-sm font-bold text-slate-900 dark:text-white">
           {selectedRoomNotice || 'Đang xác minh trạng thái phòng...'}
         </h1>
-        <button
-          type="button"
-          onClick={() => router.replace('/instructor/monitoring')}
-          className="system-primary-action mt-4 inline-flex h-9 items-center rounded-md bg-slate-900 px-4 text-xs font-bold text-white"
-        >
-          Về danh sách phiên đang diễn ra
-        </button>
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+          {selectedRoomNotice && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedRoomNotice(null);
+                setReloadTrigger((n) => n + 1);
+              }}
+              className="inline-flex h-9 items-center rounded-md border border-slate-300 bg-white px-4 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-neutral-800 dark:text-slate-200 dark:hover:bg-neutral-700 cursor-pointer"
+            >
+              Thử tải lại
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => router.replace('/instructor/monitoring')}
+            className="system-primary-action inline-flex h-9 items-center rounded-md bg-slate-900 px-4 text-xs font-bold text-white cursor-pointer"
+          >
+            Về danh sách phiên đang diễn ra
+          </button>
+        </div>
       </div>
     );
   }
@@ -933,6 +1146,32 @@ function InstructorMonitoringContent() {
               </button>
             )}
 
+            {/* Nút Xem Danh sách Điểm danh 3 trạng thái */}
+            {activeRoomSession?.id && (
+              <button
+                type="button"
+                onClick={() => setIsAttendanceModalOpen(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-stone-200 transition cursor-pointer shadow-2xs"
+                title="Xem danh sách điểm danh (Đã có mặt / Vô trễ / Chưa vào phòng)"
+              >
+                <ClipboardList className="h-3.5 w-3.5 text-slate-500" />
+                <span>Điểm danh</span>
+              </button>
+            )}
+
+            {/* Nút Tùy chỉnh Cấu hình giám sát trong ca thi */}
+            {realRoomId && (
+              <button
+                type="button"
+                onClick={() => setIsConfigModalOpen(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-stone-200 transition cursor-pointer shadow-2xs"
+                title="Custom cấu hình giám sát & miễn camera trong ca thi"
+              >
+                <Settings2 className="h-3.5 w-3.5 text-slate-500" />
+                <span>Cấu hình</span>
+              </button>
+            )}
+
             {/* Nút Phát thông báo */}
             <button
               type="button"
@@ -989,6 +1228,49 @@ function InstructorMonitoringContent() {
             </div>
           </div>
 
+          {/* Banner Cảnh báo Sinh viên vào trễ chờ duyệt */}
+          {pendingLateRequests.length > 0 && (
+            <div className="rounded-md border border-amber-300 bg-amber-50 p-3.5 dark:border-amber-500/40 dark:bg-amber-500/10 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+                  <Clock className="h-4 w-4 text-amber-600 dark:text-amber-300" />
+                  <span>Có {pendingLateRequests.length} sinh viên vào phòng trễ giờ đang chờ Giảng viên duyệt:</span>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {pendingLateRequests.map((req) => (
+                  <div
+                    key={`late-banner-${req.userId}`}
+                    className="flex items-center justify-between gap-2 rounded-md border border-amber-200 bg-white px-3 py-2 text-xs dark:border-amber-500/30 dark:bg-neutral-900"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-bold text-slate-900 dark:text-white">{req.studentName}</p>
+                      <p className="font-mono text-[10.5px] text-slate-500">
+                        MSSV: {req.studentCode} • Xin vào lúc {req.requestedAt}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleLateApproval(req.userId, 'approve', req.studentName)}
+                        className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        Duyệt vào
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleLateApproval(req.userId, 'reject', req.studentName)}
+                        className="rounded border border-rose-300 bg-rose-50 px-2 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 cursor-pointer"
+                      >
+                        Từ chối
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Lưới Camera / Màn hình Sinh viên */}
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
             {filteredCameras.map((student) => {
@@ -997,6 +1279,10 @@ function InstructorMonitoringContent() {
               const { camTrack, screenTrack } = resolveStudentTracks(student);
               const isLabRoom = session.type === 'LAB' || activeRoomSession?.type === 'lab';
               const isCamAllowedOff = isLabRoom && (activeRoomSession?.proctoringConfig as any)?.requireCamera === false;
+              const isStudentCamExempt = Boolean(
+                student.userId &&
+                  (activeRoomSession?.proctoringConfig as any)?.studentOverrides?.[String(student.userId)]?.cameraExempt
+              );
 
               return (
                 <div
@@ -1151,6 +1437,11 @@ function InstructorMonitoringContent() {
                             Muộn
                           </span>
                         )}
+                        {isStudentCamExempt && (
+                          <span className="inline-flex items-center gap-1 rounded bg-sky-100 dark:bg-sky-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-800 dark:text-sky-300 border border-sky-300 dark:border-sky-700/50">
+                            Miễn cam
+                          </span>
+                        )}
                         <span
                           className={`text-[10px] font-semibold truncate font-mono ${
                             student.statusText.includes('muộn')
@@ -1192,6 +1483,32 @@ function InstructorMonitoringContent() {
                         >
                           <Unlock className="h-3 w-3" />
                           {student.isLocked ? 'Đã bị khóa' : 'Mở khóa'}
+                        </button>
+                      )}
+
+                      {realRoomId && student.userId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleToggleStudentCameraExempt(
+                              student.userId!,
+                              !isStudentCamExempt,
+                              student.name
+                            )
+                          }
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                            isStudentCamExempt
+                              ? 'border-sky-400 bg-sky-50 text-sky-800 hover:bg-sky-100 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-200'
+                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-white/5 dark:text-slate-200'
+                          }`}
+                          title={
+                            isStudentCamExempt
+                              ? 'Đang miễn camera — Bấm để bật lại yêu cầu camera'
+                              : 'Sinh viên bị hư camera? Bấm để cho phép tắt cam riêng cho SV này'
+                          }
+                        >
+                          {isStudentCamExempt ? <Camera className="h-3 w-3" /> : <CameraOff className="h-3 w-3" />}
+                          {isStudentCamExempt ? 'Bật cam' : 'Miễn cam'}
                         </button>
                       )}
 
@@ -1338,6 +1655,38 @@ function InstructorMonitoringContent() {
                   {unlockNotice}
                 </div>
               )}
+              {pendingLateRequests.map((req) => (
+                <div
+                  key={`late-req-${req.userId}`}
+                  className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs space-y-1.5 dark:border-amber-500/40 dark:bg-amber-500/15"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-serif font-bold text-amber-900 dark:text-amber-200">
+                      Vào trễ chờ duyệt: {req.studentName}
+                    </span>
+                    <span className="font-mono text-[10px] text-amber-700 dark:text-amber-300">{req.requestedAt}</span>
+                  </div>
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-snug">
+                    MSSV: {req.studentCode} vừa tham gia sau giờ mở đề.
+                  </p>
+                  <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleLateApproval(req.userId, 'reject', req.studentName)}
+                      className="rounded border border-rose-300 bg-white px-2 py-1 text-[10.5px] font-bold text-rose-700 hover:bg-rose-50 dark:border-rose-500/30 dark:bg-neutral-900 dark:text-rose-300 cursor-pointer"
+                    >
+                      Từ chối
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLateApproval(req.userId, 'approve', req.studentName)}
+                      className="rounded bg-emerald-600 px-2.5 py-1 text-[10.5px] font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                    >
+                      Duyệt vào phòng
+                    </button>
+                  </div>
+                </div>
+              ))}
               {unlockRequests.map((req) => {
                 const matchedStu = camerasSource.find(
                   (c) => Number(c.userId) === Number(req.student_id) || String(c.id) === String(req.student_id)
@@ -1455,7 +1804,7 @@ function InstructorMonitoringContent() {
                             <span>Xem</span>
                           </button>
 
-                          {vio.snapshotUrl && (
+                          {vio.snapshotUrl ? (
                             <button
                               type="button"
                               onClick={() => setPreviewEvidenceViolation(vio)}
@@ -1464,6 +1813,16 @@ function InstructorMonitoringContent() {
                             >
                               <Video className="h-3 w-3 shrink-0" />
                               <span>Bằng chứng</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewEvidenceViolation(vio)}
+                              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-white/10 dark:bg-white/5 dark:text-slate-300 dark:hover:bg-white/10 transition cursor-pointer"
+                              title="Xem chi tiết sự kiện vi phạm"
+                            >
+                              <ShieldAlert className="h-3 w-3 shrink-0" />
+                              <span>Chi tiết</span>
                             </button>
                           )}
 
@@ -1563,6 +1922,10 @@ function InstructorMonitoringContent() {
         student={focusedStudent}
         sessionType={session.type}
         requireCamera={session.requireCamera}
+        isCameraExempt={Boolean(
+          focusedStudent?.userId &&
+            (activeRoomSession?.proctoringConfig as any)?.studentOverrides?.[String(focusedStudent.userId)]?.cameraExempt
+        )}
         videoTrack={resolveStudentTracks(focusedStudent).camTrack}
         screenTrack={resolveStudentTracks(focusedStudent).screenTrack}
         onSendNotice={(studentId, studentName) => {
@@ -1571,9 +1934,55 @@ function InstructorMonitoringContent() {
         onRecordViolation={(studentId) => {
           reviewViolation(studentId, 'record');
         }}
+        onToggleCameraExempt={(stu, exempt) => {
+          if (stu.userId) {
+            void handleToggleStudentCameraExempt(stu.userId, exempt, stu.name);
+          }
+        }}
         onNextStudent={handleNextStudent}
         onPrevStudent={handlePrevStudent}
       />
+
+      {activeRoomSession?.id && (
+        <RoomAttendanceModal
+          isOpen={isAttendanceModalOpen}
+          onClose={() => setIsAttendanceModalOpen(false)}
+          roomCode={activeRoomSession.id}
+          roomTitle={activeRoomSession.title}
+        />
+      )}
+
+      {realRoomId && (
+        <LiveRoomConfigModal
+          isOpen={isConfigModalOpen}
+          onClose={() => setIsConfigModalOpen(false)}
+          roomCode={activeRoomSession?.id || session.roomCode}
+          initialConfig={{
+            requireCamera: Boolean((activeRoomSession?.proctoringConfig as any)?.requireCamera ?? session.requireCamera),
+            lockdownFullscreen: Boolean((activeRoomSession?.proctoringConfig as any)?.lockdownFullscreen),
+            allowTabSwitch: (activeRoomSession?.proctoringConfig as any)?.allowTabSwitch ?? true,
+            aiFaceDetection: Boolean((activeRoomSession?.proctoringConfig as any)?.aiFaceDetection),
+            aiObjectDetection: Boolean((activeRoomSession?.proctoringConfig as any)?.aiObjectDetection),
+            requireScreenShare: Boolean((activeRoomSession?.proctoringConfig as any)?.requireScreenShare),
+          }}
+          exemptStudents={Object.entries(
+            ((activeRoomSession?.proctoringConfig as any)?.studentOverrides as Record<string, any>) || {}
+          )
+            .filter(([, v]) => Boolean(v?.cameraExempt))
+            .map(([uid, v]) => {
+              const matched = camerasSource.find((c) => String(c.userId) === String(uid));
+              return {
+                userId: Number(uid),
+                name: matched?.name || `Sinh viên #${uid}`,
+                id: matched?.id || uid,
+                reason: v?.reason,
+              };
+            })}
+          isSaving={isSavingConfig}
+          onSaveConfig={handleSaveLiveRoomConfig}
+          onRevokeExempt={(uid, name) => handleToggleStudentCameraExempt(uid, false, name)}
+        />
+      )}
 
       {/* ── 4. CÁC MODAL ĐIỀU KHIỂN: GIA HẠN & PHÁT THÔNG BÁO ── */}
       <ExtendSessionModal
@@ -1710,13 +2119,18 @@ function InstructorMonitoringContent() {
                 <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">Đã đối chiếu sinh trắc học</span>
               </p>
               <div className="relative aspect-video w-full overflow-hidden rounded-md border border-slate-300 bg-black flex items-center justify-center">
-                {previewEvidenceViolation.snapshotUrl ? (
+                {previewEvidenceViolation.snapshotUrl && !evidenceImgError ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
                     src={previewEvidenceViolation.snapshotUrl}
                     alt="Bằng chứng vi phạm"
                     className="h-full w-full object-contain"
+                    onError={() => setEvidenceImgError(true)}
                   />
+                ) : previewEvidenceViolation.snapshotUrl && evidenceImgError ? (
+                  <div className="text-center p-6 text-amber-300 text-xs space-y-1">
+                    <p className="font-semibold">Không thể tải ảnh bằng chứng (tệp ảnh không tồn tại hoặc phiên đăng nhập đã hết hạn).</p>
+                  </div>
                 ) : (
                   <div className="text-center p-6 text-slate-400 text-xs">
                     Không có ảnh chụp webcam tại thời điểm phát sinh sự kiện.

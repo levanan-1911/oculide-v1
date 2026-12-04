@@ -39,11 +39,12 @@ def _is_valid_ip_str(value: Optional[str]) -> bool:
 
 
 def _is_trusted_proxy_peer(request: Request) -> bool:
+    from core.rate_limit import is_trusted_proxy
+
     peer = (request.client.host if request.client and request.client.host else "").strip()
     if peer in ("127.0.0.1", "::1", "localhost", "testclient"):
         return True
-    trusted = {h.strip() for h in str(getattr(settings, "TRUSTED_PROXIES", "")).split(",") if h.strip()}
-    return peer in trusted
+    return is_trusted_proxy(peer)
 
 
 def extract_client_ip(request: Request) -> str:

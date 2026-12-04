@@ -26,6 +26,7 @@ import ReviewViolationModal, {
   StudentReportRecord,
   StudentViolationIncident,
 } from '@/components/instructor/reports/ReviewViolationModal';
+import RoomAttendanceModal from '@/components/instructor/monitoring/RoomAttendanceModal';
 
 type AttendanceStatus = 'ontime' | 'late' | 'absent' | 'not_arrived';
 
@@ -92,6 +93,7 @@ export default function InstructorReportsView() {
   const [enrolledStudents, setEnrolledStudents] = useState<EnrolledStudentItem[]>([]);
 
   const [activeReportTab, setActiveReportTab] = useState<'overview' | 'attendance' | 'scores' | 'violations'>('overview');
+  const [isRoomAttendanceOpen, setIsRoomAttendanceOpen] = useState(false);
   const [attendanceFilter, setAttendanceFilter] = useState<'all' | AttendanceStatus>('all');
   const [attendanceSearch, setAttendanceSearch] = useState('');
   const [selectedScoreBand, setSelectedScoreBand] = useState('all');
@@ -1167,6 +1169,19 @@ export default function InstructorReportsView() {
                   </strong>
                 </span>
               </div>
+              {selectedRoom.room_code && (
+                <>
+                  <span>•</span>
+                  <button
+                    type="button"
+                    onClick={() => setIsRoomAttendanceOpen(true)}
+                    className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-white/5 dark:text-slate-200 cursor-pointer"
+                  >
+                    <UserCheck className="h-3 w-3" />
+                    Xem điểm danh phòng ({selectedRoom.room_code})
+                  </button>
+                </>
+              )}
             </>
           )}
           <span>•</span>
@@ -2145,6 +2160,15 @@ export default function InstructorReportsView() {
           handleBatchResolveAll(studentId, action, totalPenalty, note);
         }}
       />
+
+      {selectedRoom?.room_code && (
+        <RoomAttendanceModal
+          isOpen={isRoomAttendanceOpen}
+          onClose={() => setIsRoomAttendanceOpen(false)}
+          roomCode={selectedRoom.room_code}
+          roomTitle={selectedRoom.title}
+        />
+      )}
     </div>
   );
 }

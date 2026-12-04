@@ -349,7 +349,14 @@ function ExamJoinContent() {
   }
 
   function handleFailedAttempt(msg: string) {
-    if (msg.startsWith("Phòng chờ sẽ mở từ")) {
+    const lower = msg.toLowerCase();
+    const isCredentialFailure =
+      lower.includes("passcode") ||
+      lower.includes("mật khẩu") ||
+      lower.includes("không chính xác") ||
+      lower.includes("không tồn tại");
+
+    if (!isCredentialFailure) {
       setError(msg);
       return;
     }
@@ -359,7 +366,7 @@ function ExamJoinContent() {
 
     if (nextAttempts >= 3) {
       setLockoutTimer(60);
-      setError("CẢNH BÁO BẢO MẬT: Nhập sai sai quá 3 lần. Form bị khóa tạm thời trong 60s!");
+      setError("CẢNH BÁO BẢO MẬT: Nhập sai mật khẩu quá 3 lần. Form bị khóa tạm thời trong 60s!");
     } else {
       setError(`${msg} (Còn ${3 - nextAttempts} lần thử)`);
     }

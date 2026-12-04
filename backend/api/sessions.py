@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Request
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
+from pydantic import BaseModel
 
 from schemas.session import SessionCreateRequest, SessionStatusUpdate, SessionResponse
 from core.permissions import (
@@ -33,11 +34,11 @@ async def start_session(
     if not room["is_active"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phòng thi đã bị đóng")
 
-    # 1. Chống spam sinh session rác: Nếu đã có phiên đang làm hoặc bị khóa, tiếp tục phiên hiện có
+    # 1. Chống spam sinh session rác: Nếu đã có phiên đang làm, chờ duyệt trễ hoặc bị khóa, tiếp tục phiên hiện có
     existing_sessions = get_sessions_by_student(current_user["user_id"], room_id=session_data.room_id, active_only=False)
     for s in existing_sessions:
         s_status = str(s.get("status") or "").lower()
-        if s_status in ("active", "dang_lam", "late", "locked", "bi_khoa", "disqualified", "kicked"):
+        if s_status in ("active", "dang_lam", "late", "pending_late", "rejected_late", "locked", "bi_khoa", "disqualified", "kicked"):
             return s
 
     # Kiểm tra sinh viên đã ghi danh vào lớp/phòng (và đã vào phòng qua /join nếu có passcode)
@@ -64,9 +65,10 @@ async def start_session(
     client_ip = extract_client_ip(request)
     user_agent = request.headers.get("user-agent")
     r_status = str(room.get("status") or "").lower()
-    initial_status = "late" if r_status in ("dang_dien_ra", "in_progress") else "active"
-    
-    return create_session(
+    is_late_room = r_status in ("dang_dien_ra", "in_progress")
+    initial_status = "pending_late" if is_late_room else "active"
+
+    created = create_session(
         room_id=session_data.room_id,
         student_id=current_user["user_id"],
         ip_address=client_ip,
@@ -74,6 +76,23 @@ async def start_session(
         browser_fingerprint=session_data.browser_fingerprint,
         status=initial_status
     )
+
+    if is_late_room:
+        try:
+            from websocket.connection_manager import manager
+            await manager.broadcast_json(session_data.room_id, {
+                "type": "late_entry_request",
+                "room_id": session_data.room_id,
+                "session_id": created.get("session_id"),
+                "student_id": current_user["user_id"],
+                "student_name": current_user.get("full_name") or current_user.get("username") or f"SV #{current_user['user_id']}",
+                "student_code": current_user.get("identifier_code") or current_user.get("username") or str(current_user["user_id"]),
+                "requested_at": datetime.now().isoformat(),
+            })
+        except Exception:
+            pass
+
+    return created
 
 @router.get("/room/{room_id}", response_model=List[SessionResponse])
 async def list_room_sessions(
@@ -191,4 +210,64 @@ async def unlock_student_exam(
         str(student_id),
     )
     return {"message": "Đã gửi lệnh mở khóa bài thi cho sinh viên", "room_id": room_id, "student_id": student_id}
+
+
+class LateApprovalRequest(BaseModel):
+    action: Literal["approve", "reject"]
+    reason: Optional[str] = None
+
+
+@router.post("/room/{room_id}/late-approval/{student_id}")
+async def resolve_late_entry(
+    room_id: int,
+    student_id: int,
+    payload: LateApprovalRequest,
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required),
+):
+    """Giảng viên duyệt hoặc từ chối sinh viên vào phòng trễ giờ."""
+    verify_room_access(room_id, current_user)
+    sessions = get_sessions_by_student(student_id, room_id=room_id, active_only=False)
+    if not sessions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy yêu cầu vào phòng của sinh viên")
+
+    target_sess = next(
+        (s for s in sessions if str(s.get("status") or "").lower() in ("pending_late", "rejected_late", "late")),
+        sessions[0],
+    )
+    new_status = "late" if payload.action == "approve" else "rejected_late"
+    update_session_status(target_sess["session_id"], new_status)
+
+    import json
+    from websocket.connection_manager import manager
+    ws_event_type = "late_entry_approved" if payload.action == "approve" else "late_entry_rejected"
+    try:
+        await manager.send_personal_message(
+            json.dumps({
+                "type": ws_event_type,
+                "room_id": room_id,
+                "student_id": student_id,
+                "session_id": target_sess["session_id"],
+                "reason": payload.reason or "",
+            }),
+            room_id,
+            str(student_id),
+        )
+        await manager.broadcast_json(room_id, {
+            "type": "late_entry_resolved",
+            "room_id": room_id,
+            "student_id": student_id,
+            "session_id": target_sess["session_id"],
+            "action": payload.action,
+            "status": new_status,
+        })
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "status": new_status,
+        "room_id": room_id,
+        "student_id": student_id,
+        "session_id": target_sess["session_id"],
+    }
 

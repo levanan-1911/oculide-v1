@@ -11,6 +11,15 @@ import LiveKitVideoFeed from "@/components/livekit/LiveKitVideoFeed";
 import { fetchWithAuth, getAuthToken } from "@/services/apiClient";
 import { ProctoringClient } from "@/utils/proctorClient";
 import { buildRoomWebSocketUrl } from "@/utils/websocket";
+import CodeAutocompletePopup from "@/components/exam/CodeAutocompletePopup";
+import {
+  MAX_ALLOWED_PASTE_LINES,
+  applyAutoCloseOrSmartKey,
+  countPasteLines,
+  extractCurrentWordPrefix,
+  getCodeSuggestions,
+  type CodeSuggestionItem,
+} from "@/utils/codeEditorAssist";
 import {
   AlertOctagon,
   AlertTriangle,
@@ -115,21 +124,31 @@ export default function ExamWorkspacePage() {
   const [mounted, setMounted] = useState(false);
   const [examState, setExamState] = useState<ExamState>("doing");
   const [activeRoomId, setActiveRoomId] = useState<number | null>(null);
+  const [roomCodeForStatus, setRoomCodeForStatus] = useState<string>("");
+  const [currentUserId, setCurrentUserId] = useState<number | null>(null);
+  const [lateApprovalState, setLateApprovalState] = useState<'none' | 'pending' | 'rejected'>('none');
+  const [examContentReloadKey, setExamContentReloadKey] = useState<number>(0);
   const [examRoomType, setExamRoomType] = useState<'lab' | 'exam'>('lab');
   const [proctoringConfig, setProctoringConfig] = useState<any>(null);
   const isLabSession = examRoomType === "lab";
 
+  const isCameraExemptForMe = Boolean(
+    currentUserId && proctoringConfig?.studentOverrides?.[String(currentUserId)]?.cameraExempt
+  );
+
   // Giảng viên không yêu cầu camera nếu:
+  // - Sinh viên đang được miễn camera riêng (hư cam / sự cố)
   // - proctoringConfig có requireCamera === false hoặc webcam_required === false
   // - Hoặc phòng lab mà không có cấu hình bắt buộc requireCamera === true
   const isCameraExplicitlyRequired =
-    proctoringConfig?.requireCamera === true ||
-    proctoringConfig?.webcam_required === true ||
-    (examRoomType === "exam" && proctoringConfig?.requireCamera !== false && proctoringConfig?.webcam_required !== false);
+    !isCameraExemptForMe &&
+    (proctoringConfig?.requireCamera === true ||
+      proctoringConfig?.webcam_required === true ||
+      (examRoomType === "exam" && proctoringConfig?.requireCamera !== false && proctoringConfig?.webcam_required !== false));
   const isCameraOffAllowed = !isCameraExplicitlyRequired;
 
-  // Tại phòng thực hành / phòng thi: Bắt buộc ép chia sẻ màn hình & toàn màn hình trong IDE (không cho tắt qua cấu hình)
-  const isScreenShareRequired = true;
+  // Tại phòng thực hành / phòng thi: Cho phép cấu hình trực tiếp tắt/bật chia sẻ màn hình khi cần xử lý sự cố
+  const isScreenShareRequired = proctoringConfig?.requireScreenShare !== false;
 
   // Cấu hình Chặn tab / Thoát phòng từ Giảng viên (tùy cấu hình giảng viên có chặn tab hay không)
   const shouldBlockTabSwitch = Boolean(
@@ -227,10 +246,16 @@ export default function ExamWorkspacePage() {
 
   useEffect(() => {
     try {
+      const rawUser = localStorage.getItem("oculide_user");
+      if (rawUser) {
+        const parsedUser = JSON.parse(rawUser);
+        if (parsedUser?.user_id) setCurrentUserId(Number(parsedUser.user_id));
+      }
       const raw = sessionStorage.getItem("oculide_student_pending_exam");
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed.roomId) setActiveRoomId(Number(parsed.roomId));
+        if (parsed.roomCode) setRoomCodeForStatus(String(parsed.roomCode));
         if (parsed.roomType) setExamRoomType(parsed.roomType === 'lab' ? 'lab' : 'exam');
         if (parsed.proctoringConfig) setProctoringConfig(parsed.proctoringConfig);
       }
@@ -272,6 +297,8 @@ export default function ExamWorkspacePage() {
         const data = await fetchWithAuth<any>(`/api/v1/rooms/${activeRoomId}/exam-content`);
         if (cancelled || !data) return;
         setExamRoomType(data.room_type === 'exam' ? 'exam' : 'lab');
+        if (data.room_code) setRoomCodeForStatus(String(data.room_code));
+        setLateApprovalState('none');
         if (data.proctoring_config) {
           let parsedConfig = data.proctoring_config;
           if (typeof parsedConfig === 'string') {
@@ -356,6 +383,18 @@ export default function ExamWorkspacePage() {
           setExamErrorMessage("Phòng thi hiện tại chưa có đề thi hoặc câu hỏi nào từ Giảng viên.");
         }
       } catch (err: any) {
+        const errCode = err?.code || err?.detail?.code;
+        if (err?.detail?.room_code) {
+          setRoomCodeForStatus(String(err.detail.room_code));
+        }
+        if (errCode === 'LATE_APPROVAL_PENDING') {
+          setLateApprovalState('pending');
+          return;
+        }
+        if (errCode === 'LATE_ENTRY_REJECTED') {
+          setLateApprovalState('rejected');
+          return;
+        }
         const errMsg = String(err?.message || err?.detail || "");
         if (errMsg.includes("đã nộp") || errMsg.includes("không thể") || errMsg.includes("403") || errMsg.includes("Forbidden")) {
           localStorage.setItem(`oculide_submitted_room_${activeRoomId}`, "true");
@@ -372,7 +411,29 @@ export default function ExamWorkspacePage() {
     return () => {
       cancelled = true;
     };
-  }, [activeRoomId]);
+  }, [activeRoomId, examContentReloadKey]);
+
+  useEffect(() => {
+    if (lateApprovalState !== 'pending' || !activeRoomId) return;
+    const codeToPoll = roomCodeForStatus || examData.roomCode || String(activeRoomId);
+    if (!codeToPoll) return;
+    const timer = setInterval(async () => {
+      try {
+        const st = await fetchWithAuth<{ late_approval_status?: string }>(
+          `/api/v1/rooms/${encodeURIComponent(codeToPoll)}/student-status`
+        );
+        if (st?.late_approval_status === 'approved') {
+          setLateApprovalState('none');
+          setExamContentReloadKey((k) => k + 1);
+        } else if (st?.late_approval_status === 'rejected') {
+          setLateApprovalState('rejected');
+        }
+      } catch {
+        // ignore polling error
+      }
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [lateApprovalState, activeRoomId, roomCodeForStatus, examData.roomCode]);
 
   // Tự động kiểm tra và đồng bộ kết quả chấm điểm thực tế từ Docker Sandbox khi bật công bố điểm ngay
   const isImmediatePublish =
@@ -574,6 +635,7 @@ export default function ExamWorkspacePage() {
   }, [examState, isScreenSharing, disableScreenShare, localScreenTrack]);
 
   useEffect(() => {
+    if (lateApprovalState !== "none") return;
     if (examState !== "doing") return;
     if (isScreenSharing) {
       hasGrantedScreenShareRef.current = true;
@@ -584,7 +646,7 @@ export default function ExamWorkspacePage() {
     if (isScreenShareRequired && !hasGrantedScreenShareRef.current) {
       setShowScreenShareModal(true);
     }
-  }, [examState, isScreenSharing, isScreenShareRequired]);
+  }, [examState, isScreenSharing, isScreenShareRequired, lateApprovalState]);
 
   // ─── CHẶN SINH VIÊN TỰ Ý THOÁT PHÒNG THI KHI ĐANG LÀM BÀI ─────────
   // Tùy cấu hình của giảng viên có chặn tab hay không (shouldBlockTabSwitch)
@@ -675,6 +737,7 @@ export default function ExamWorkspacePage() {
     }
   });
   const [helpRequested, setHelpRequested] = useState(false);
+  const isExamActive = examState === "doing" && !isLocked && lateApprovalState === "none";
 
   // Đồng bộ trạng thái khóa và số vi phạm khi activeRoomId sẵn sàng
   useEffect(() => {
@@ -852,12 +915,12 @@ export default function ExamWorkspacePage() {
     }
   }, [effectiveViolations, maxViolationsAllowed, isLocked, examState, activeRoomId, activeSessionId, proctoringConfig]);
 
-  // Bắt buộc toàn màn hình khi đang làm bài trong IDE (không cho cấu hình tắt)
-  const isFullscreenEnforced = true;
+  // Bắt buộc toàn màn hình khi đang làm bài trong IDE (tôn trọng tùy chỉnh lockdownFullscreen của giảng viên)
+  const isFullscreenEnforced = proctoringConfig?.lockdownFullscreen !== false;
 
   // Tự động kích hoạt toàn màn hình nếu ca thi bật ràng buộc Lockdown; nếu trình duyệt chặn auto-fullscreen thì bật modal yêu cầu click
   useEffect(() => {
-    if (!isFullscreenEnforced || examState !== "doing" || isLocked) return;
+    if (!isFullscreenEnforced || !isExamActive) return;
 
     const enterFullscreen = async () => {
       try {
@@ -880,12 +943,12 @@ export default function ExamWorkspacePage() {
       }
     };
     enterFullscreen();
-  }, [isFullscreenEnforced, examState, isLocked]);
+  }, [isFullscreenEnforced, isExamActive]);
 
   // Giám sát trạng thái toàn màn hình khi có ràng buộc Lockdown
   useEffect(() => {
     function handleFullscreenChange() {
-      if (!document.fullscreenElement && examState === "doing" && !isLocked) {
+      if (!document.fullscreenElement && isExamActive) {
         setIsFullscreen(false);
         if (isFullscreenEnforced) {
           setShowFullscreenWarningModal(true);
@@ -904,7 +967,7 @@ export default function ExamWorkspacePage() {
 
     document.addEventListener("fullscreenchange", handleFullscreenChange);
     return () => document.removeEventListener("fullscreenchange", handleFullscreenChange);
-  }, [isFullscreenEnforced, examState, isLocked]);
+  }, [isFullscreenEnforced, isExamActive]);
 
   // Đếm ngược thời gian qua custom hook
   const handleCountdownTick = useCallback(() => {
@@ -917,7 +980,7 @@ export default function ExamWorkspacePage() {
     });
   }, []);
   useExamCountdown({
-    enabled: examState === "doing" && !isLocked,
+    enabled: isExamActive,
     onTick: handleCountdownTick,
   });
 
@@ -927,7 +990,7 @@ export default function ExamWorkspacePage() {
     questionId: currentProblem?.id,
     code: currentProblem ? codes[currentProblem.id] || "" : "",
     language: selectedLanguage,
-    enabled: examState === "doing" && !isLocked,
+    enabled: isExamActive,
   });
 
   useEffect(() => {
@@ -950,6 +1013,11 @@ export default function ExamWorkspacePage() {
         if (!cancelled && sess?.session_id) {
           activeSessionIdRef.current = sess.session_id;
           setActiveSessionId(sess.session_id);
+          if (sess.status === "pending_late") {
+            setLateApprovalState("pending");
+          } else if (sess.status === "rejected_late") {
+            setLateApprovalState("rejected");
+          }
           const isSessionLocked = sess.status === "locked" || sess.status === "bi_khoa" || Boolean(sess.is_locked);
           if (isSessionLocked) {
             setIsLocked(true);
@@ -1142,11 +1210,44 @@ export default function ExamWorkspacePage() {
                   time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
                 });
               }
-            } else if (msg.type === "room_config_update" && typeof msg.requireCamera === "boolean") {
-              setProctoringConfig((prev: any) => ({ ...prev, requireCamera: msg.requireCamera }));
-              if (msg.requireCamera) {
+            } else if (msg.type === "late_entry_approved") {
+              setLateApprovalState("none");
+              setExamContentReloadKey((k) => k + 1);
+              showToast("Giảng viên đã duyệt yêu cầu vào phòng trễ. Bạn có thể bắt đầu làm bài!");
+            } else if (msg.type === "late_entry_rejected") {
+              setLateApprovalState("rejected");
+            } else if (msg.type === "student_config_update") {
+              if (msg.proctoringConfig) {
+                setProctoringConfig(msg.proctoringConfig);
+              }
+              if (msg.cameraExempt === true) {
+                setIsUserCameraOff(true);
+                handleToggleCamera(false).catch(() => null);
+                showToast("Giảng viên đã cho phép bạn tắt camera (miễn kiểm tra camera do sự cố).");
+              } else if (msg.cameraExempt === false) {
                 setIsUserCameraOff(false);
                 handleToggleCamera(true).catch(() => null);
+                showToast("Giảng viên đã bật lại yêu cầu camera cho bạn.");
+              }
+            } else if (msg.type === "room_config_update") {
+              if (msg.proctoringConfig) {
+                setProctoringConfig(msg.proctoringConfig);
+                const myExempt = Boolean(
+                  msg.proctoringConfig?.studentOverrides?.[String(me.user_id)]?.cameraExempt
+                );
+                if (myExempt) {
+                  setIsUserCameraOff(true);
+                  handleToggleCamera(false).catch(() => null);
+                } else if (msg.proctoringConfig.requireCamera === true) {
+                  setIsUserCameraOff(false);
+                  handleToggleCamera(true).catch(() => null);
+                }
+              } else if (typeof msg.requireCamera === "boolean") {
+                setProctoringConfig((prev: any) => ({ ...prev, requireCamera: msg.requireCamera }));
+                if (msg.requireCamera) {
+                  setIsUserCameraOff(false);
+                  handleToggleCamera(true).catch(() => null);
+                }
               }
             } else if (msg.type === "snapshot_update") {
               if (String(msg.student_id) === String(me.user_id)) {
@@ -1339,7 +1440,7 @@ export default function ExamWorkspacePage() {
 
   // Bắt mọi thao tác dán (Ctrl+V, Shift+Insert, chuột phải Paste) ở mức toàn trang khi đang làm bài
   useEffect(() => {
-    if (examState !== "doing" || isLocked) return;
+    if (!isExamActive) return;
 
     const handleGlobalPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1352,8 +1453,8 @@ export default function ExamWorkspacePage() {
               target.tagName === "TEXTAREA" ||
               target.isContentEditable),
         );
-      // Cho phép dán tự do vào ô Custom Input thử nghiệm; chặn & ghi nhận mọi thao tác dán mã nguồn
-      if (isOtherEditable) return;
+      // Cho phép dán tự do vào ô Custom Input thử nghiệm; trình soạn code xử lý giới hạn 5 dòng riêng trong onPaste
+      if (isOtherEditable || isCodeEditor) return;
 
       e.preventDefault();
       recordPasteAttempt("Sinh viên thực hiện thao tác dán (Paste) trong phòng làm bài.");
@@ -1361,12 +1462,12 @@ export default function ExamWorkspacePage() {
 
     document.addEventListener("paste", handleGlobalPaste, true);
     return () => document.removeEventListener("paste", handleGlobalPaste, true);
-  }, [examState, isLocked, recordPasteAttempt]);
+  }, [isExamActive, recordPasteAttempt]);
 
   // Giám sát chuyển tab & rời cửa sổ (Luôn ghi nhận thống kê số lần rời tab/cửa sổ; chỉ cảnh báo/phạt khóa khi bật chặn tab)
   useEffect(() => {
     const recordTabOrWindowLeave = (reason: string) => {
-      if (examState !== "doing" || isLocked) return;
+      if (!isExamActive) return;
       // Bỏ qua sự kiện blur phát sinh khi hộp thoại chọn chia sẻ màn hình của trình duyệt đang mở
       if (isRequestingScreenShare || (isScreenShareRequired && !isScreenSharing)) return;
 
@@ -1417,8 +1518,7 @@ export default function ExamWorkspacePage() {
       window.removeEventListener("blur", handleWindowBlur);
     };
   }, [
-    examState,
-    isLocked,
+    isExamActive,
     activeRoomId,
     shouldBlockTabSwitch,
     proctoringConfig,
@@ -1466,17 +1566,121 @@ export default function ExamWorkspacePage() {
     wasScreenSharingRef.current = isScreenSharing;
   }, [isScreenSharing, examState, isScreenShareRequired, shouldBlockTabSwitch, proctoringConfig, isLocked, activeRoomId]);
 
-  // Hỗ trợ phím Tab, Enter tự động thụt lề & Chặn Ctrl+V
+  const codeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [autocompleteItems, setAutocompleteItems] = useState<CodeSuggestionItem[]>([]);
+  const [selectedSuggestionIdx, setSelectedSuggestionIdx] = useState<number>(0);
+  const [autocompletePos, setAutocompletePos] = useState<{ top: number; left: number }>({ top: 36, left: 60 });
+
+  const updateAutocomplete = useCallback(
+    (nextCode: string, cursorPos: number, forceOpen = false) => {
+      const items = getCodeSuggestions(nextCode, cursorPos, selectedLanguage, forceOpen);
+      setAutocompleteItems(items);
+      setSelectedSuggestionIdx(0);
+      if (items.length > 0) {
+        const before = nextCode.slice(0, cursorPos);
+        const lines = before.split("\n");
+        const lineIdx = lines.length - 1;
+        const colIdx = lines[lineIdx].length;
+        const scrollTop = codeTextareaRef.current?.scrollTop ?? 0;
+        const top = Math.max(24, Math.min(240, 28 + lineIdx * 21 - scrollTop));
+        const left = Math.max(48, Math.min(360, 56 + Math.min(colIdx, 36) * 8));
+        setAutocompletePos({ top, left });
+      }
+    },
+    [selectedLanguage]
+  );
+
+  const applySuggestion = useCallback(
+    (item: CodeSuggestionItem) => {
+      const target = codeTextareaRef.current;
+      if (!target || !currentProblem) return;
+      const val = codes[currentProblem.id] ?? "";
+      const cursorPos = target.selectionStart ?? val.length;
+      const { start } = extractCurrentWordPrefix(val, cursorPos);
+      const nextVal = val.slice(0, start) + item.insertText + val.slice(cursorPos);
+      const nextCursor =
+        typeof item.cursorOffset === "number"
+          ? start + item.cursorOffset
+          : start + item.insertText.length;
+
+      setCodes((prev) => ({
+        ...prev,
+        [currentProblem.id]: nextVal,
+      }));
+      setAutocompleteItems([]);
+      requestAnimationFrame(() => {
+        if (codeTextareaRef.current) {
+          codeTextareaRef.current.focus();
+          codeTextareaRef.current.selectionStart = codeTextareaRef.current.selectionEnd = nextCursor;
+        }
+      });
+    },
+    [codes, currentProblem]
+  );
+
+  // Hỗ trợ gợi ý code VS Code, tự đóng ngoặc/nháy, Tab, Enter thụt lề & Paste tối đa 5 dòng/lần
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (isLocked) return;
 
-    // Phím Tab: thụt dòng 4 spaces thay vì mất focus
-    if (e.key === "Tab") {
+    const target = e.currentTarget;
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    const val = target.value;
+
+    // 1. Điều hướng popup gợi ý code (khi đang mở)
+    if (autocompleteItems.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSelectedSuggestionIdx((prev) => (prev + 1) % autocompleteItems.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSelectedSuggestionIdx((prev) => (prev - 1 + autocompleteItems.length) % autocompleteItems.length);
+        return;
+      }
+      if (e.key === "Tab" || e.key === "Enter") {
+        e.preventDefault();
+        const chosen = autocompleteItems[selectedSuggestionIdx] || autocompleteItems[0];
+        if (chosen) applySuggestion(chosen);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setAutocompleteItems([]);
+        return;
+      }
+    }
+
+    // 2. Ctrl+Space: mở gợi ý code thủ công
+    if (e.ctrlKey && e.code === "Space") {
       e.preventDefault();
-      const target = e.currentTarget;
-      const start = target.selectionStart;
-      const end = target.selectionEnd;
-      const val = target.value;
+      updateAutocomplete(val, start, true);
+      return;
+    }
+
+    // 3. Tự động đóng ngoặc/nháy, Enter giữa {}, Backspace cặp rỗng, Shift+Tab
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      const smart = applyAutoCloseOrSmartKey(val, start, end, e.key, e.shiftKey);
+      if (smart.handled) {
+        e.preventDefault();
+        target.value = smart.value;
+        target.selectionStart = smart.selectionStart;
+        target.selectionEnd = smart.selectionEnd;
+        if (currentProblem) {
+          setCodes((prev) => ({
+            ...prev,
+            [currentProblem.id]: smart.value,
+          }));
+        }
+        setAutocompleteItems([]);
+        return;
+      }
+    }
+
+    // 4. Phím Tab: thụt dòng 4 spaces thay vì mất focus
+    if (e.key === "Tab" && !e.shiftKey) {
+      e.preventDefault();
       const tabSpaces = "    ";
       const newVal = val.substring(0, start) + tabSpaces + val.substring(end);
       target.value = newVal;
@@ -1490,13 +1694,10 @@ export default function ExamWorkspacePage() {
       return;
     }
 
-    // Phím Enter: Tự động thụt lề (Auto-indent) theo dòng trước đó
+    // 5. Phím Enter: Tự động thụt lề (Auto-indent) theo dòng trước đó
     if (e.key === "Enter") {
-      const target = e.currentTarget;
-      const cursor = target.selectionStart;
-      const val = target.value;
-      const lastLineBreak = val.lastIndexOf("\n", cursor - 1);
-      const currentLine = val.substring(lastLineBreak + 1, cursor);
+      const lastLineBreak = val.lastIndexOf("\n", start - 1);
+      const currentLine = val.substring(lastLineBreak + 1, start);
       const matchIndent = currentLine.match(/^[ \t]+/);
       let indent = matchIndent ? matchIndent[0] : "";
 
@@ -1507,9 +1708,9 @@ export default function ExamWorkspacePage() {
 
       if (indent.length > 0) {
         e.preventDefault();
-        const newVal = val.substring(0, cursor) + "\n" + indent + val.substring(target.selectionEnd);
+        const newVal = val.substring(0, start) + "\n" + indent + val.substring(end);
         target.value = newVal;
-        target.selectionStart = target.selectionEnd = cursor + 1 + indent.length;
+        target.selectionStart = target.selectionEnd = start + 1 + indent.length;
         if (currentProblem) {
           setCodes((prev) => ({
             ...prev,
@@ -1519,21 +1720,21 @@ export default function ExamWorkspacePage() {
         return;
       }
     }
-
-    // Chặn phím tắt paste (Ctrl+V / Cmd+V / Shift+Insert, hỗ trợ cả bộ gõ tiếng Việt qua e.code)
-    if (
-      ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "v" || e.code === "KeyV")) ||
-      (e.shiftKey && e.key === "Insert")
-    ) {
-      e.preventDefault();
-      recordPasteAttempt("Sinh viên nhấn tổ hợp dán mã nguồn trong trình soạn thảo.");
-    }
   }
 
   function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     if (isLocked) return;
-    e.preventDefault();
-    recordPasteAttempt("Sinh viên thực hiện thao tác dán (Paste) vào trình soạn thảo.");
+    const pastedText = e.clipboardData?.getData("text/plain") ?? "";
+    const lineCount = countPasteLines(pastedText);
+    if (lineCount > MAX_ALLOWED_PASTE_LINES) {
+      e.preventDefault();
+      showToast(
+        `Chỉ được phép dán tối đa ${MAX_ALLOWED_PASTE_LINES} dòng mỗi lần (nội dung dán có ${lineCount} dòng).`
+      );
+      recordPasteAttempt(
+        `Sinh viên cố gắng dán ${lineCount} dòng mã nguồn (vượt mức tối đa ${MAX_ALLOWED_PASTE_LINES} dòng/lần).`
+      );
+    }
   }
 
   function showToast(msg: string) {
@@ -2357,17 +2558,18 @@ export default function ExamWorkspacePage() {
               </div>
             </div>
 
-            {/* Trình soạn thảo Code (Textarea + Line Numbers) */}
+            {/* Trình soạn thảo Code (Textarea + Line Numbers + Gợi ý VS Code) */}
             <div className="flex-1 min-h-0 relative flex bg-white font-mono text-xs sm:text-sm dark:bg-[#18151D] overflow-hidden">
               {/* Cột số dòng */}
-              <div className="w-11 shrink-0 select-none overflow-hidden border-r border-slate-300 bg-slate-50 py-3 text-right pr-2 text-slate-500 space-y-1 font-mono text-xs dark:border-white/5 dark:bg-neutral-950 dark:text-slate-500">
-                {Array.from({ length: 30 }).map((_, i) => (
+              <div className="w-11 shrink-0 select-none overflow-hidden border-r border-slate-300 bg-slate-50 py-3.5 text-right pr-2 text-slate-500 font-mono text-xs leading-relaxed dark:border-white/5 dark:bg-neutral-950 dark:text-slate-500">
+                {Array.from({ length: Math.max(30, (codes[currentProblem.id] ?? "").split("\n").length) }).map((_, i) => (
                   <div key={i}>{i + 1}</div>
                 ))}
               </div>
 
               {/* Textarea nhập code */}
               <textarea
+                ref={codeTextareaRef}
                 data-code-editor="true"
                 value={codes[currentProblem.id] ?? ""}
                 disabled={isLocked}
@@ -2378,17 +2580,30 @@ export default function ExamWorkspacePage() {
                       localStorage.setItem(startKey, String(Date.now()));
                     }
                   }
+                  const val = e.target.value;
+                  const cursorPos = e.target.selectionStart ?? val.length;
                   setCodes((prev) => ({
                     ...prev,
-                    [currentProblem.id]: e.target.value,
+                    [currentProblem.id]: val,
                   }));
-                  proctorClientRef.current?.reportCodeChange(e.target.value.length);
+                  updateAutocomplete(val, cursorPos, false);
+                  proctorClientRef.current?.reportCodeChange(val.length);
                 }}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
+                onBlur={() => {
+                  setTimeout(() => setAutocompleteItems([]), 150);
+                }}
                 spellCheck={false}
                 className="flex-1 resize-none bg-transparent p-3.5 text-[#2A282D] outline-none font-mono leading-relaxed placeholder:text-slate-500 disabled:opacity-40 dark:text-slate-300 dark:placeholder:text-slate-500"
-                placeholder="// Viết mã nguồn bài giải tại đây (Hệ thống chặn thao tác Ctrl+V)..."
+                placeholder="// Viết mã nguồn bài giải tại đây (Hỗ trợ gợi ý code & tự đóng ngoặc • Dán tối đa 5 dòng/lần)..."
+              />
+
+              <CodeAutocompletePopup
+                items={autocompleteItems}
+                selectedIndex={selectedSuggestionIdx}
+                position={autocompletePos}
+                onSelect={applySuggestion}
               />
             </div>
 
@@ -2980,6 +3195,49 @@ export default function ExamWorkspacePage() {
             >
               Đã hiểu, quay lại làm bài
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* MÀN HÌNH CHỜ GIẢNG VIÊN DUYỆT VÀO PHÒNG TRỄ */}
+      {lateApprovalState !== "none" && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-neutral-950/90 p-4 backdrop-blur-md">
+          <div className="w-full max-w-md rounded-xl border border-amber-500/40 bg-white p-7 text-center shadow-2xl space-y-4 dark:bg-neutral-900">
+            <div
+              className={`mx-auto flex h-16 w-16 items-center justify-center rounded-full border ${
+                lateApprovalState === "rejected"
+                  ? "border-rose-300 bg-rose-50 text-rose-600 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-300"
+                  : "border-amber-300 bg-amber-50 text-amber-600 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300"
+              }`}
+            >
+              <Clock size={30} className={lateApprovalState === "pending" ? "animate-pulse" : ""} />
+            </div>
+
+            <h2 className="font-serif text-lg font-bold text-slate-900 dark:text-white">
+              {lateApprovalState === "rejected"
+                ? "Yêu Cầu Vào Phòng Trễ Bị Từ Chối"
+                : "Bạn Vào Phòng Trễ Giờ — Đang Chờ Duyệt"}
+            </h2>
+
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              {lateApprovalState === "rejected"
+                ? "Giảng viên đã từ chối yêu cầu tham gia làm bài trễ của bạn cho phòng này. Vui lòng liên hệ trực tiếp Giảng viên coi thi nếu có nhầm lẫn."
+                : "Phòng thi đã bắt đầu trước khi bạn vào. Hệ thống đã gửi cảnh báo tới Giảng viên giám sát — đề thi sẽ tự động mở ngay khi Giảng viên bấm duyệt."}
+            </p>
+
+            {lateApprovalState === "pending" ? (
+              <div className="flex items-center justify-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                <LoaderCircle size={15} className="animate-spin" />
+                <span>Đang chờ Giảng viên phê duyệt...</span>
+              </div>
+            ) : (
+              <Link
+                href="/student/exams"
+                className="inline-flex w-full items-center justify-center rounded-md bg-slate-900 py-2.5 text-xs font-bold text-white hover:bg-slate-800 transition"
+              >
+                Quay về danh sách phòng thi
+              </Link>
+            )}
           </div>
         </div>
       )}

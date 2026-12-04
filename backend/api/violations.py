@@ -4,6 +4,7 @@ from starlette.concurrency import run_in_threadpool
 from typing import Optional, List, Dict, Any
 import base64
 import json
+import logging
 import os
 import re
 import time
@@ -32,6 +33,7 @@ from database.system_log_db import create_system_log
 from websocket.connection_manager import manager
 
 router = APIRouter()
+logger = logging.getLogger("oculide.violations")
 
 _SAFE_SNAPSHOT_PATH_RE = re.compile(r"^/uploads/snapshots/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$")
 _MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024  # 2 MB
@@ -89,7 +91,8 @@ def _persist_snapshot_if_base64(
         with open(file_path, "wb") as f:
             f.write(image_bytes)
         return f"/uploads/snapshots/{filename}"
-    except Exception:
+    except Exception as exc:
+        logger.warning("Không thể lưu ảnh bằng chứng vi phạm (session=%s, student=%s): %s", session_id, student_id, exc)
         return None
 
 @router.post("", response_model=ViolationResponse, status_code=status.HTTP_201_CREATED)
@@ -329,6 +332,12 @@ async def analyze_webcam_snapshot(
             proctoring_config = {}
     elif not isinstance(proctoring_config, dict):
         proctoring_config = {}
+
+    overrides = proctoring_config.get("studentOverrides") or {}
+    stu_override = overrides.get(str(session["student_id"])) if isinstance(overrides, dict) else None
+    camera_related_event = data.client_event in (None, "", "camera_off", "camera_disabled")
+    if isinstance(stu_override, dict) and stu_override.get("cameraExempt") is True and camera_related_event:
+        return {"status": "skipped", "message": "Camera exempted for this student by instructor"}
 
     try:
         from celery_app import celery_app

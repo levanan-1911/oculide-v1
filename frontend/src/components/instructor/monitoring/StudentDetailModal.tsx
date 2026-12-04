@@ -11,6 +11,7 @@ import {
   ShieldAlert,
   Send,
   Camera,
+  CameraOff,
   Maximize2,
   ChevronLeft,
   ChevronRight,
@@ -59,10 +60,12 @@ interface StudentDetailModalProps {
   student: StudentDetailInfo | null;
   sessionType: 'LAB' | 'EXAM';
   requireCamera: boolean;
+  isCameraExempt?: boolean;
   videoTrack?: any;
   screenTrack?: any;
   onSendNotice: (studentId: string, studentName: string) => void;
   onRecordViolation: (studentId: string) => void;
+  onToggleCameraExempt?: (student: StudentDetailInfo, exempt: boolean) => void;
   onNextStudent?: () => void;
   onPrevStudent?: () => void;
 }
@@ -73,10 +76,12 @@ export default function StudentDetailModal({
   student,
   sessionType,
   requireCamera,
+  isCameraExempt = false,
   videoTrack,
   screenTrack,
   onSendNotice,
   onRecordViolation,
+  onToggleCameraExempt,
   onNextStudent,
   onPrevStudent,
 }: StudentDetailModalProps) {
@@ -136,6 +141,12 @@ export default function StudentDetailModal({
                   <span className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
                     <Clock className="h-2.5 w-2.5" />
                     Điểm danh muộn
+                  </span>
+                )}
+                {isCameraExempt && (
+                  <span className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-mono font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">
+                    <CameraOff className="h-2.5 w-2.5" />
+                    Miễn Camera
                   </span>
                 )}
               </div>
@@ -356,16 +367,33 @@ export default function StudentDetailModal({
               </div>
             )}
 
-            {/* Thanh công cụ: Chụp bằng chứng + Gửi cảnh báo riêng + Lập biên bản */}
+            {/* Thanh công cụ: Chụp bằng chứng + Miễn cam + Gửi cảnh báo riêng + Lập biên bản */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-              <button
-                type="button"
-                onClick={handleTakeSnapshot}
-                className="inline-flex items-center gap-1.5 rounded-md bg-stone-800 hover:bg-stone-700 px-3.5 py-2 text-xs font-serif font-bold text-stone-200 transition border border-white/10 cursor-pointer"
-              >
-                <Camera className="h-4 w-4 text-stone-300" />
-                Chụp ảnh bằng chứng
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleTakeSnapshot}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-stone-800 hover:bg-stone-700 px-3.5 py-2 text-xs font-serif font-bold text-stone-200 transition border border-white/10 cursor-pointer"
+                >
+                  <Camera className="h-4 w-4 text-stone-300" />
+                  Chụp ảnh bằng chứng
+                </button>
+
+                {onToggleCameraExempt && student.userId && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleCameraExempt(student, !isCameraExempt)}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-serif font-bold transition border cursor-pointer ${
+                      isCameraExempt
+                        ? 'border-sky-500/40 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
+                        : 'border-amber-500/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                    }`}
+                  >
+                    {isCameraExempt ? <Camera className="h-4 w-4" /> : <CameraOff className="h-4 w-4" />}
+                    {isCameraExempt ? 'Bật lại yêu cầu Cam' : 'Tắt Cam (Hư cam)'}
+                  </button>
+                )}
+              </div>
 
               <div className="flex items-center gap-2">
                 <button

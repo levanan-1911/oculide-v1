@@ -630,7 +630,7 @@ export default function StudentWaitingRoomPage() {
                   Đang chờ Giảng viên điểm danh &amp; mở đề...
                 </h3>
                 <p className="text-xs text-[#5A5555] dark:text-[#9F9690] font-medium max-w-md mx-auto">
-                  Hệ thống tự động kiểm tra tín hiệu mỗi 3 giây. Ngay khi Giảng viên bấm <strong>Bắt Đầu</strong>, bạn sẽ được đưa vào phòng thi tự động.
+                  Hệ thống tự động kiểm tra tín hiệu mỗi 5 giây. Ngay khi Giảng viên bấm <strong>Bắt Đầu</strong>, bạn sẽ được đưa vào phòng thi tự động.
                 </p>
               </div>
             ) : (

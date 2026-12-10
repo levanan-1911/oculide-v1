@@ -33,15 +33,6 @@ interface SendNotificationModalProps {
   ) => void;
 }
 
-const ALL_STUDENTS = [
-  { id: 'SE184801', name: 'Nguyễn Văn An' },
-  { id: 'SE184802', name: 'Trần Thị Bình' },
-  { id: 'SE184803', name: 'Lê Hoàng Cường' },
-  { id: 'SE184804', name: 'Phạm Minh Châu' },
-  { id: 'SE184805', name: 'Đặng Tuấn Dương' },
-  { id: 'SE184806', name: 'Vũ Hải Yến' },
-];
-
 const PREDEFINED_GROUPS = [
   { id: 'ai-alert', label: 'Nhóm sinh viên có cảnh báo AI' },
   { id: 'unsubmitted', label: 'Nhóm sinh viên chưa nộp bài' },

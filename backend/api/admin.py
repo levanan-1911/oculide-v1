@@ -2020,16 +2020,6 @@ async def search_admin_resources(
         conn.close()
 
 
-@router.get("/templates")
-async def admin_get_templates(
-    room_type: Optional[str] = None,
-    current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
-):
-    """Admin lấy danh sách toàn bộ đề thi (bao gồm cả đề thi cuối kỳ niêm phong)"""
-    from database.template_db import list_templates_full
-    return list_templates_full(instructor_id=None, room_type=room_type)
-
-
 @router.post("/templates", status_code=status.HTTP_201_CREATED)
 async def admin_create_template(
     payload: Dict[str, Any] = Body(...),

@@ -18,16 +18,19 @@ _LOCK = threading.Lock()
 _REVOKED_JTIS_MEM: Dict[str, float] = {}
 _REVOKED_BEFORE_MEM: Dict[str, float] = {}
 _REDIS_CLIENT = None
-_REDIS_INIT_ATTEMPTED = False
+_REDIS_NEXT_RETRY_AT = 0.0
+_REDIS_RETRY_COOLDOWN_SEC = 30.0
 
 
 def _get_redis():
-    global _REDIS_CLIENT, _REDIS_INIT_ATTEMPTED
+    global _REDIS_CLIENT, _REDIS_NEXT_RETRY_AT
     if _redis_sync is None:
         return None
-    if _REDIS_INIT_ATTEMPTED:
+    if _REDIS_CLIENT is not None:
         return _REDIS_CLIENT
-    _REDIS_INIT_ATTEMPTED = True
+    now = time.monotonic()
+    if now < _REDIS_NEXT_RETRY_AT:
+        return None
     try:
         from core.config import settings
         client = _redis_sync.Redis(
@@ -43,6 +46,7 @@ def _get_redis():
         _REDIS_CLIENT = client
     except Exception:
         _REDIS_CLIENT = None
+        _REDIS_NEXT_RETRY_AT = now + _REDIS_RETRY_COOLDOWN_SEC
     return _REDIS_CLIENT
 
 

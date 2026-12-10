@@ -59,6 +59,7 @@ const statusStyles: Record<string, string> = {
   "Sắp diễn ra": "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/10 dark:text-amber-400 dark:border-amber-500/30",
   "Đang diễn ra": "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/30",
   "Đã hoàn thành": "bg-brand-50 text-brand-700 border-brand/20 dark:bg-brand-500/10 dark:text-[#f0c2cf] dark:border-brand-500/30",
+  "Đã kết thúc": "bg-stone-100 text-stone-600 border-stone-200 dark:bg-white/5 dark:text-stone-400 dark:border-white/10",
 };
 
 export default function StudentDashboardPage() {

@@ -56,11 +56,11 @@ export default function InstitutionalFooter() {
         <div className="mt-10 border-t border-slate-200/60 pt-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:border-white/5 dark:text-slate-500">
           <div>Phát triển phục vụ công tác giảng dạy &amp; khảo thí đại học.</div>
           <div className="flex items-center gap-4">
-            <span className="hover:underline cursor-pointer">Điều khoản</span>
+            <span>Điều khoản</span>
             <span>•</span>
-            <span className="hover:underline cursor-pointer">Bảo mật</span>
+            <span>Bảo mật</span>
             <span>•</span>
-            <span className="hover:underline cursor-pointer">Hỗ trợ</span>
+            <span>Hỗ trợ</span>
           </div>
         </div>
       </div>

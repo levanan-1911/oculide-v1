@@ -220,24 +220,34 @@ export default function AdminTopbar({
     }
 
     setIsSearching(true);
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
         const data = await fetchWithAuth<{ total: number; results: SearchResultItem[] }>(
-          `/api/v1/admin/search?q=${encodeURIComponent(q)}`
+          `/api/v1/admin/search?q=${encodeURIComponent(q)}`,
+          { signal: controller.signal }
         );
+        if (controller.signal.aborted) return;
         if (data && Array.isArray(data.results)) {
           setSearchResults(data.results);
         } else {
           setSearchResults([]);
         }
       } catch {
-        setSearchResults([]);
+        if (!controller.signal.aborted) {
+          setSearchResults([]);
+        }
       } finally {
-        setIsSearching(false);
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
       }
     }, 250);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [searchQuery]);
 
   function getSearchIcon(type: string) {

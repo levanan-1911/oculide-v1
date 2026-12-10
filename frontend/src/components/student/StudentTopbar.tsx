@@ -43,8 +43,8 @@ export default function StudentTopbar({
     studentId: string;
   }>({
     name: "Sinh viên",
-    email: "student@school.edu.vn",
-    studentId: "SV001",
+    email: "",
+    studentId: "",
   });
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -92,7 +92,7 @@ export default function StudentTopbar({
         if (stored) {
           const parsed = JSON.parse(stored);
           const name = parsed.full_name || parsed.fullName || parsed.name || parsed.username || "Sinh viên";
-          const email = parsed.email || "student@school.edu.vn";
+          const email = parsed.email || "";
           const studentId =
             parsed.student_id ||
             parsed.identifier_code ||

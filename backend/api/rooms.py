@@ -1222,7 +1222,7 @@ async def get_room_config(
         "session_type": room.get("session_type"),
         "duration_minutes": room["duration_minutes"],
         "max_attempts": room["max_attempts"],
-        "allowed_languages": ["python", "cpp", "java"],
+        "allowed_languages": ["c", "cpp", "java", "python"],
         "ai_proctoring_enabled": room["room_type"] == "exam",
         "proctoring_config": room.get("proctoring_config"),
         "sandbox_limits": {

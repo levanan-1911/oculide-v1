@@ -354,7 +354,7 @@ export default function SubmissionDetailPage() {
                 {submission.problemCode}
               </span>{" "}
               <span>{submission.problemTitle}</span> của{" "}
-              <span className="text-brand-700 dark:text-brand-200 hover:underline cursor-pointer">
+              <span className="text-brand-700 dark:text-brand-200">
                 {submission.authorUsername}
               </span>
             </h1>
@@ -685,7 +685,13 @@ export default function SubmissionDetailPage() {
               <div className="flex items-center gap-2">
                 <FileCode2 size={15} className="text-slate-900 dark:text-slate-500 dark:text-blue-400" />
                 <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
-                  solution.cpp
+                  {(() => {
+                    const lang = String(submission.language || "").toLowerCase();
+                    if (lang.includes("py")) return "solution.py";
+                    if (lang.includes("java")) return "Solution.java";
+                    if (lang === "c") return "solution.c";
+                    return "solution.cpp";
+                  })()}
                 </span>
                 <span className="text-slate-400">({codeLines.length} dòng, {submission.code.length} bytes)</span>
               </div>

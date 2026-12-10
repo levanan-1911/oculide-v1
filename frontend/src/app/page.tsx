@@ -165,7 +165,7 @@ export default function HomePage() {
                 </h1>
 
                 <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 max-w-2xl font-serif">
-                  Môi trường làm bài độc lập trên nền tảng Docker Sandbox cô lập tài nguyên cho C++, Java và Python. Hỗ trợ thị giác máy tính giám sát tính toàn vẹn theo thời gian thực và chấm điểm tự động đối soát test case theo chuẩn đặc tả phần mềm IEEE 830-1998.
+                  Môi trường làm bài độc lập trên nền tảng Docker Sandbox cô lập tài nguyên cho C, C++, Java và Python. Hỗ trợ thị giác máy tính giám sát tính toàn vẹn theo thời gian thực và chấm điểm tự động đối soát test case theo chuẩn đặc tả phần mềm IEEE 830-1998.
                 </p>
 
                 {/* Các nút hành động */}

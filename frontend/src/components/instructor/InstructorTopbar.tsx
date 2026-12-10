@@ -37,8 +37,8 @@ export default function InstructorTopbar({
     email: string;
     role: string;
   }>({
-    name: 'Thầy Nguyễn Văn Nam',
-    email: 'nam.nv@school.edu.vn',
+    name: 'Giảng viên',
+    email: '',
     role: 'Giảng viên',
   });
 
@@ -126,8 +126,8 @@ export default function InstructorTopbar({
         const stored = localStorage.getItem('oculide_user');
         if (stored) {
           const parsed = JSON.parse(stored);
-          const name = parsed.full_name || parsed.name || parsed.username || 'Thầy Nguyễn Văn Nam';
-          const email = parsed.email || 'nam.nv@school.edu.vn';
+          const name = parsed.full_name || parsed.name || parsed.username || 'Giảng viên';
+          const email = parsed.email || '';
           setUserProfile({
             name,
             email,

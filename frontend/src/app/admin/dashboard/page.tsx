@@ -859,7 +859,7 @@ function AdminDashboardContent() {
 
             {/* ── DÒNG CHÚ THÍCH CUỐI TRANG ── */}
             <p className="mt-5 text-xs text-slate-400 dark:text-slate-500">
-              Số liệu bảng điều khiển quản trị được tổng hợp trực tiếp từ CSDL Microsoft SQL Server & Hạ tầng máy chủ Oculide v2.4.
+              Số liệu bảng điều khiển quản trị được tổng hợp trực tiếp từ CSDL Microsoft SQL Server &amp; Hạ tầng máy chủ Oculide v1.0.
             </p>
           </div>
         </main>

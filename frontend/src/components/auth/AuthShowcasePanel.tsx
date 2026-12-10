@@ -62,7 +62,7 @@ export default function AuthShowcasePanel() {
           <p className="text-xs text-slate-500 dark:text-[#a59fa3] font-medium mt-0.5">Chủ đề NCKH</p>
         </div>
         <div>
-          <p className="text-2xl sm:text-3xl font-serif font-bold text-[#2A282D] dark:text-white">6+</p>
+          <p className="text-2xl sm:text-3xl font-serif font-bold text-[#2A282D] dark:text-white">4</p>
           <p className="text-xs text-slate-500 dark:text-[#a59fa3] font-medium mt-0.5">Ngôn ngữ lập trình</p>
         </div>
         <div>

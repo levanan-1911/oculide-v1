@@ -471,6 +471,29 @@ async def serve_protected_snapshot(filename: str, request: Request):
     )
 
 
+_AVATAR_FILENAME_RE = re.compile(r"^avatar_u\d+_[a-f0-9]+\.(?:jpg|jpeg|png|webp)$")
+os.makedirs(os.path.join(uploads_dir, "avatars"), exist_ok=True)
+
+
+@app.get("/uploads/avatars/{filename}", include_in_schema=False)
+async def serve_avatar_image(filename: str):
+    """Phục vụ ảnh đại diện người dùng đã xác thực định dạng."""
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or not _AVATAR_FILENAME_RE.match(safe_name):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy ảnh đại diện")
+    avatars_root = os.path.realpath(os.path.join(uploads_dir, "avatars"))
+    target_path = os.path.realpath(os.path.join(avatars_root, safe_name))
+    if not target_path.startswith(avatars_root + os.sep) or not os.path.isfile(target_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy ảnh đại diện")
+    return FileResponse(
+        path=target_path,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
 # WebSocket Endpoint Real-time (Được bảo vệ bằng JWT Access Token, DB Active Check, Session Check & RBAC)
 @app.websocket("/ws/{room_id}/{user_id}")
 async def websocket_endpoint(

@@ -40,6 +40,8 @@ def get_room_scoreboard(room_id: int) -> List[Dict[str, Any]]:
             JOIN Rooms pt ON pt.class_id = svl.class_id
             WHERE pt.room_id = ?
             UNION
+            SELECT student_id FROM ClassEnrollments WHERE room_id = ?
+            UNION
             SELECT student_id FROM ExamSessions WHERE room_id = ?
         ) enr ON u.user_id = enr.student_id
         LEFT JOIN (
@@ -105,7 +107,7 @@ def get_room_scoreboard(room_id: int) -> List[Dict[str, Any]]:
         max_pts_row = cursor.fetchone()
         max_room_points = float(max_pts_row[0]) if max_pts_row and max_pts_row[0] is not None else 0.0
 
-        cursor.execute(sql, (room_id, room_id, room_id))
+        cursor.execute(sql, (room_id, room_id, room_id, room_id))
         rows = cursor.fetchall()
         scoreboard = rows_to_dicts(cursor, rows)
         

@@ -1283,8 +1283,33 @@ export default function InstructorWaitingRoomView({
         onClose={() => setIsNoticeModalOpen(false)}
         defaultTarget={noticeTarget}
         studentsList={attendees.map((a) => ({ id: a.studentId, name: a.studentName }))}
-        onSend={(targetType, targetLabel, message) => {
-          showToast(`Đã phát thông báo tới ${targetLabel}: "${message}"`);
+        onSend={async (targetType, targetLabel, message, _type, studentId) => {
+          if (!numericRoomId) {
+            showToast('Không xác định được mã phòng để gửi thông báo.');
+            return;
+          }
+          try {
+            const matchedAttendee = studentId
+              ? attendees.find((a) => a.studentId === studentId)
+              : undefined;
+            const rawRecipientId = (matchedAttendee as any)?.userId ?? (matchedAttendee as any)?.user_id;
+            const numericRecipientId = Number(rawRecipientId);
+            await fetchWithAuth('/api/v1/chat', {
+              method: 'POST',
+              body: JSON.stringify({
+                room_id: numericRoomId,
+                recipient_id:
+                  targetType === 'individual' && Number.isFinite(numericRecipientId) && numericRecipientId > 0
+                    ? numericRecipientId
+                    : null,
+                message_content: message,
+                message_type: 'announcement',
+              }),
+            });
+            showToast(`Đã phát thông báo tới ${targetLabel}: "${message}"`);
+          } catch (err: any) {
+            showToast(err?.message || 'Không thể gửi thông báo tới sinh viên trong phòng chờ.');
+          }
         }}
       />
 

@@ -171,7 +171,7 @@ async def change_room_status(
     if target_status in ("dang_dien_ra", "in_progress"):
         if not room.get("template_id"):
             existing_questions = get_exam_content_for_room(room_id)
-            if not existing_questions:
+            if not existing_questions or not existing_questions.get("questions"):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Không thể bắt đầu phòng khi chưa gán bộ đề thi / câu hỏi."
@@ -810,6 +810,10 @@ async def get_room_publish_state(
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    if (current_user.get("role") or "").lower() == "student":
+        verify_student_room_access(room, current_user)
+    else:
+        verify_room_access(room_id, current_user)
     import json
     cfg = {}
     raw_cfg = room.get("proctoring_config")
@@ -1046,6 +1050,7 @@ async def submit_exam_endpoint(
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    verify_student_room_access(room, current_user)
 
     # Quy chế khảo thí: Không cho phép nộp bài lại nếu thí sinh đã hoàn thành phiên nộp bài
     if is_student_already_submitted(room_id, current_user["user_id"]):
@@ -1205,6 +1210,10 @@ async def get_room_config(
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    if (current_user.get("role") or "").lower() == "student":
+        verify_student_room_access(room, current_user)
+    else:
+        verify_room_access(room_id, current_user)
     return {
         "room_id": room["room_id"],
         "room_code": room["room_code"],

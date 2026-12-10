@@ -69,7 +69,12 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
     }, 5000);
   };
 
+  const rolesKey = allowedRoles.join(',');
+  const allowedRolesRef = useRef(allowedRoles);
+  allowedRolesRef.current = allowedRoles;
+
   useEffect(() => {
+    const permittedRoles = allowedRolesRef.current;
     // 1. Kiểm tra sự tồn tại của session cookie, token và thông tin người dùng
     const hasSessionCookie = document.cookie
       .split(';')
@@ -109,7 +114,7 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
         const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
         // Mở khóa giao diện ngay nếu localStorage đã có role hợp lệ (tránh spinner chặn mỗi lần chuyển trang),
         // sau đó vẫn đối chiếu /auth/me chạy nền để thu hồi/chuyển hướng nếu phiên hoặc quyền thay đổi.
-        if (effectiveRole && allowedRoles.includes(effectiveRole as any)) {
+        if (effectiveRole && permittedRoles.includes(effectiveRole as any)) {
           document.cookie = `oculide_token=${token}; path=/; SameSite=Lax${secureAttr}`;
           document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax${secureAttr}`;
           localStorage.setItem('oculide_last_activity', Date.now().toString());
@@ -146,7 +151,7 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
         const syncSecureAttr = typeof window !== 'undefined' && window.location.protocol === 'https:' ? '; Secure' : '';
 
         // 2. Kiểm tra quyền hạn theo vai trò mới nhất từ Backend
-        if (!effectiveRole || !allowedRoles.includes(effectiveRole as any)) {
+        if (!effectiveRole || !permittedRoles.includes(effectiveRole as any)) {
           document.cookie = `oculide_role=${effectiveRole || ''}; path=/; SameSite=Lax${syncSecureAttr}`;
           redirectByRole(effectiveRole);
           return;
@@ -183,8 +188,11 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
     verifyAndSyncSession();
     return () => {
       cancelled = true;
+      if (warningTimerRef.current) {
+        window.clearTimeout(warningTimerRef.current);
+      }
     };
-  }, [allowedRoles]);
+  }, [rolesKey]);
 
   // Lắng nghe sự kiện thao tác của người dùng để reset thời gian treo máy
   useEffect(() => {

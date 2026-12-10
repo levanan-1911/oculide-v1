@@ -17,6 +17,7 @@ SENSITIVE_PATH_LIMITS: Dict[str, Tuple[int, int]] = {
     "/auth/reset-password": (30, 60),
     "/auth/refresh": (200, 60),
     "/rooms/join": (60, 60),
+    "/submissions": (30, 60),
     "/submissions/run": (60, 60),
     "/violations/verify-face": (120, 60),
 }

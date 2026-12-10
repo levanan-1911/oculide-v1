@@ -105,12 +105,14 @@ async def log_violation(
     if not session:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
 
-    # Chống IDOR: sinh viên chỉ được ghi nhận sự kiện cho chính phiên thi của mình
+    # Chống IDOR: sinh viên chỉ được ghi nhận sự kiện cho chính phiên thi của mình; giảng viên chỉ thao tác phòng của mình
     if current_user.get("role") == "student" and session["student_id"] != current_user.get("user_id"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Không có quyền ghi nhận vi phạm cho phiên thi của sinh viên khác"
         )
+    if current_user.get("role") == "instructor":
+        verify_room_access(int(session["room_id"]), current_user)
         
     # Bỏ qua vi phạm nếu phòng là chế độ thực hành thông thường (classroom)
     room = get_room_by_id(session["room_id"])
@@ -455,9 +457,9 @@ async def review_violation(
     violation_id: int,
     review_data: Optional[ViolationReviewRequest] = Body(None),
     review_status: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(instructor_required)
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
-    """Giảng viên duyệt / phúc khảo sự kiện vi phạm (confirmed hoặc rejected)"""
+    """Giảng viên hoặc Admin duyệt / phúc khảo sự kiện vi phạm (confirmed hoặc rejected)"""
     from core.database import get_db_cursor
     with get_db_cursor(commit=False) as cursor:
         cursor.execute("SELECT room_id FROM Violations WHERE violation_id = ?", (violation_id,))

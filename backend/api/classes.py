@@ -120,6 +120,10 @@ async def search_students_endpoint(
     Tìm theo MSSV (ma_dinh_danh), Họ tên, Email, Tên đăng nhập.
     Tự động báo 'is_enrolled: True' nếu sinh viên đã có trong lớp được chỉ định.
     """
+    if (current_user.get("role") or "").lower() == "instructor":
+        target_cls = class_id or class_code
+        if target_cls:
+            verify_class_access(target_cls, current_user)
     return search_students(
         query=q,
         class_id=class_id,

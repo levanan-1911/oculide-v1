@@ -9,7 +9,7 @@ def auto_close_expired_rooms() -> int:
     """Tự động đóng các phòng thi đã vượt quá thời gian end_time"""
     sql = """
         UPDATE Rooms
-        SET is_active = 0, updated_at = GETDATE()
+        SET is_active = 0, status = 'da_dong', updated_at = GETDATE()
         WHERE is_active = 1 AND end_time < GETDATE()
     """
     closed_count = 0

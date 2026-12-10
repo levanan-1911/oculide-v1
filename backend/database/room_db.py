@@ -118,7 +118,8 @@ def get_room_by_id(room_id: int) -> Optional[Dict]:
                    COALESCE((
                        SELECT COUNT(*) 
                        FROM ClassEnrollments svl 
-                       WHERE svl.class_id = p.class_id
+                       WHERE (p.class_id IS NOT NULL AND svl.class_id = p.class_id)
+                          OR svl.room_id = p.room_id
                    ), 0) AS total_students,
                    COALESCE((
                        SELECT COUNT(DISTINCT pl.student_id) 
@@ -180,7 +181,8 @@ def get_room_by_code(room_code: str) -> Optional[Dict]:
                    COALESCE((
                        SELECT COUNT(*) 
                        FROM ClassEnrollments svl 
-                       WHERE svl.class_id = p.class_id
+                       WHERE (p.class_id IS NOT NULL AND svl.class_id = p.class_id)
+                          OR svl.room_id = p.room_id
                    ), 0) AS total_students,
                    COALESCE((
                        SELECT COUNT(DISTINCT pl.student_id) 
@@ -251,7 +253,8 @@ def get_rooms_by_instructor(instructor_id: int, skip: int = 0, limit: int = 100,
                    COALESCE((
                        SELECT COUNT(*) 
                        FROM ClassEnrollments svl 
-                       WHERE svl.class_id = p.class_id
+                       WHERE (p.class_id IS NOT NULL AND svl.class_id = p.class_id)
+                          OR svl.room_id = p.room_id
                    ), 0) AS total_students,
                    COALESCE((
                        SELECT COUNT(DISTINCT pl.student_id) 
@@ -320,7 +323,8 @@ def get_all_rooms(skip: int = 0, limit: int = 100, room_type: Optional[str] = No
                    COALESCE((
                        SELECT COUNT(*) 
                        FROM ClassEnrollments svl 
-                       WHERE svl.class_id = p.class_id
+                       WHERE (p.class_id IS NOT NULL AND svl.class_id = p.class_id)
+                          OR svl.room_id = p.room_id
                    ), 0) AS total_students,
                    COALESCE((
                        SELECT COUNT(DISTINCT pl.student_id) 
@@ -401,7 +405,8 @@ def get_rooms_for_student(student_id: int, skip: int = 0, limit: int = 100, room
                    COALESCE((
                        SELECT COUNT(*) 
                        FROM ClassEnrollments svl 
-                       WHERE svl.class_id = p.class_id
+                       WHERE (p.class_id IS NOT NULL AND svl.class_id = p.class_id)
+                          OR svl.room_id = p.room_id
                    ), 0) AS total_students,
                    COALESCE((
                        SELECT COUNT(DISTINCT pl.student_id) 

@@ -85,6 +85,17 @@ class SystemSettingsManager:
             pass
 
         if not force_reload and cls._cached_settings is not None and cls._last_mtime == current_mtime:
+            if cls._cached_settings.maintenance_mode and cls._cached_settings.maintenance_ends_at:
+                try:
+                    ends_at = datetime.fromisoformat(cls._cached_settings.maintenance_ends_at)
+                    if datetime.now() >= ends_at:
+                        logger.info("Hết thời lượng bảo trì cấu hình (từ cache) -> Tự động tắt chế độ bảo trì.")
+                        cls._cached_settings = cls.update_settings(
+                            {"maintenance_mode": False, "maintenance_ends_at": None},
+                            updated_by="system_auto_expire"
+                        )
+                except Exception:
+                    pass
             return cls._cached_settings
 
         cls._ensure_dir_and_file()

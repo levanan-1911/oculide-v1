@@ -44,6 +44,7 @@ export default function InstructorTopbar({
 
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [searchTerm, setSearchTerm] = useState('');
   const notifRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
 
@@ -218,6 +219,13 @@ export default function InstructorTopbar({
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500 dark:text-[#9F9690]" />
           <input
             type="text"
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && searchTerm.trim()) {
+                router.push(`/instructor/classes?q=${encodeURIComponent(searchTerm.trim())}`);
+              }
+            }}
             placeholder="Tìm kiếm lớp học, bài lab, đề thi..."
             className="h-9 w-64 xl:w-72 rounded-md border border-slate-300 bg-slate-50 pl-9 pr-4 text-xs text-[#2A282D] placeholder:text-slate-500 focus:border-slate-900 focus:bg-white focus:outline-none dark:border-white/10 dark:bg-neutral-950 dark:text-[#E8E6E8] dark:placeholder:text-[#9F9690] dark:focus:border-slate-800 transition-colors"
           />

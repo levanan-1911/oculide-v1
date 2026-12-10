@@ -243,10 +243,16 @@ async def create_livekit_room(
     data: Dict[str, str],
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
-    """Khởi tạo phòng LiveKit SFU"""
-    room_name = data.get("room_name")
+    """Khởi tạo phòng LiveKit SFU (kiểm tra quyền sở hữu phòng thi)"""
+    room_name = (data.get("room_name") or "").strip()
     if not room_name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Thiếu trường room_name")
+    if (current_user.get("role") or "").lower() != "admin":
+        code_candidate = room_name[5:] if room_name.startswith("room_") else room_name
+        db_room = get_room_by_code(code_candidate)
+        if not db_room:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không tìm thấy phòng thi tương ứng để khởi tạo LiveKit")
+        verify_room_access(int(db_room["room_id"]), current_user)
     return livekit_service.create_room(room_name)
 
 @router.delete("/rooms/{room_name}", status_code=status.HTTP_204_NO_CONTENT)

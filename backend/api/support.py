@@ -79,9 +79,12 @@ async def change_support_status(
     if not req:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Không tìm thấy yêu cầu hỗ trợ")
         
-    room = get_room_by_id(req["room_id"])
-    if current_user["role"] != "admin" and room and room["instructor_id"] != current_user["user_id"]:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Không có quyền xử lý yêu cầu của phòng này")
+    req_room_id = req.get("room_id")
+    if req_room_id is None:
+        if current_user["role"] != "admin":
+            raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Chỉ quản trị viên mới có quyền xử lý yêu cầu ngoài phòng thi")
+    else:
+        verify_room_access(int(req_room_id), current_user)
 
     updated = update_support_request_status(
         request_id=request_id,

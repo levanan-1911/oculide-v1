@@ -282,7 +282,11 @@ function ClassManagerContent() {
               courseCode: apiCls.course_code || undefined,
               sectionCode: apiCls.section_code || undefined,
               semester: apiCls.semester || 'HK1 2026–2027',
-              status: apiCls.status === 'da_dong' ? 'Đã kết thúc' : 'Hoạt động',
+              status: ['da_dong', 'closed', 'completed', 'ended', 'đã kết thúc'].includes(
+                String(apiCls.status || '').trim().toLowerCase()
+              )
+                ? 'Đã kết thúc'
+                : 'Hoạt động',
               lecturer: apiCls.instructor_name || 'Chưa phân công',
               instructor_id: apiCls.instructor_id ?? null,
               studentCount: typeof apiCls.student_count === 'number' ? apiCls.student_count : 0,

@@ -223,26 +223,23 @@ export default function CreateClassPage() {
     const timer = setTimeout(async () => {
       try {
         setIsLookingUpMssv(true);
-        const res = await fetch(`/api/v1/classes/students/search?q=${encodeURIComponent(trimmedId)}&limit=1`);
-        if (res.ok) {
-          const list = await res.json();
-          if (Array.isArray(list) && list.length > 0) {
-            const found = list[0];
-            const upper = trimmedId.toUpperCase();
-            if (
-              (found.student_id && found.student_id.toUpperCase() === upper) ||
-              (found.username && found.username.toUpperCase() === upper)
-            ) {
-              setMssvFoundStudent({
-                id: found.student_id || found.username,
-                name: found.full_name,
-                email: found.email,
-                lopSinhHoat: found.lop_sinh_hoat,
-              });
-              setManualName(found.full_name);
-              setManualEmail(found.email);
-              return;
-            }
+        const list = await fetchWithAuth<any[]>(`/api/v1/classes/students/search?q=${encodeURIComponent(trimmedId)}&limit=1`);
+        if (Array.isArray(list) && list.length > 0) {
+          const found = list[0];
+          const upper = trimmedId.toUpperCase();
+          if (
+            (found.student_id && found.student_id.toUpperCase() === upper) ||
+            (found.username && found.username.toUpperCase() === upper)
+          ) {
+            setMssvFoundStudent({
+              id: found.student_id || found.username,
+              name: found.full_name,
+              email: found.email,
+              lopSinhHoat: found.lop_sinh_hoat,
+            });
+            setManualName(found.full_name);
+            setManualEmail(found.email);
+            return;
           }
         }
         setMssvFoundStudent(null);
@@ -540,19 +537,16 @@ export default function CreateClassPage() {
     // Nếu chưa có Họ tên, kiểm tra nhanh CSDL
     if (!name) {
       try {
-        const res = await fetch(`/api/v1/classes/students/search?q=${encodeURIComponent(id)}&limit=1`);
-        if (res.ok) {
-          const list = await res.json();
-          if (Array.isArray(list) && list.length > 0) {
-            const match = list.find(
-              (s: any) =>
-                (s.student_id && s.student_id.toUpperCase() === id) ||
-                (s.username && s.username.toUpperCase() === id)
-            );
-            if (match) {
-              name = match.full_name;
-              email = match.email;
-            }
+        const list = await fetchWithAuth<any[]>(`/api/v1/classes/students/search?q=${encodeURIComponent(id)}&limit=1`);
+        if (Array.isArray(list) && list.length > 0) {
+          const match = list.find(
+            (s: any) =>
+              (s.student_id && s.student_id.toUpperCase() === id) ||
+              (s.username && s.username.toUpperCase() === id)
+          );
+          if (match) {
+            name = match.full_name;
+            email = match.email;
           }
         }
       } catch {

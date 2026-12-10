@@ -24,7 +24,7 @@ async def save_code_draft(
     if current_user["role"] == "instructor":
         verify_room_access(int(session["room_id"]), current_user)
     
-    if session["status"] != "active":
+    if str(session.get("status") or "").lower() not in ("active", "dang_lam", "late", "muon"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phiên làm bài không còn hoạt động để lưu nháp")
     
     draft = upsert_code_draft(

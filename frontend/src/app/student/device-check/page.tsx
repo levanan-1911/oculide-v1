@@ -43,7 +43,7 @@ export default function StudentDeviceCheckPage() {
   const [camStatus, setCamStatus] = useState<"idle" | "testing" | "success" | "error">("testing");
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [screenStatus, setScreenStatus] = useState<"idle" | "testing" | "success">("success");
-  const [networkStatus, setNetworkStatus] = useState<"testing" | "success">("testing");
+  const [networkStatus, setNetworkStatus] = useState<"testing" | "success" | "error">("testing");
   const [networkPing, setNetworkPing] = useState<number | null>(null);
 
   // Xác thực AI Face ID & YOLOv8 nhận diện người
@@ -192,14 +192,16 @@ export default function StudentDeviceCheckPage() {
     }
 
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-    fetch("/api/health")
-      .then(() => {
+    fetch("/api/v1/auth/my-ip")
+      .then((res) => {
+        if (!res.ok) throw new Error("Health check failed");
         const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
         setNetworkPing(Math.max(1, Math.round(t1 - t0)));
         setNetworkStatus("success");
       })
       .catch(() => {
-        setNetworkStatus("success");
+        setNetworkPing(0);
+        setNetworkStatus("error");
       });
 
     return () => {
@@ -370,9 +372,9 @@ export default function StudentDeviceCheckPage() {
           method: "POST",
           body: JSON.stringify({
             camera_ready: camStatus === "success",
-            mic_ready: true,
+            mic_ready: false,
             screen_ready: screenStatus === "success",
-            network_latency_ms: 25,
+            network_latency_ms: networkPing && networkPing > 0 ? networkPing : 0,
             os_info: typeof navigator !== "undefined" ? navigator.platform : "Web",
             browser_info: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 120) : "Browser",
           }),

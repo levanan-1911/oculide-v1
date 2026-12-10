@@ -50,12 +50,12 @@ RUN pip install --no-cache-dir \
 
 # 4. Tạo người dùng không đặc quyền và tải trước trọng số mô hình YOLOv8n
 RUN groupadd -r oculide && useradd -r -g oculide -u 1001 -m oculide && \
-    mkdir -p /home/oculide/.config/ultralytics /app/uploads/snapshots /app/logs /app/data && \
+    mkdir -p /home/oculide/.config/ultralytics /app/uploads/snapshots /app/uploads/avatars /data/uploads/snapshots /data/uploads/avatars /app/logs /app/data && \
     python -c "from ultralytics import YOLO; model = YOLO('yolov8n.pt')" || true
 
 # 5. Sao chép mã nguồn backend & phân quyền non-root
 COPY . /app
-RUN chown -R oculide:oculide /app /home/oculide/.config
+RUN chown -R oculide:oculide /app /data/uploads /home/oculide/.config
 
 USER oculide:oculide
 

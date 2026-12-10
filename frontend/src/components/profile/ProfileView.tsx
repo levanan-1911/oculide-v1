@@ -132,9 +132,6 @@ function ProfileViewContent({ role }: ProfileViewProps) {
   const [identifier, setIdentifier] = useState('');
   const [academicDegree, setAcademicDegree] = useState('');
   const [department, setDepartment] = useState('');
-  const [office, setOffice] = useState('');
-  const [studentClass, setStudentClass] = useState('');
-  const [major, setMajor] = useState('');
 
   // Đổi mật khẩu
   // Đổi mật khẩu
@@ -444,31 +441,58 @@ const lockoutSecondsRemaining = isInstructorPasswordLocked
     return () => window.clearInterval(intervalId);
   }, [passwordLockoutUntil, role]);
 
-  // Xử lý upload ảnh đại diện (Preview & lưu local)
-  const handleAvatarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Xử lý upload ảnh đại diện thật lên Backend (/api/v1/auth/avatar)
+  const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     if (file.size > 2 * 1024 * 1024) {
-      alert('Vui lòng chọn ảnh có dung lượng dưới 2MB.');
+      setInfoMsg({ type: 'error', text: 'Vui lòng chọn ảnh có dung lượng dưới 2MB.' });
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      setAvatar(result);
-      localStorage.setItem('oculide_avatar', result);
-      setInfoMsg({ type: 'success', text: 'Cập nhật ảnh đại diện thành công!' });
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Không thể đọc tệp ảnh.'));
+        reader.readAsDataURL(file);
+      });
+      const data = await fetchWithAuth<{ avatar_url?: string }>('/api/v1/auth/avatar', {
+        method: 'POST',
+        body: JSON.stringify({ avatar_data: dataUrl }),
+      });
+      const uploadedUrl = data?.avatar_url;
+      if (uploadedUrl) {
+        setAvatar(uploadedUrl);
+        try {
+          localStorage.setItem('oculide_avatar', uploadedUrl);
+          const stored = localStorage.getItem('oculide_user');
+          if (stored) {
+            const parsed = JSON.parse(stored);
+            localStorage.setItem('oculide_user', JSON.stringify({ ...parsed, avatar_url: uploadedUrl }));
+          }
+        } catch {}
+      }
+      setInfoMsg({ type: 'success', text: 'Đã tải lên và lưu ảnh đại diện thành công!' });
       setTimeout(() => setInfoMsg(null), 3000);
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      setInfoMsg({ type: 'error', text: err?.message || 'Lỗi khi tải ảnh đại diện.' });
+    }
   };
 
-  const handleRemoveAvatar = () => {
+  const handleRemoveAvatar = async () => {
     setAvatar(null);
     localStorage.removeItem('oculide_avatar');
     if (fileInputRef.current) fileInputRef.current.value = '';
+    try {
+      await fetchWithAuth('/api/v1/auth/profile', {
+        method: 'PUT',
+        body: JSON.stringify({ avatar_url: '' }),
+      });
+    } catch {
+      // ignore
+    }
     setInfoMsg({ type: 'success', text: 'Đã xóa ảnh đại diện.' });
     setTimeout(() => setInfoMsg(null), 3000);
   };
@@ -899,62 +923,18 @@ const lockoutSecondsRemaining = isInstructorPasswordLocked
 
             {/* Trường đặc thù cho Giảng viên */}
             {role === 'instructor' && (
-              <>
-                <div>
-                  <label className="block font-mono text-xs font-semibold uppercase text-slate-500 mb-1.5 dark:text-slate-300">
-                    Học vị / Chức danh
-                  </label>
-                  <input
-                    type="text"
-                    value={academicDegree}
-                    placeholder="Chưa cập nhật"
-                    onChange={(e) => setAcademicDegree(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none transition focus:border-slate-900 focus:ring-1 focus:ring-slate-900/20 dark:border-white/10 dark:bg-neutral-950 dark:text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block font-mono text-xs font-semibold uppercase text-slate-500 mb-1.5 dark:text-slate-300">
-                    Văn phòng bộ môn
-                  </label>
-                  <input
-                    type="text"
-                    value={office}
-                    placeholder="Chưa cập nhật"
-                    onChange={(e) => setOffice(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none transition focus:border-slate-900 focus:ring-1 focus:ring-slate-900/20 dark:border-white/10 dark:bg-neutral-950 dark:text-slate-100"
-                  />
-                </div>
-              </>
-            )}
-
-            {/* Trường đặc thù cho Sinh viên */}
-            {role === 'student' && (
-              <>
-                <div>
-                  <label className="block font-mono text-xs font-semibold uppercase text-slate-500 mb-1.5 dark:text-slate-300">
-                    Lớp sinh hoạt
-                  </label>
-                  <input
-                    type="text"
-                    value={studentClass}
-                    placeholder="Chưa cập nhật"
-                    onChange={(e) => setStudentClass(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none transition focus:border-slate-900 focus:ring-1 focus:ring-slate-900/20 dark:border-white/10 dark:bg-neutral-950 dark:text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block font-mono text-xs font-semibold uppercase text-slate-500 mb-1.5 dark:text-slate-300">
-                    Chuyên ngành đào tạo
-                  </label>
-                  <input
-                    type="text"
-                    value={major}
-                    placeholder="Chưa cập nhật"
-                    onChange={(e) => setMajor(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none transition focus:border-slate-900 focus:ring-1 focus:ring-slate-900/20 dark:border-white/10 dark:bg-neutral-950 dark:text-slate-100"
-                  />
-                </div>
-              </>
+              <div className="sm:col-span-2">
+                <label className="block font-mono text-xs font-semibold uppercase text-slate-500 mb-1.5 dark:text-slate-300">
+                  Học vị / Chức danh
+                </label>
+                <input
+                  type="text"
+                  value={academicDegree}
+                  placeholder="Chưa cập nhật"
+                  onChange={(e) => setAcademicDegree(e.target.value)}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-800 outline-none transition focus:border-slate-900 focus:ring-1 focus:ring-slate-900/20 dark:border-white/10 dark:bg-neutral-950 dark:text-slate-100"
+                />
+              </div>
             )}
 
             <div className="sm:col-span-2">

@@ -387,7 +387,8 @@ def update_violation_review(violation_id: int, reviewed_by: int, review_status: 
             SET is_reviewed = 1, review_status = ?, reviewed_by = ?, reviewed_at = GETDATE()
             OUTPUT inserted.violation_id, inserted.session_id, inserted.student_id, inserted.violation_type,
                    inserted.severity, inserted.description, inserted.evidence_url, inserted.detected_at,
-                   inserted.is_reviewed, inserted.review_status, inserted.reviewed_by, inserted.reviewed_at
+                   inserted.is_reviewed, inserted.review_status, inserted.reviewed_by, inserted.reviewed_at,
+                   inserted.room_id
             WHERE violation_id = ?
         """, (review_status, reviewed_by, violation_id))
         row = cursor.fetchone()
@@ -405,7 +406,8 @@ def update_violation_review(violation_id: int, reviewed_by: int, review_status: 
                 "is_reviewed": bool(row[8]),
                 "review_status": row[9],
                 "reviewed_by": row[10],
-                "reviewed_at": row[11]
+                "reviewed_at": row[11],
+                "room_id": row[12]
             }
         return None
     finally:

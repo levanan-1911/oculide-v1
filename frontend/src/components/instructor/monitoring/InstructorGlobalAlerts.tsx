@@ -144,6 +144,7 @@ export default function InstructorGlobalAlerts() {
         <SendNotificationModal
           isOpen={true}
           onClose={() => setTargetedModalStudent(null)}
+          studentsList={[{ id: targetedModalStudent.id, name: targetedModalStudent.name }]}
           defaultTarget={{
             type: 'individual',
             studentId: targetedModalStudent.id,

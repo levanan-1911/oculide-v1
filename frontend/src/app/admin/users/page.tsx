@@ -321,10 +321,12 @@ export default function UserManagerPage() {
         }
       } else {
         setUsers([]);
+        setToastMessage(`Không thể tải danh sách người dùng (HTTP ${res.status}).`);
       }
     } catch (e) {
       console.error('Lỗi kết nối API users:', e);
       setUsers([]);
+      setToastMessage('Lỗi kết nối máy chủ khi tải danh sách người dùng.');
     }
   }, []);
 

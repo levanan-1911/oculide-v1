@@ -531,6 +531,21 @@ function InstructorMonitoringContent() {
               if (typeof msg.proctoringConfig.requireCamera === 'boolean') {
                 setRequireCamera(msg.proctoringConfig.requireCamera);
               }
+            } else if (msg.type === 'student_submitted' && msg.student_id) {
+              const uid = Number(msg.student_id);
+              setRealStudents((prev) =>
+                prev
+                  ? prev.map((s) =>
+                      s.userId === uid
+                        ? { ...s, status: 'submitted', statusText: 'Đã nộp bài' }
+                        : s
+                    )
+                  : prev
+              );
+              setUnlockNotice(`${msg.full_name || `Sinh viên #${uid}`} đã nộp bài thi.`);
+              setTimeout(() => setUnlockNotice(null), 4000);
+            } else if (msg.type === 'scoreboard_update' || msg.type === 'status_update') {
+              setReloadTrigger((n) => n + 1);
             }
           } catch {
             // ignore
@@ -546,9 +561,11 @@ function InstructorMonitoringContent() {
       cancelled = true;
       if (pollTimer !== null) window.clearInterval(pollTimer);
       registerWsSender?.(null);
-      if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) ws.close();
       if (wsRef.current) {
-        if (wsRef.current.readyState === WebSocket.OPEN) wsRef.current.close();
+        if (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING) {
+          wsRef.current.close();
+        }
         wsRef.current = null;
       }
     };

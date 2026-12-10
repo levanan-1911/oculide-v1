@@ -515,7 +515,7 @@ def delete_user(user_id: int) -> bool:
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        # Xóa các liên kết phụ thuộc trước nếu có để tránh lỗi Foreign Key
+        # Xóa hoặc gỡ liên kết các bảng phụ thuộc trước để tránh lỗi Foreign Key
         cursor.execute("DELETE FROM AuthTokens WHERE user_id = ?", (user_id,))
         cursor.execute("DELETE FROM ClassEnrollments WHERE student_id = ? OR enrolled_by = ?", (user_id, user_id))
         cursor.execute("DELETE FROM CodeDrafts WHERE student_id = ?", (user_id,))
@@ -524,6 +524,15 @@ def delete_user(user_id: int) -> bool:
         cursor.execute("DELETE FROM RoomMessages WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
         cursor.execute("DELETE FROM SupportRequests WHERE student_id = ? OR resolved_by = ?", (user_id, user_id))
         cursor.execute("DELETE FROM RoomProctors WHERE instructor_id = ?", (user_id,))
+        cursor.execute(
+            "DELETE FROM GradingResults WHERE submission_id IN (SELECT submission_id FROM Submissions WHERE student_id = ?)",
+            (user_id,),
+        )
+        cursor.execute("DELETE FROM Submissions WHERE student_id = ?", (user_id,))
+        cursor.execute("UPDATE Violations SET reviewed_by = NULL WHERE reviewed_by = ?", (user_id,))
+        cursor.execute("DELETE FROM Violations WHERE student_id = ?", (user_id,))
+        cursor.execute("DELETE FROM ExamSessions WHERE student_id = ?", (user_id,))
+        cursor.execute("UPDATE SystemAuditLogs SET user_id = NULL WHERE user_id = ?", (user_id,))
         cursor.execute("DELETE FROM Users WHERE user_id = ?", (user_id,))
         conn.commit()
         return cursor.rowcount > 0

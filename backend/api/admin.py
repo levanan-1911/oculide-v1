@@ -779,11 +779,32 @@ async def system_health():
         {"label": "Bitrate Cap", "value": f"{sys_settings.max_livekit_bitrate_kbps} kbps"}
     ]
 
-    # 4. Code Sandbox (Docker / Judge)
+    # 4. Code Sandbox (Docker / Judge) — probe thực tế Docker daemon
+    sandbox_status = "degraded"
+    sandbox_latency = 0
+    sandbox_detail = "Chưa kết nối Docker Daemon"
+    try:
+        from services.docker_sandbox_service import sandbox_service
+        sb_start = time.perf_counter()
+        if getattr(sandbox_service, "docker_client", None) is not None:
+            sandbox_service.docker_client.ping()
+            sandbox_latency = max(1, int((time.perf_counter() - sb_start) * 1000))
+            sandbox_status = "healthy"
+            sandbox_detail = "Docker Daemon Sẵn sàng"
+        elif getattr(settings, "ALLOW_UNSAFE_LOCAL_SUBPROCESS", False):
+            sandbox_status = "degraded"
+            sandbox_detail = "Chế độ Fallback Subprocess (Local)"
+        else:
+            sandbox_status = "down"
+            sandbox_detail = "Docker Daemon không khả dụng"
+    except Exception:
+        sandbox_status = "down"
+        sandbox_detail = "Lỗi kết nối Docker Daemon"
+
     sandbox_metrics = [
         {"label": "Worker tối đa", "value": f"{sys_settings.max_sandbox_workers} workers"},
         {"label": "Dung lượng code trần", "value": f"{sys_settings.max_code_file_size_mb} MB"},
-        {"label": "Trạng thái", "value": "Sẵn sàng"}
+        {"label": "Trạng thái", "value": sandbox_detail}
     ]
 
     # 5. Core API Server
@@ -842,17 +863,18 @@ async def system_health():
             "id": "code_sandbox",
             "name": "Máy chủ Chấm Code (Docker Sandbox / Judge)",
             "category": "Execution Engine",
-            "status": "healthy",
-            "latencyMs": 42,
-            "uptimePercent": 99.8,
+            "status": sandbox_status,
+            "latencyMs": sandbox_latency,
+            "uptimePercent": 100.0 if sandbox_status == "healthy" else (95.0 if sandbox_status == "degraded" else 0.0),
             "lastChecked": "Vừa xong",
             "metrics": sandbox_metrics,
             "description": "Môi trường sandbox an toàn thực thi và chấm test case cho C/C++, Java, Python."
         }
     ]
 
+    all_core_healthy = db_status == "healthy" and redis_status == "healthy" and sandbox_status == "healthy"
     return {
-        "overall_status": "healthy" if db_status == "healthy" and redis_status == "healthy" else "degraded",
+        "overall_status": "healthy" if all_core_healthy else ("down" if db_status == "down" else "degraded"),
         "host_metrics": host,
         "services": services
     }
@@ -1398,6 +1420,7 @@ async def list_admin_schedules(
             if end_time and now >= end_time and raw_status in ("dang_dien_ra", "in_progress", "chua_mo", "waiting", "scheduled"):
                 try:
                     cursor.execute("UPDATE Rooms SET status = 'da_dong' WHERE room_id = ?", (r[0],))
+                    conn.commit()
                     mapped_status = "completed"
                     raw_status = "da_dong"
                 except Exception:

@@ -19,6 +19,7 @@ export interface HealthServiceItem {
   id: string;
   name: string;
   category: string;
+  status?: 'healthy' | 'degraded' | 'down' | string;
   description: string;
   metrics: HealthServiceMetric[];
   latencyMs: number;
@@ -30,30 +31,70 @@ interface SystemHealthTabProps {
 }
 
 export default function SystemHealthTab({ services }: SystemHealthTabProps) {
+  const downCount = services.filter((s) => s.status === 'down').length;
+  const degradedCount = services.filter((s) => s.status === 'degraded').length;
+  const isAllHealthy = services.length > 0 && downCount === 0 && degradedCount === 0;
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-md border border-slate-300 bg-white p-4 shadow-xs dark:border-white/10 dark:bg-neutral-900">
         <div className="flex items-center gap-3">
-          <span className="flex h-9 w-9 items-center justify-center rounded-md bg-slate-100 text-slate-700 dark:bg-white/10 dark:text-slate-300 shrink-0">
+          <span
+            className={`flex h-9 w-9 items-center justify-center rounded-md shrink-0 ${
+              downCount > 0
+                ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                : degradedCount > 0
+                ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                : 'bg-slate-100 text-slate-700 dark:bg-white/10 dark:text-slate-300'
+            }`}
+          >
             <CheckCircle2 className="h-5 w-5" />
           </span>
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Hệ thống vận hành ổn định
+              {downCount > 0
+                ? `Phát hiện ${downCount} dịch vụ ngưng hoạt động`
+                : degradedCount > 0
+                ? `Có ${degradedCount} dịch vụ hoạt động hạn chế`
+                : services.length === 0
+                ? 'Chưa tải được trạng thái dịch vụ'
+                : 'Hệ thống vận hành ổn định'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Tất cả {services.length} dịch vụ đang hoạt động bình thường, không ghi nhận sự cố gián đoạn kết nối.
+              {isAllHealthy
+                ? `Tất cả ${services.length} dịch vụ đang hoạt động bình thường, không ghi nhận sự cố gián đoạn kết nối.`
+                : `Tổng số dịch vụ giám sát: ${services.length} • Ngưng hoạt động: ${downCount} • Hạn chế: ${degradedCount}.`}
             </p>
           </div>
         </div>
         <div className="text-xs text-slate-500 dark:text-slate-400 font-medium whitespace-nowrap pl-12 sm:pl-0">
-          Trạng thái: <strong className="font-bold text-slate-800 dark:text-slate-200">Hoạt động bình thường</strong>
+          Trạng thái:{' '}
+          <strong
+            className={`font-bold ${
+              downCount > 0
+                ? 'text-rose-600 dark:text-rose-400'
+                : degradedCount > 0
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-emerald-700 dark:text-emerald-400'
+            }`}
+          >
+            {downCount > 0 ? 'Có sự cố' : degradedCount > 0 ? 'Cảnh báo' : isAllHealthy ? 'Hoạt động bình thường' : 'Đang kiểm tra'}
+          </strong>
         </div>
       </div>
 
-      {/* Lưới danh sách 5 dịch vụ cốt lõi */}
+      {/* Lưới danh sách dịch vụ cốt lõi */}
       <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
-        {services.map((svc) => (
+        {services.map((svc) => {
+          const st = (svc.status || 'healthy').toLowerCase();
+          const statusLabel = st === 'down' ? 'Ngưng hoạt động' : st === 'degraded' ? 'Hạn chế' : 'Hoạt động';
+          const statusColor =
+            st === 'down'
+              ? 'text-rose-600 dark:text-rose-400'
+              : st === 'degraded'
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-emerald-700 dark:text-emerald-400';
+          return (
           <div
             key={svc.id}
             className="flex flex-col justify-between rounded-md border border-slate-300 bg-white p-5 shadow-xs transition hover:shadow-md dark:border-white/10 dark:bg-neutral-900"
@@ -84,8 +125,8 @@ export default function SystemHealthTab({ services }: SystemHealthTabProps) {
                   </div>
                 </div>
 
-                <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                  Hoạt động
+                <span className={`text-xs font-bold ${statusColor}`}>
+                  {statusLabel}
                 </span>
               </div>
 
@@ -117,7 +158,8 @@ export default function SystemHealthTab({ services }: SystemHealthTabProps) {
               </span>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

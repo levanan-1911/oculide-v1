@@ -143,12 +143,18 @@ export default function InstructorDashboardPage() {
     () => violations.filter((violation) => violation.status === 'pending'),
     [violations]
   );
-  const totalPendingViolations = useMemo(
-    () =>
-      sessions.reduce((total, session) => total + (session.pendingViolationsCount || 0), 0) +
-      pendingViolations.length,
-    [sessions, pendingViolations]
-  );
+  const totalPendingViolations = useMemo(() => {
+    const activeRoomCodes = new Set(
+      pendingViolations.map((v) => String(v.roomCode || '').toUpperCase()).filter(Boolean)
+    );
+    const otherRoomsCount = sessions.reduce((total, session) => {
+      if (activeRoomCodes.has(String(session.roomCode || '').toUpperCase())) {
+        return total;
+      }
+      return total + (session.pendingViolationsCount || 0);
+    }, 0);
+    return otherRoomsCount + pendingViolations.length;
+  }, [sessions, pendingViolations]);
   const activeSessions = useMemo(
     () => sessions.filter((session) => session.status === 'active'),
     [sessions]

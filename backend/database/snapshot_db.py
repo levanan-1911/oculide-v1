@@ -100,14 +100,40 @@ def get_latest_snapshot_by_student(session_id: int, student_id: int) -> Optional
         return res
 
 def cleanup_old_snapshots(days: int = 30) -> int:
-    """Dọn dẹp các snapshot cũ hơn số ngày chỉ định để tiết kiệm dung lượng CSDL"""
-    sql = """
-        DELETE FROM Snapshots
-        WHERE captured_at < DATEADD(day, -?, GETDATE())
-    """
+    """Dọn dẹp các snapshot cũ hơn số ngày chỉ định cả trong CSDL lẫn tệp ảnh vật lý trên ổ cứng"""
+    import os
+    urls_to_delete: List[str] = []
     with get_db_cursor(commit=True) as cursor:
-        cursor.execute(sql, (days,))
-        return cursor.rowcount
+        cursor.execute(
+            """
+            SELECT image_url FROM Snapshots
+            WHERE captured_at < DATEADD(day, -?, GETDATE())
+            """,
+            (days,),
+        )
+        urls_to_delete = [str(r[0]) for r in cursor.fetchall() if r and r[0]]
+        cursor.execute(
+            """
+            DELETE FROM Snapshots
+            WHERE captured_at < DATEADD(day, -?, GETDATE())
+            """,
+            (days,),
+        )
+        deleted_count = cursor.rowcount
+
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    uploads_root = os.getenv("UPLOADS_DIR") or os.path.join(backend_dir, "uploads")
+    snapshots_root = os.path.realpath(os.path.join(uploads_root, "snapshots"))
+    for url in urls_to_delete:
+        if url.startswith("/uploads/snapshots/"):
+            fname = os.path.basename(url)
+            target = os.path.realpath(os.path.join(snapshots_root, fname))
+            if target.startswith(snapshots_root + os.sep) and os.path.isfile(target):
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+    return deleted_count
 
 def get_snapshot_by_id(snapshot_id: int) -> Optional[Dict[str, Any]]:
     """Lấy thông tin chi tiết một bản ghi snapshot theo snapshot_id"""

@@ -1,9 +1,13 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Header, BackgroundTasks, Request
+from pydantic import BaseModel
 from typing import Dict, Any, Optional
 from datetime import datetime, timedelta
+import base64
 import ipaddress
 import logging
+import os
 import secrets
+import uuid
 
 from schemas.auth import (
     UserRegisterRequest, LoginRequest, UserResponse, TokenResponse,
@@ -53,13 +57,7 @@ def extract_client_ip(request: Request) -> str:
     và luôn xác thực định dạng IPv4/IPv6 để chống giả mạo IP / Log Injection).
     """
     if _is_trusted_proxy_peer(request):
-        # 1. Header do frontend resolver / reverse proxy truyền (chỉ chấp nhận khi qua peer tin cậy)
-        client_public_ip = request.headers.get("x-client-public-ip")
-        if client_public_ip and client_public_ip.strip():
-            ip = client_public_ip.split(",")[0].strip()
-            if _is_valid_ip_str(ip) and ip.lower() not in ("127.0.0.1", "::1", "0.0.0.0"):
-                return ip
-
+        # Chỉ tin cậy các header chuẩn do reverse proxy / CDN gắn (không tin x-client-public-ip do client tự gửi)
         for hdr in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
             raw = request.headers.get(hdr)
             if raw and _is_valid_ip_str(raw.strip()):
@@ -726,6 +724,75 @@ async def session_heartbeat(
             )
 
     return {"status": "ok", "activeSessionId": session_id}
+
+
+class AvatarUploadRequest(BaseModel):
+    avatar_data: str
+
+
+@router.post("/avatar")
+async def upload_my_avatar(
+    payload: AvatarUploadRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Tải lên ảnh đại diện thật (Base64 JPEG/PNG/WEBP <= 2MB), lưu vào uploads/avatars/ và cập nhật Users.avatar_url."""
+    max_bytes = 2 * 1024 * 1024
+    raw_str = (payload.avatar_data or "").strip()
+    if not raw_str.startswith("data:image/") or "," not in raw_str:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Dữ liệu ảnh đại diện phải là định dạng data URL hợp lệ (JPG/PNG/WEBP).",
+        )
+    b64_part = raw_str.split(",", 1)[1]
+    if not b64_part or len(b64_part) > int(max_bytes * 1.4):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ảnh đại diện phải có dung lượng tối đa 2 MB.",
+        )
+    try:
+        raw = base64.b64decode(b64_part, validate=True)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Dữ liệu Base64 ảnh đại diện không hợp lệ.",
+        )
+    if not raw or len(raw) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ảnh đại diện phải có dung lượng từ 1 byte đến tối đa 2 MB.",
+        )
+
+    ext = None
+    if raw.startswith(b"\xff\xd8\xff"):
+        ext = "jpg"
+    elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = "png"
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        ext = "webp"
+
+    if not ext:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chỉ chấp nhận tệp ảnh hợp lệ định dạng JPG, PNG hoặc WEBP.",
+        )
+
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    uploads_root = os.getenv("UPLOADS_DIR") or os.path.join(backend_dir, "uploads")
+    avatar_dir = os.path.join(uploads_root, "avatars")
+    os.makedirs(avatar_dir, exist_ok=True)
+
+    uid = int(current_user["user_id"])
+    filename = f"avatar_u{uid}_{uuid.uuid4().hex}.{ext}"
+    file_path = os.path.join(avatar_dir, filename)
+    with open(file_path, "wb") as f:
+        f.write(raw)
+
+    avatar_url = f"/uploads/avatars/{filename}"
+    updated = update_user_profile(uid, avatar_url=avatar_url)
+    return {
+        "avatar_url": avatar_url,
+        "user": updated or get_user_by_id(uid),
+    }
 
 
 @router.post("/logout")

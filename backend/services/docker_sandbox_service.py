@@ -275,6 +275,10 @@ class DockerSandboxService:
                 file_name = "solution.cpp"
                 exe_name = "solution.exe" if os.name == "nt" else "solution"
                 cmd = ["g++", "-O3", "-std=c++20", file_name, "-o", exe_name]
+            elif language == "c":
+                file_name = "solution.c"
+                exe_name = "solution.exe" if os.name == "nt" else "solution"
+                cmd = ["gcc", "-O2", "-std=c11", file_name, "-o", exe_name]
             elif language == "java":
                 file_name = "Solution.java"
                 cmd = ["javac", file_name]
@@ -286,8 +290,8 @@ class DockerSandboxService:
             try:
                 safe_env = self._build_safe_subprocess_env()
                 compile_timeout = max(time_limit, 15)
-                # Nếu là C++ hoặc Java, cần biên dịch trước
-                if language in ("cpp", "c++"):
+                # Nếu là C, C++ hoặc Java, cần biên dịch trước
+                if language in ("cpp", "c++", "c"):
                     compile_res = subprocess.run(
                         cmd,
                         cwd=temp_dir,
@@ -298,12 +302,13 @@ class DockerSandboxService:
                     )
                     if compile_res.returncode != 0:
                         elapsed_ms = (time.perf_counter() - start_time) * 1000
+                        lang_label = "C" if language == "c" else "C++"
                         return {
                             "status": "CE",
                             "is_passed": False,
                             "stdout": "",
                             "stderr": compile_res.stderr,
-                            "error": "Lỗi biên dịch C++ (Compilation Error)",
+                            "error": f"Lỗi biên dịch {lang_label} (Compilation Error)",
                             "execution_ms": round(elapsed_ms, 2),
                             "memory_mb": 0.0
                         }

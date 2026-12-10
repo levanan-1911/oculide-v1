@@ -26,13 +26,30 @@ async def send_chat_message(
         verify_room_access(chat_data.room_id, current_user)
         safe_msg_type = chat_data.message_type
 
-    return create_message(
+    created = create_message(
         room_id=chat_data.room_id,
         sender_id=current_user["user_id"],
         recipient_id=chat_data.recipient_id,
         message_content=chat_data.message_content,
         message_type=safe_msg_type
     )
+    try:
+        from websocket.connection_manager import manager
+        await manager.broadcast_json(
+            chat_data.room_id,
+            {
+                "type": "chat_message",
+                "room_id": chat_data.room_id,
+                "sender_id": current_user["user_id"],
+                "sender_name": current_user.get("full_name") or current_user.get("username") or "Giảng viên",
+                "recipient_id": str(chat_data.recipient_id) if chat_data.recipient_id is not None else "all",
+                "message": chat_data.message_content,
+                "message_type": safe_msg_type,
+            },
+        )
+    except Exception:
+        pass
+    return created
 
 @router.get("/room/{room_id}", response_model=List[ChatMessageResponse])
 async def list_room_messages(

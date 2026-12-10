@@ -47,7 +47,14 @@ async def list_room_enrollments(
     if current_user["role"] == "instructor":
         verify_room_access(room_id, current_user)
         
-    return get_enrollments_by_room(room_id)
+    rows = get_enrollments_by_room(room_id)
+    if current_user["role"] == "student":
+        uid = current_user["user_id"]
+        return [
+            {**r, "email": r.get("email") if r.get("student_id") == uid else None}
+            for r in rows
+        ]
+    return rows
 
 @router.delete("/room/{room_id}/student/{student_id}", status_code=status.HTTP_200_OK)
 async def remove_student_enrollment(

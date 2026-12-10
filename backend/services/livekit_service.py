@@ -16,7 +16,9 @@ class LiveKitService:
 
     def _generate_admin_token(self, room_name: Optional[str] = None) -> str:
         if AccessToken is None or VideoGrants is None:
-            return "simulated_livekit_admin_token"
+            if getattr(settings, "DEBUG", False):
+                return "simulated_livekit_admin_token"
+            raise RuntimeError("LiveKit SDK chưa được cài đặt trong môi trường production")
         token = AccessToken(self.api_key, self.api_secret)
         grants = VideoGrants(
             room_create=True,
@@ -51,7 +53,9 @@ class LiveKitService:
                 "max_participants": result.get("max_participants")
             }
         except Exception as e:
-            # Fallback for offline/local simulation
+            if not getattr(settings, "DEBUG", False):
+                raise RuntimeError(f"Không thể khởi tạo LiveKit Room '{room_name}': {e}") from e
+            # Fallback chỉ cho phép ở chế độ DEBUG local
             return {
                 "sid": f"sim_{room_name}",
                 "name": room_name,
@@ -102,7 +106,13 @@ class LiveKitService:
     ) -> str:
         """Tạo Access Token LiveKit tuân thủ nguyên tắc đặc quyền tối thiểu"""
         if AccessToken is None or VideoGrants is None:
-            return f"simulated_token_{participant_identity}"
+            if getattr(settings, "DEBUG", False):
+                return f"simulated_token_{participant_identity}"
+            raise RuntimeError("LiveKit SDK chưa được cài đặt trong môi trường production")
+        if not self.api_key or not self.api_secret:
+            if getattr(settings, "DEBUG", False):
+                return f"simulated_token_{participant_identity}"
+            raise RuntimeError("Thiếu cấu hình LIVEKIT_API_KEY / LIVEKIT_API_SECRET")
         token = AccessToken(self.api_key, self.api_secret)
         token.with_identity(participant_identity)
         if participant_name:

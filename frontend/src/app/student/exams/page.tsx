@@ -76,6 +76,7 @@ function ExamJoinContent() {
   const [lockoutTimer, setLockoutTimer] = useState(0);
   const [captchaChecked, setCaptchaChecked] = useState(false);
   const [ipStatus, setIpStatus] = useState<"verifying" | "valid">("verifying");
+  const [clientIp, setClientIp] = useState<string>("");
 
   const [error, setError] = useState("");
   const [joining, setJoining] = useState(false);
@@ -108,6 +109,16 @@ function ExamJoinContent() {
     }
 
     async function loadInitialData() {
+      fetch("/api/v1/auth/my-ip")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (isMounted && d?.ip) {
+            setClientIp(String(d.ip));
+            setIpStatus("valid");
+          }
+        })
+        .catch(() => {});
+
       try {
         const me = await fetchWithAuth<{
           user_id: number;
@@ -405,7 +416,7 @@ function ExamJoinContent() {
         </div>
         <div className="flex items-center gap-2 font-mono text-[11px] font-semibold bg-white dark:bg-neutral-900 px-3 py-1.5 rounded-md border border-slate-300 dark:border-white/10 shrink-0">
           <Globe size={13} className="text-slate-900 dark:text-[#f0c2cf]" />
-          <span>IP: 172.16.20.105</span>
+          <span>IP: {clientIp || "Đang xác định..."}</span>
         </div>
       </div>
 

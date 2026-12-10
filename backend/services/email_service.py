@@ -55,16 +55,21 @@ class EmailService:
         sender_email = settings.SMTP_FROM_EMAIL or settings.SMTP_USER or "noreply@oculide.edu.vn"
         sender_name = settings.SMTP_FROM_NAME or "Hệ thống Khảo thí Oculide"
 
-        # Nếu chưa cấu hình SMTP (môi trường Local Dev / Test), ghi log mô phỏng
+        # Nếu chưa cấu hình SMTP: chỉ cho phép mock ở chế độ DEBUG (local dev), production phải báo lỗi thật
         if not cls._is_smtp_configured():
-            logger.info(
-                f"\n==================== [EMAIL MOCK DEV MODE] ====================\n"
-                f"Tới: {to_email}\n"
-                f"Tiêu đề: {subject}\n"
-                f"Ghi chú: Chưa cấu hình SMTP_HOST / SMTP_USER trong .env. Nội dung HTML đã được tạo thành công.\n"
-                f"================================================================"
+            if getattr(settings, "DEBUG", False):
+                logger.info(
+                    f"\n==================== [EMAIL MOCK DEV MODE] ====================\n"
+                    f"Tới: {to_email}\n"
+                    f"Tiêu đề: {subject}\n"
+                    f"Ghi chú: Chưa cấu hình SMTP_HOST / SMTP_USER trong .env (DEBUG=True).\n"
+                    f"================================================================"
+                )
+                return True
+            logger.error(
+                f"Không thể gửi email tới {to_email}: SMTP chưa được cấu hình (SMTP_HOST/SMTP_USER/SMTP_PASSWORD) trong môi trường production."
             )
-            return True
+            return False
 
         try:
             msg = MIMEMultipart("alternative")

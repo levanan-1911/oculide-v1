@@ -998,6 +998,8 @@ export default function ExamWorkspacePage() {
     if (!activeRoomId) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
 
     async function initSessionAndWs() {
       try {
@@ -1098,10 +1100,11 @@ export default function ExamWorkspacePage() {
 
         const connectWs = () => {
           if (cancelled) return;
-          const wsUrl = buildRoomWebSocketUrl(activeRoomId, me.user_id, token);
+          const freshToken = getAuthToken() || token;
+          const wsUrl = buildRoomWebSocketUrl(activeRoomId, me.user_id, freshToken);
           ws = new WebSocket(wsUrl);
-          let pingTimer: ReturnType<typeof setInterval> | null = null;
           ws.onopen = () => {
+            if (pingTimer) clearInterval(pingTimer);
             pingTimer = setInterval(() => {
               if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: "ping", timestamp: Date.now() }));
@@ -1109,9 +1112,12 @@ export default function ExamWorkspacePage() {
             }, 25000);
           };
           ws.onclose = () => {
-            if (pingTimer) clearInterval(pingTimer);
+            if (pingTimer) {
+              clearInterval(pingTimer);
+              pingTimer = null;
+            }
             if (!cancelled) {
-              setTimeout(() => {
+              reconnectTimer = setTimeout(() => {
                 if (!cancelled) connectWs();
               }, 3000);
             }
@@ -1192,6 +1198,27 @@ export default function ExamWorkspacePage() {
                   sender: msg.instructor_name || "Giảng viên",
                   time: msg.timestamp || new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
                 });
+                pushInstructorNotice(
+                  msg.notice_type === "urgent" ? "Cảnh báo khẩn từ Giảng viên" : "Thông báo từ Giảng viên",
+                  String(msg.message),
+                  msg.notice_type || "info",
+                  msg.timestamp
+                );
+              }
+            } else if (msg.type === "kick_student") {
+              if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
+                setIsLocked(true);
+                setExamState("completed");
+                showToast(msg.reason || "Phiên thi của bạn đã bị giám thị đình chỉ.");
+              }
+            } else if (msg.type === "submission_result") {
+              if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
+                const earned = msg.earned_points ?? msg.total_points;
+                showToast(
+                  earned !== undefined
+                    ? `Bài nộp đã chấm xong: ${earned} điểm (${msg.status || "graded"}).`
+                    : `Bài nộp đã được hệ thống chấm xong (${msg.status || "graded"}).`
+                );
               }
             } else if (msg.type === "chat_message") {
               // Tin nhắn chung cả lớp hoặc tin nhắn riêng từ giảng viên
@@ -1298,23 +1325,6 @@ export default function ExamWorkspacePage() {
                   });
                 }
               }
-            } else if (msg.type === "announcement") {
-              const targetType = msg.target_type || "all";
-              const isForMe =
-                targetType === "all" ||
-                targetType === "group" ||
-                String(msg.target_user_id || "") === String(me.user_id) ||
-                String(msg.target_id || "") === String(me.user_id) ||
-                ((me as any).identifier_code && String(msg.target_id || "") === String((me as any).identifier_code)) ||
-                ((me as any).username && String(msg.target_id || "") === String((me as any).username));
-              if (isForMe && msg.message) {
-                pushInstructorNotice(
-                  msg.notice_type === "urgent" ? "Cảnh báo khẩn từ Giảng viên" : "Thông báo từ Giảng viên",
-                  String(msg.message),
-                  msg.notice_type || "info",
-                  msg.timestamp
-                );
-              }
             } else if (msg.type === "proctor_reminder") {
               if ((!msg.student_id || String(msg.student_id) === String(me.user_id)) && msg.message) {
                 pushInstructorNotice(
@@ -1374,10 +1384,12 @@ export default function ExamWorkspacePage() {
       }
     }
 
-    initSessionAndWs();
+        initSessionAndWs();
     return () => {
       cancelled = true;
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pingTimer) clearInterval(pingTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         ws.close();
       }
     };

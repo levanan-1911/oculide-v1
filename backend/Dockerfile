@@ -46,8 +46,8 @@ COPY . /app
 
 # 4. Tạo thư mục lưu trữ tĩnh cho uploads/logs/data và chạy dưới user non-root
 RUN groupadd -r oculide && useradd -r -g oculide -u 1001 oculide && \
-    mkdir -p /app/uploads/snapshots /app/logs /app/data /app/backups && \
-    chown -R oculide:oculide /app
+    mkdir -p /app/uploads/snapshots /app/uploads/avatars /data/uploads/snapshots /data/uploads/avatars /app/logs /app/data /app/backups && \
+    chown -R oculide:oculide /app /data/uploads
 
 USER oculide:oculide
 

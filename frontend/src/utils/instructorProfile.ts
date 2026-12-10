@@ -28,8 +28,9 @@ export function readInstructorProfileIdentity(): InstructorProfileIdentity {
     if (stored) {
       const parsed: unknown = JSON.parse(stored);
       if (parsed && typeof parsed === 'object') {
-        const user = parsed as { name?: unknown; email?: unknown };
-        const name = typeof user.name === 'string' ? user.name.trim() : '';
+        const user = parsed as { full_name?: unknown; name?: unknown; email?: unknown };
+        const fullName = typeof user.full_name === 'string' ? user.full_name.trim() : '';
+        const name = fullName || (typeof user.name === 'string' ? user.name.trim() : '');
         const email = typeof user.email === 'string' ? user.email.trim() : '';
 
         return {

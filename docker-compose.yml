@@ -9,7 +9,7 @@ services:
       TZ: "Asia/Ho_Chi_Minh"
       ACCEPT_EULA: "Y"
       SA_PASSWORD: "${MSSQL_SA_PASSWORD:?MSSQL_SA_PASSWORD is required}"
-      MSSQL_MEMORY_LIMIT_MB: 512
+      MSSQL_MEMORY_LIMIT_MB: "${MSSQL_MEMORY_LIMIT_MB:-2048}"
     ports:
       - "127.0.0.1:1433:1433"
     volumes:
@@ -88,7 +88,7 @@ services:
       LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
       JWT_SECRET_KEY: "${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}"
       ALLOW_UNSAFE_LOCAL_SUBPROCESS: "False"
-      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000,http://localhost:3001,https://oculide.id.vn,https://api.oculide.id.vn}"
       FRONTEND_URL: "${FRONTEND_URL:-https://oculide.id.vn}"
       SMTP_HOST: "${SMTP_HOST:-smtp.gmail.com}"
@@ -186,7 +186,7 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app
-      - yolo_weights:/root/.config/ultralytics
+      - yolo_weights:/home/oculide/.config/ultralytics
       - oculide_uploads:/data/uploads
     networks:
       - exam-network

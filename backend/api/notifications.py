@@ -61,8 +61,9 @@ async def get_user_notifications(
                     created_at,
                     ip_address
                 FROM SystemAuditLogs
-                WHERE log_level IN ('warning', 'error', 'danger', 'critical')
-                   OR action IN ('SECURITY', 'AUTH', 'FIREWALL', 'LOGIN_FAILED', 'ACCOUNT_LOCK')
+                WHERE LOWER(ISNULL(log_level, '')) IN ('warning', 'error', 'danger', 'critical')
+                   OR UPPER(ISNULL(action, '')) IN ('SECURITY', 'AUTH', 'AUTH_REGISTER', 'FIREWALL', 'EMAIL_FIREWALL', 'LOGIN_FAILED', 'ACCOUNT_LOCK')
+                   OR action LIKE N'%Bảo mật%' OR action LIKE N'%Đăng nhập%'
                 ORDER BY created_at DESC
             """)
             for row in cursor.fetchall():
@@ -88,7 +89,8 @@ async def get_user_notifications(
                     message, 
                     created_at
                 FROM SystemAuditLogs
-                WHERE action IN ('BACKUP', 'SYSTEM_SETTINGS', 'MAINTENANCE', 'RESTORE')
+                WHERE UPPER(ISNULL(action, '')) IN ('BACKUP', 'SYSTEM_SETTINGS', 'MAINTENANCE', 'RESTORE', 'ROOM_EXTENDED')
+                   OR action LIKE N'%Hệ thống%' OR action LIKE N'%Sao lưu%' OR action LIKE N'%Cấu hình%' OR action LIKE N'%Bảo trì%'
                 ORDER BY created_at DESC
             """)
             for row in cursor.fetchall():
@@ -112,7 +114,8 @@ async def get_user_notifications(
                     message, 
                     created_at
                 FROM SystemAuditLogs
-                WHERE action IN ('USER_MGMT', 'BATCH_IMPORT', 'CLASS_MGMT')
+                WHERE UPPER(ISNULL(action, '')) IN ('USER_MGMT', 'BATCH_IMPORT', 'CLASS_MGMT')
+                   OR action LIKE N'%Người dùng%' OR action LIKE N'%Lớp học%' OR action LIKE N'%Import%'
                 ORDER BY created_at DESC
             """)
             for row in cursor.fetchall():

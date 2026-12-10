@@ -62,7 +62,7 @@ try:
         SANDBOX_TIME_LIMIT_S: int = 10
         SANDBOX_NANO_CPUS: int = 500000000
         ALLOW_UNSAFE_LOCAL_SUBPROCESS: bool = False
-        TRUSTED_PROXIES: str = "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+        TRUSTED_PROXIES: str = "127.0.0.1,::1,172.16.0.0/12"
 
         # SMTP & Email Settings (Brevo / Sendinblue Relay default)
         SMTP_HOST: str = "smtp-relay.brevo.com"

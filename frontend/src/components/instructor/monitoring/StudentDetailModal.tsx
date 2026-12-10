@@ -86,14 +86,50 @@ export default function StudentDetailModal({
   onPrevStudent,
 }: StudentDetailModalProps) {
   const [snapshotTaken, setSnapshotTaken] = useState(false);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'screen-pip' | 'split' | 'screen-only'>('screen-pip');
   const [activeTab, setActiveTab] = useState<'info' | 'timeline'>('info');
+  const modalContainerRef = React.useRef<HTMLDivElement>(null);
 
   if (!isOpen || !student) return null;
 
   const handleTakeSnapshot = () => {
-    setSnapshotTaken(true);
-    setTimeout(() => setSnapshotTaken(false), 2500);
+    setSnapshotError(null);
+    const videos = modalContainerRef.current?.querySelectorAll('video');
+    let targetVideo: HTMLVideoElement | null = null;
+    if (videos) {
+      for (const v of Array.from(videos)) {
+        if (v.videoWidth > 0 && v.videoHeight > 0) {
+          targetVideo = v;
+          break;
+        }
+      }
+    }
+    if (!targetVideo) {
+      setSnapshotError('Chưa có khung hình video đang phát để chụp bằng chứng.');
+      setTimeout(() => setSnapshotError(null), 3000);
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = targetVideo.videoWidth;
+      canvas.height = targetVideo.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(targetVideo, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = `evidence_${student.id}_${Date.now()}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setSnapshotTaken(true);
+      setTimeout(() => setSnapshotTaken(false), 2500);
+    } catch {
+      setSnapshotError('Không thể chụp khung hình từ luồng video hiện tại.');
+      setTimeout(() => setSnapshotError(null), 3000);
+    }
   };
 
   const hasAlert = student.status === 'warning' || student.status === 'critical';
@@ -101,7 +137,7 @@ export default function StudentDetailModal({
   const showWebcam = sessionType === 'EXAM' || requireCamera;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/80 p-2 sm:p-5 backdrop-blur-xs overflow-y-auto">
+    <div ref={modalContainerRef} className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/80 p-2 sm:p-5 backdrop-blur-xs overflow-y-auto">
       <div className="relative w-full max-w-6xl rounded-md border border-slate-300 bg-neutral-950 text-stone-100 shadow-2xl transition-all my-auto max-h-[96vh] flex flex-col overflow-hidden dark:border-white/10">
         {/* ── 1. HEADER MODAL: ĐỊNH DANH SINH VIÊN & ĐIỀU HƯỚNG ── */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5 shrink-0 bg-neutral-900">
@@ -376,7 +412,7 @@ export default function StudentDetailModal({
                   className="inline-flex items-center gap-1.5 rounded-md bg-stone-800 hover:bg-stone-700 px-3.5 py-2 text-xs font-serif font-bold text-stone-200 transition border border-white/10 cursor-pointer"
                 >
                   <Camera className="h-4 w-4 text-stone-300" />
-                  Chụp ảnh bằng chứng
+                  {snapshotTaken ? 'Đã tải ảnh bằng chứng!' : snapshotError ? snapshotError : 'Chụp ảnh bằng chứng'}
                 </button>
 
                 {onToggleCameraExempt && student.userId && (

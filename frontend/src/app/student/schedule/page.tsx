@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   ArrowRight,
   BookOpen,
@@ -39,11 +40,18 @@ const statusStyles: Record<string, string> = {
   "Đã kết thúc": "bg-stone-100 text-stone-600 border-stone-200 dark:bg-white/5 dark:text-stone-400 dark:border-white/10",
 };
 
-export default function StudentSchedulePage() {
-  const [keyword, setKeyword] = useState("");
+function StudentScheduleContent() {
+  const searchParams = useSearchParams();
+  const initialQuery = searchParams?.get("q") || "";
+  const [keyword, setKeyword] = useState(initialQuery);
   const [status, setStatus] = useState<FilterStatus>("Tất cả");
   const [exams, setExams] = useState<StudentExam[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+
+  useEffect(() => {
+    const q = searchParams?.get("q") || "";
+    if (q) setKeyword(q);
+  }, [searchParams]);
 
   const loadSchedule = useCallback(async () => {
     setLoading(true);
@@ -428,5 +436,13 @@ export default function StudentSchedulePage() {
         Oculide · Hệ thống thi lập trình trực tuyến chuẩn học thuật
       </footer>
     </div>
+  );
+}
+
+export default function StudentSchedulePage() {
+  return (
+    <Suspense fallback={null}>
+      <StudentScheduleContent />
+    </Suspense>
   );
 }

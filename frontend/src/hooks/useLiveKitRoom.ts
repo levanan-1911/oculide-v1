@@ -365,6 +365,10 @@ export function useLiveKitRoom({
 
     return () => {
       isCancelled = true;
+      if (nativeScreenStreamRef.current) {
+        nativeScreenStreamRef.current.getTracks().forEach((t) => t.stop());
+        nativeScreenStreamRef.current = null;
+      }
       if (cleanupRoom) {
         cleanupRoom();
       }

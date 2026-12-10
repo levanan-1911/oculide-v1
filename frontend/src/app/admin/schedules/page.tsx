@@ -441,18 +441,38 @@ export default function ScheduleManagerPage() {
   };
 
 
-  // Handle Send Direct Warning to Student Screen
-  const handleSendStudentWarning = () => {
-    if (!customWarningMessage.trim() || !inspectingStudent) return;
+  // Handle Send Direct Warning to Student Screen (gửi thật qua /api/v1/chat + WebSocket)
+  const handleSendStudentWarning = async () => {
+    if (!customWarningMessage.trim() || !inspectingStudent || !selectedSchedule) return;
+    const roomIdNum = Number(selectedSchedule.room_id || selectedSchedule.id);
+    if (!Number.isFinite(roomIdNum) || roomIdNum <= 0) {
+      setNotification({ type: 'info', message: 'Không xác định được mã phòng thi để gửi nhắc nhở.' });
+      return;
+    }
     setIsSendingWarning(true);
-    setTimeout(() => {
-      setIsSendingWarning(false);
+    try {
+      await fetchWithAuth('/api/v1/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          room_id: roomIdNum,
+          recipient_id: inspectingStudent.user_id || inspectingStudent.student_id || null,
+          message_content: `[Thanh tra] ${customWarningMessage.trim()}`,
+          message_type: 'announcement',
+        }),
+      });
       setCustomWarningMessage('');
       setNotification({
         type: 'info',
-        message: `Đã gửi thông điệp nhắc nhở trực tiếp tới màn hình thí sinh ${inspectingStudent.full_name}.`,
+        message: `Đã gửi thông điệp nhắc nhở trực tiếp tới thí sinh ${inspectingStudent.full_name}.`,
       });
-    }, 600);
+    } catch (err: any) {
+      setNotification({
+        type: 'info',
+        message: err?.message || 'Không thể gửi nhắc nhở tới thí sinh. Vui lòng thử lại.',
+      });
+    } finally {
+      setIsSendingWarning(false);
+    }
   };
 
   // Export to Excel / XML Spreadsheet
@@ -1604,9 +1624,27 @@ export default function ScheduleManagerPage() {
                   <button
                     type="button"
                     onClick={() => {
+                      const lines = [
+                        `BIÊN BẢN THANH TRA CA THI: ${selectedSchedule.title}`,
+                        `Mã phòng: ${selectedSchedule.roomCode || selectedSchedule.id}`,
+                        `Thời gian xuất: ${new Date().toLocaleString('vi-VN')}`,
+                        `------------------------------------------------------------`,
+                        ...(inspectionNotesList.length > 0
+                          ? inspectionNotesList.map((n, idx) => `${idx + 1}. [${n.time}] ${n.text}`)
+                          : ['Chưa có ghi chú thanh tra phát sinh.']),
+                      ];
+                      const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `bien_ban_thanh_tra_${selectedSchedule.roomCode || selectedSchedule.id}.txt`;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      setTimeout(() => URL.revokeObjectURL(url), 1000);
                       setNotification({
                         type: 'success',
-                        message: `Đã xuất biên bản thanh tra ca thi ${selectedSchedule.title} (PDF).`,
+                        message: `Đã tải xuống biên bản thanh tra ca thi ${selectedSchedule.title}.`,
                       });
                     }}
                     className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 dark:border-white/10 dark:bg-white/10 dark:text-slate-200 cursor-pointer"
@@ -1930,12 +1968,22 @@ export default function ScheduleManagerPage() {
                   </span>
                   <div className="grid grid-cols-2 gap-2 text-[11px]">
                     <div className="rounded bg-white/5 p-2">
-                      <span className="text-slate-400 block">Chuyển tab / Cửa sổ:</span>
-                      <strong className="text-slate-300">0 lần (Tuân thủ)</strong>
+                      <span className="text-slate-400 block">Cảnh báo / Vi phạm ghi nhận:</span>
+                      <strong className="text-slate-300">
+                        {Number((inspectingStudent as any).violations_count ?? (inspectingStudent as any).violation_count ?? 0) > 0
+                          ? `${Number((inspectingStudent as any).violations_count ?? (inspectingStudent as any).violation_count)} lần`
+                          : '0 lần (Chưa có cảnh báo)'}
+                      </strong>
                     </div>
                     <div className="rounded bg-white/5 p-2">
-                      <span className="text-slate-400 block">Webcam / Khuôn mặt:</span>
-                      <strong className="text-slate-300">Đầy đủ nhận diện</strong>
+                      <span className="text-slate-400 block">Trạng thái Webcam / Phiên:</span>
+                      <strong className="text-slate-300">
+                        {(inspectingStudent as any).camera_ready === false
+                          ? 'Chưa bật Webcam'
+                          : (inspectingStudent as any).status === 'locked'
+                          ? 'Đang bị khóa phiên'
+                          : 'Đang hoạt động'}
+                      </strong>
                     </div>
                   </div>
                 </div>

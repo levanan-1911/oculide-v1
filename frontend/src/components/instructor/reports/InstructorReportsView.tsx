@@ -329,6 +329,7 @@ export default function InstructorReportsView() {
           severity: string;
           description?: string | null;
           snapshot_url?: string | null;
+          ai_confidence?: number | null;
           detected_at: string;
           review_status: 'pending' | 'confirmed' | 'rejected';
         }> = [];
@@ -465,6 +466,11 @@ export default function InstructorReportsView() {
             .filter((v) => v.student_id === studentId)
             .map((v) => {
               const vLabel = violationLabelMap[v.violation_type] || v.violation_type;
+              const rawConf = v.ai_confidence;
+              const normalizedConf =
+                rawConf != null && Number.isFinite(Number(rawConf))
+                  ? Math.round(Number(rawConf) <= 1 ? Number(rawConf) * 100 : Number(rawConf))
+                  : 0;
               return {
                 id: String(v.violation_id),
                 type: vLabel,
@@ -474,7 +480,7 @@ export default function InstructorReportsView() {
                   : v.severity === 'high'
                   ? 'high'
                   : 'medium') as 'medium' | 'high' | 'critical',
-                confidence: 95,
+                confidence: normalizedConf,
                 description: v.description || `Hệ thống giám sát ghi nhận: ${vLabel}`,
                 snapshot_url: v.snapshot_url || undefined,
                 evidenceSnapshot: {
@@ -509,8 +515,11 @@ export default function InstructorReportsView() {
           const finalScore = Math.max(0, Number((score10 - confirmedPenalty).toFixed(1)));
           const studentKey = row.student_code || `SV-${row.student_id}`;
 
+          const latestSub = allSubmissions.find((s) => s.student_id === row.student_id);
           studentMap.set(row.student_id, {
             id: studentKey,
+            userId: row.student_id,
+            roomId: row.room_id ?? primaryRoom?.room_id,
             name: row.student_name || `Sinh viên #${row.student_id}`,
             studentClass: className,
             examTitle: primaryRoom?.title || `Ca thi ${className}`,
@@ -524,6 +533,14 @@ export default function InstructorReportsView() {
               : `${row.solved_questions ?? 0} câu đạt (${row.total_submissions ?? 0} lần nộp)`,
             isPublished: resolveIsPublished(row.room_id ?? primaryRoom?.room_id, row.student_id, studentKey, primaryRoom?.room_type),
             violations: studentVios,
+            latestSubmission: latestSub
+              ? {
+                  questionTitle: latestSub.question_title || `Câu #${latestSub.question_id}`,
+                  language: latestSub.language,
+                  codeContent: latestSub.code_content,
+                  submittedAt: latestSub.submitted_at,
+                }
+              : null,
           });
         }
 
@@ -533,6 +550,8 @@ export default function InstructorReportsView() {
             const studentVios = mapViolationsForStudent(st.user_id, primaryRoom?.room_code || className);
             studentMap.set(st.user_id, {
               id: st.student_id || st.username || `SV-${st.user_id}`,
+              userId: st.user_id,
+              roomId: primaryRoom?.room_id,
               name: st.full_name || st.username,
               studentClass: className,
               examTitle: primaryRoom?.title || `Ca thi ${className}`,
@@ -542,6 +561,7 @@ export default function InstructorReportsView() {
               passedCases: '0 câu đạt (0 lần nộp)',
               isPublished: false,
               violations: studentVios,
+              latestSubmission: null,
             });
           }
         }
@@ -749,13 +769,32 @@ export default function InstructorReportsView() {
   }, [records, searchQuery, statusFilter]);
 
   // Xử lý thẩm định vi phạm AI (Duyệt từng sự cố)
-  const handleResolveViolation = (
+  const handleResolveViolation = async (
     studentId: string,
     violationId: string,
     action: 'confirm' | 'reject',
     penalty: number,
     note: string
   ) => {
+    // Đồng bộ lên Backend CSDL trước khi chốt UI
+    if (/^\d+$/.test(violationId)) {
+      try {
+        await fetchWithAuth(`/api/v1/violations/${violationId}/review`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            review_status: action === 'confirm' ? 'confirmed' : 'rejected',
+          }),
+        });
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? `Không thể lưu quyết định thẩm định: ${err.message}`
+            : 'Không thể lưu quyết định thẩm định lên máy chủ.'
+        );
+        return;
+      }
+    }
+
     setRecords((prev) =>
       prev.map((rec) => {
         if (rec.id !== studentId) return rec;
@@ -776,84 +815,80 @@ export default function InstructorReportsView() {
           return v;
         });
 
-        const totalPenalty = updatedViolations
-          .filter((v) => v.status === 'confirmed')
-          .reduce((sum, v) => sum + (v.penaltyApplied || 0), 0);
-
-        const newFinalScore = Math.max(0, rec.testScore - totalPenalty);
-
         return {
           ...rec,
-          finalScore: Number(newFinalScore.toFixed(1)),
           violations: updatedViolations,
         };
       })
     );
 
-    // Đồng bộ lên Backend CSDL
-    if (/^\d+$/.test(violationId)) {
-      fetchWithAuth(`/api/v1/violations/${violationId}/review`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          review_status: action === 'confirm' ? 'confirmed' : 'rejected',
-        }),
-      }).catch(() => {});
-    }
-
     showToast(
       action === 'confirm'
-        ? `Đã xác nhận phạt cho sinh viên ${studentId} (Trừ ${penalty}đ)`
-        : `Đã bác bỏ cảnh báo AI cho sinh viên ${studentId} (Giữ nguyên điểm)`
+        ? `Đã xác nhận biên bản vi phạm cho sinh viên ${studentId}`
+        : `Đã bác bỏ cảnh báo AI cho sinh viên ${studentId}`
     );
   };
 
   // Thẩm định hàng loạt cho 1 sinh viên
-  const handleBatchResolveAll = (
+  const handleBatchResolveAll = async (
     studentId: string,
     action: 'confirm' | 'reject',
-    totalPenalty: number,
+    _totalPenalty: number,
     note: string
   ) => {
     const targetRec = records.find((r) => r.id === studentId);
+    const pendingNumericIds = targetRec
+      ? targetRec.violations.filter((v) => v.status === 'pending' && /^\d+$/.test(v.id)).map((v) => v.id)
+      : [];
+
+    if (pendingNumericIds.length > 0) {
+      const results = await Promise.allSettled(
+        pendingNumericIds.map((vid) =>
+          fetchWithAuth(`/api/v1/violations/${vid}/review`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              review_status: action === 'confirm' ? 'confirmed' : 'rejected',
+            }),
+          })
+        )
+      );
+      const failedCount = results.filter((r) => r.status === 'rejected').length;
+      if (failedCount === pendingNumericIds.length) {
+        showToast('Không thể lưu quyết định thẩm định hàng loạt lên máy chủ.');
+        return;
+      }
+    }
+
     setRecords((prev) =>
       prev.map((rec) => {
         if (rec.id !== studentId) return rec;
 
         const updatedViolations = rec.violations.map((v) => ({
           ...v,
-          status: action === 'confirm' ? ('confirmed' as const) : ('rejected' as const),
-          penaltyApplied: action === 'confirm' ? totalPenalty / (rec.violations.length || 1) : 0,
-          resolutionNote: note,
-          reviewedAt: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+          status:
+            v.status === 'pending'
+              ? action === 'confirm'
+                ? ('confirmed' as const)
+                : ('rejected' as const)
+              : v.status,
+          resolutionNote: v.status === 'pending' ? note : v.resolutionNote,
+          reviewedAt:
+            v.status === 'pending'
+              ? new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
+              : v.reviewedAt,
         }));
-
-        const newFinalScore = Math.max(0, rec.testScore - (action === 'confirm' ? totalPenalty : 0));
 
         return {
           ...rec,
-          finalScore: Number(newFinalScore.toFixed(1)),
           violations: updatedViolations,
         };
       })
     );
 
-    if (targetRec) {
-      for (const v of targetRec.violations) {
-        if (v.status === 'pending' && /^\d+$/.test(v.id)) {
-          fetchWithAuth(`/api/v1/violations/${v.id}/review`, {
-            method: 'PATCH',
-            body: JSON.stringify({
-              review_status: action === 'confirm' ? 'confirmed' : 'rejected',
-            }),
-          }).catch(() => {});
-        }
-      }
-    }
-
     showToast(
       action === 'confirm'
-        ? `Đã xác nhận phạt tất cả vi phạm của sinh viên ${studentId}`
-        : `Đã bác bỏ tất cả cảnh báo AI của sinh viên ${studentId}`
+        ? `Đã xác nhận tất cả vi phạm chờ duyệt của sinh viên ${studentId}`
+        : `Đã bác bỏ tất cả cảnh báo chờ duyệt của sinh viên ${studentId}`
     );
   };
 

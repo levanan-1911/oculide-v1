@@ -202,6 +202,23 @@ const lockoutSecondsRemaining = isInstructorPasswordLocked
     classesList: [],
   });
 
+  // Thống kê hoạt động thực tế của Sinh viên từ CSDL
+  const [studentActivity, setStudentActivity] = useState<{
+    loading: boolean;
+    completedCount: number;
+    avgScore: number | null;
+    trustScore: number;
+    confirmedViolations: number;
+    upcomingCount: number;
+  }>({
+    loading: true,
+    completedCount: 0,
+    avgScore: null,
+    trustScore: 100,
+    confirmedViolations: 0,
+    upcomingCount: 0,
+  });
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Đọc thông tin từ Backend API /api/v1/auth/me (fallback localStorage)
@@ -263,6 +280,70 @@ const lockoutSecondsRemaining = isInstructorPasswordLocked
         }
       } catch {
         // Fallback giữ nguyên dữ liệu localStorage
+      }
+
+      if (role === 'student') {
+        try {
+          const [myExamsRes, mySubsRes, myViosRes] = await Promise.all([
+            fetchWithAuth<any[]>('/api/v1/rooms/my-exams').catch(() => []),
+            fetchWithAuth<any[]>('/api/v1/submissions/my').catch(() => []),
+            fetchWithAuth<any[]>('/api/v1/violations/my').catch(() => []),
+          ]);
+          if (isCancelled) return;
+
+          const examsArr = Array.isArray(myExamsRes) ? myExamsRes : [];
+          const subsArr = Array.isArray(mySubsRes) ? mySubsRes : [];
+          const viosArr = Array.isArray(myViosRes) ? myViosRes : [];
+
+          const completedCount = examsArr.filter((r) => {
+            const st = String(r.status || '').toLowerCase();
+            return (
+              Boolean(r.already_submitted) ||
+              ['da_dong', 'ended', 'completed', 'closed', 'da_ket_thuc'].includes(st)
+            );
+          }).length;
+
+          const upcomingCount = examsArr.filter((r) => {
+            const st = String(r.status || '').toLowerCase();
+            return (
+              !r.already_submitted &&
+              ['chua_mo', 'scheduled', 'waiting', 'dang_dien_ra', 'in_progress'].includes(st)
+            );
+          }).length;
+
+          const scoredSubs = subsArr.filter(
+            (s) => s.total_points != null && s.max_points != null && Number(s.max_points) > 0
+          );
+          const avgScore =
+            scoredSubs.length > 0
+              ? Number(
+                  (
+                    scoredSubs.reduce(
+                      (acc, s) => acc + (Number(s.total_points) / Number(s.max_points)) * 10,
+                      0
+                    ) / scoredSubs.length
+                  ).toFixed(1)
+                )
+              : null;
+
+          const confirmedViolations = viosArr.filter(
+            (v) => String(v.review_status || '').toLowerCase() === 'confirmed'
+          ).length;
+          const trustScore = Math.max(0, 100 - confirmedViolations * 10);
+
+          setStudentActivity({
+            loading: false,
+            completedCount,
+            avgScore,
+            trustScore,
+            confirmedViolations,
+            upcomingCount,
+          });
+        } catch {
+          if (!isCancelled) {
+            setStudentActivity((prev) => ({ ...prev, loading: false }));
+          }
+        }
       }
 
       if (role === 'instructor') {
@@ -1286,23 +1367,47 @@ const lockoutSecondsRemaining = isInstructorPasswordLocked
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-md border border-slate-300 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
                 <span className="font-mono text-xs uppercase text-slate-500 dark:text-slate-400">Bài thi đã hoàn thành</span>
-                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">8 bài</p>
-                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-500">Học kỳ 1 (2026–2027)</p>
+                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                  {studentActivity.loading ? '—' : `${studentActivity.completedCount} bài`}
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-500">Tổng hợp từ lịch sử thi</p>
               </div>
               <div className="rounded-md border border-slate-300 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
                 <span className="font-mono text-xs uppercase text-slate-500 dark:text-slate-400">Điểm trung bình Lab</span>
-                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">8.6 / 10</p>
-                <p className="mt-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">Xếp loại: Giỏi</p>
+                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                  {studentActivity.loading
+                    ? '—'
+                    : studentActivity.avgScore !== null
+                    ? `${studentActivity.avgScore} / 10`
+                    : 'Chưa có điểm'}
+                </p>
+                <p className="mt-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                  {studentActivity.avgScore === null
+                    ? 'Chưa có bài được công bố điểm'
+                    : studentActivity.avgScore >= 8
+                    ? 'Xếp loại: Giỏi'
+                    : studentActivity.avgScore >= 6.5
+                    ? 'Xếp loại: Khá'
+                    : 'Xếp loại: Đạt'}
+                </p>
               </div>
               <div className="rounded-md border border-slate-300 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
                 <span className="font-mono text-xs uppercase text-slate-500 dark:text-slate-400">Điểm tín nhiệm AI</span>
-                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">98 / 100</p>
-                <p className="mt-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">Không vi phạm</p>
+                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                  {studentActivity.loading ? '—' : `${studentActivity.trustScore} / 100`}
+                </p>
+                <p className="mt-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                  {studentActivity.confirmedViolations === 0
+                    ? 'Không có vi phạm xác nhận'
+                    : `${studentActivity.confirmedViolations} vi phạm đã xác nhận`}
+                </p>
               </div>
               <div className="rounded-md border border-slate-300 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
                 <span className="font-mono text-xs uppercase text-slate-500 dark:text-slate-400">Lịch thi sắp tới</span>
-                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">2 ca</p>
-                <p className="mt-0.5 text-[11px] font-semibold text-slate-900 dark:text-slate-500">Tuần này</p>
+                <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                  {studentActivity.loading ? '—' : `${studentActivity.upcomingCount} ca`}
+                </p>
+                <p className="mt-0.5 text-[11px] font-semibold text-slate-900 dark:text-slate-500">Đang mở &amp; sắp diễn ra</p>
               </div>
             </div>
           )}

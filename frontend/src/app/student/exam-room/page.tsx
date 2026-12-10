@@ -987,7 +987,8 @@ export default function ExamWorkspacePage() {
   // Tự động lưu nháp bài làm qua custom hook
   useAutoSaveDraft({
     roomId: activeRoomId,
-    questionId: currentProblem?.id,
+    sessionId: activeSessionId,
+    questionId: currentProblem?.question_id ?? currentProblem?.id,
     code: currentProblem ? codes[currentProblem.id] || "" : "",
     language: selectedLanguage,
     enabled: isExamActive,
@@ -1137,6 +1138,22 @@ export default function ExamWorkspacePage() {
                 }
                 showToast("ĐÃ MỞ KHÓA: Giảng viên đã phê duyệt mở khóa từ xa!");
               }
+            } else if (msg.type === "room_extended" || msg.type === "ROOM_EXTENDED") {
+              const addedMinutes = Number(msg.minutes || 0);
+              if (addedMinutes > 0) {
+                setTimeLeft((prev) => prev + addedMinutes * 60);
+              }
+              if (msg.notify !== false) {
+                const reasonText = msg.reason ? ` Lý do: ${msg.reason}` : "";
+                setIncomingAnnouncement({
+                  id: Date.now(),
+                  message: `Giảng viên đã gia hạn thêm ${addedMinutes} phút làm bài.${reasonText}`,
+                  noticeType: "time",
+                  sender: msg.extended_by || "Giảng viên",
+                  time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
+                });
+              }
+              showToast(`Đã được gia hạn thêm +${addedMinutes} phút làm bài!`);
             } else if (
               msg.type === "ROOM_ENDED" ||
               msg.type === "room_ended" ||
@@ -2000,14 +2017,16 @@ export default function ExamWorkspacePage() {
               }),
             });
           } catch (subErr) {
-            console.warn(`Lỗi khi nộp bài cho câu hỏi #${qId}:`, subErr);
+            throw new Error(
+              `Không thể lưu bài nộp cho câu "${prob.title || `#${qId}`}". Vui lòng kiểm tra mạng và thử nộp lại.`
+            );
           }
         }
 
-        // Đánh dấu chính thức nộp bài trên Backend và kết thúc phiên thi
+        // Đánh dấu chính thức nộp bài trên Backend và kết thúc phiên thi (không nuốt lỗi mạng/server)
         await fetchWithAuth(`/api/v1/rooms/${activeRoomId}/submit-exam`, {
           method: "POST",
-        }).catch(() => {});
+        });
 
         // Lưu cờ vào localStorage để ngăn vào lại phòng thi kể cả khi bấm back hoặc tải lại trang
         // Giữ lại exam_paste_ & exam_tab_switch_ để màn hình Hoàn thành luôn hiển thị đúng số liệu kể cả khi F5

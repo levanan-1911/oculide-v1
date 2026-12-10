@@ -196,8 +196,20 @@ async def unlock_student_exam(
     student_id: int,
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
-    """Giảng viên mở khóa bài thi cho sinh viên từ xa qua WebSocket"""
+    """Giảng viên mở khóa bài thi cho sinh viên (cập nhật CSDL và gửi lệnh qua WebSocket)"""
     verify_room_access(room_id, current_user)
+    from core.database import get_db_cursor
+    with get_db_cursor(commit=True) as cursor:
+        cursor.execute(
+            """
+            UPDATE ExamSessions
+            SET status = 'active'
+            WHERE room_id = ? AND student_id = ?
+              AND status IN ('locked', 'bi_khoa', 'suspended', 'tam_khoa')
+            """,
+            (room_id, student_id),
+        )
+
     import json
     from websocket.connection_manager import manager
     await manager.send_personal_message(

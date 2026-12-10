@@ -58,6 +58,7 @@ export class ProctoringClient {
   private lastCodeSampleTimestamp: number = Date.now();
   private lastBurstAlertTimestamp: number = 0;
   private currentIntervalMs: number = 2000; // Chu kỳ 2 giây giúp ghi nhận vi phạm nhanh hơn
+  private isCameraRequired: boolean = true;
 
   constructor(sessionId: number, apiUrl: string, authToken: string) {
     this.sessionId = sessionId;
@@ -71,6 +72,7 @@ export class ProctoringClient {
   public setCameraActive(active: boolean, isCameraRequired: boolean = true) {
     const wasActive = this.isCameraActive;
     this.isCameraActive = active;
+    this.isCameraRequired = isCameraRequired;
     if (wasActive && !active && isCameraRequired) {
       // Chỉ khi giảng viên yêu cầu camera mà thí sinh tắt camera, mới gửi sự kiện camera_off về server
       this.sendCameraOffEvent();
@@ -149,8 +151,8 @@ export class ProctoringClient {
     ) {
       this.lastBurstAlertTimestamp = now;
       const token =
-        this.authToken ||
-        (typeof window !== "undefined" ? localStorage.getItem("oculide_token") || "" : "");
+        (typeof window !== "undefined" ? localStorage.getItem("oculide_token") || "" : "") ||
+        this.authToken;
       fetch(`${this.apiUrl}/api/v1/submissions/ide-telemetry`, {
         method: "POST",
         headers: {
@@ -215,7 +217,9 @@ export class ProctoringClient {
   private async captureAndSendPeriodic() {
     if (!this.isRunning) return;
     if (!this.isCameraActive) {
-      this.sendCameraOffEvent();
+      if (this.isCameraRequired) {
+        this.sendCameraOffEvent();
+      }
       return;
     }
     if (!this.videoElement) return;
@@ -247,7 +251,9 @@ export class ProctoringClient {
 
   private async postAnalyze(payload: SnapshotPayload): Promise<any> {
     try {
-      const token = this.authToken || (typeof window !== "undefined" ? localStorage.getItem("oculide_token") || "" : "");
+      const token =
+        (typeof window !== "undefined" ? localStorage.getItem("oculide_token") || "" : "") ||
+        this.authToken;
       const response = await fetch(`${this.apiUrl}/api/v1/violations/analyze`, {
         method: "POST",
         headers: {

@@ -22,11 +22,11 @@ export function useRoomSessionSync({ roomId, enabled, onRoomClosed }: UseRoomSes
       activeController?.abort();
       activeController = new AbortController();
       try {
-        const res = await fetchWithAuth<any>(`/api/v1/rooms/${roomId}/status`, {
+        const res = await fetchWithAuth<any>(`/api/v1/rooms/${roomId}/student-status`, {
           signal: activeController.signal,
         });
         if (cancelled) return;
-        const st = String(res?.status || '').toLowerCase();
+        const st = String(res?.room_status || res?.status || '').toLowerCase();
         if (['da_dong', 'ended', 'completed', 'closed', 'da_ket_thuc'].includes(st) || res?.is_active === false) {
           clearInterval(interval);
           onRoomClosed();

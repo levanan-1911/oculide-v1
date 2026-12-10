@@ -106,8 +106,11 @@ async def get_question_details(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
         verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
         q["test_cases"] = [tc for tc in q.get("test_cases", []) if not tc.get("is_hidden")]
-    elif current_user["role"] == "instructor" and room_id:
-        verify_room_access(int(room_id), current_user)
+    elif current_user["role"] == "instructor":
+        if room_id:
+            verify_room_access(int(room_id), current_user)
+        else:
+            _verify_question_owner(q, current_user)
     return q
 
 @router.put("/{question_id}", response_model=QuestionResponse)

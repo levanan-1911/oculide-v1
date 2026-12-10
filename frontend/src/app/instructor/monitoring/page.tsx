@@ -1932,7 +1932,28 @@ function InstructorMonitoringContent() {
           handleOpenIndividualNotice(studentId, studentName);
         }}
         onRecordViolation={(studentId) => {
-          reviewViolation(studentId, 'record');
+          const pendingViolation = violations.find(
+            (v) =>
+              v.status === 'pending' &&
+              /^\d+$/.test(v.id) &&
+              (v.studentId === studentId ||
+                (focusedStudent?.userId && v.studentId === String(focusedStudent.userId)))
+          );
+          if (pendingViolation) {
+            reviewViolation(pendingViolation.id, 'record');
+          } else {
+            const anyNumericViolation = violations.find(
+              (v) =>
+                /^\d+$/.test(v.id) &&
+                (v.studentId === studentId ||
+                  (focusedStudent?.userId && v.studentId === String(focusedStudent.userId)))
+            );
+            if (anyNumericViolation) {
+              reviewViolation(anyNumericViolation.id, 'record');
+            } else {
+              handleOpenIndividualNotice(studentId, focusedStudent?.name || studentId);
+            }
+          }
         }}
         onToggleCameraExempt={(stu, exempt) => {
           if (stu.userId) {
@@ -1991,7 +2012,7 @@ function InstructorMonitoringContent() {
         roomCode={session.roomCode}
         currentRemainingMinutes={session.remainingMinutes}
         onConfirm={(minutes, reason, notify) => {
-          extendSession(minutes, reason, notify);
+          void extendSession(minutes, reason, notify, realRoomId ?? undefined);
         }}
       />
 

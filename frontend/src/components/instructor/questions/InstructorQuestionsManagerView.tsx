@@ -594,9 +594,10 @@ function handleUpdateTestCaseField(
     };
 
     try {
+      const baseEndpoint = isAdminView ? '/api/v1/admin/templates' : '/api/v1/templates';
       const endpoint = isCreatingNew
-        ? '/api/v1/templates'
-        : `/api/v1/templates/${encodeURIComponent(editingTemplate.id)}`;
+        ? baseEndpoint
+        : `${baseEndpoint}/${encodeURIComponent(editingTemplate.id)}`;
       const savedTpl = await fetchWithAuth<QuestionTemplate>(endpoint, {
         method: isCreatingNew ? 'POST' : 'PUT',
         body: JSON.stringify(payload),

@@ -2010,7 +2010,7 @@ async def admin_get_templates(
 @router.post("/templates", status_code=status.HTTP_201_CREATED)
 async def admin_create_template(
     payload: Dict[str, Any] = Body(...),
-    current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
+    current_user: Dict[str, Any] = Depends(admin_required)
 ):
     """Admin / Ban Đào Tạo tạo đề thi chính thức (Đề cuối kỳ Final Exam, Giữa kỳ, Lab)"""
     from database.template_db import create_template_full
@@ -2020,6 +2020,25 @@ async def admin_create_template(
     return create_template_full(
         instructor_id=current_user.get("user_id", 1),
         data=payload
+    )
+
+
+@router.put("/templates/{template_identifier}")
+async def admin_update_template(
+    template_identifier: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(admin_required),
+):
+    """Admin / Ban Đào Tạo cập nhật bộ đề thi chính thức (cuối kỳ)"""
+    from database.template_db import get_template_detail, update_template_full
+
+    existing = get_template_detail(template_identifier)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bộ đề mẫu")
+    return update_template_full(
+        identifier=template_identifier,
+        instructor_id=current_user.get("user_id", 1),
+        data=payload,
     )
 
 

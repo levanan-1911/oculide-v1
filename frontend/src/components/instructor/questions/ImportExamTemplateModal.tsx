@@ -78,7 +78,8 @@ export default function ImportExamTemplateModal({
     setSubmitError(null);
     try {
       const tpl = parseResult.template;
-      await fetchWithAuth('/api/v1/templates', {
+      const endpoint = isAdminView ? '/api/v1/admin/templates' : '/api/v1/templates';
+      await fetchWithAuth(endpoint, {
         method: 'POST',
         body: JSON.stringify({
           code: tpl.code || undefined,

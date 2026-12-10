@@ -365,8 +365,6 @@ def get_violations_by_class(class_id: int, review_status: Optional[str] = None) 
     finally:
         cursor.close()
         conn.close()
-        cursor.close()
-        conn.close()
 
 def update_violation_review(violation_id: int, reviewed_by: int, review_status: str = "confirmed") -> Optional[Dict]:
     conn = get_db_connection()

@@ -223,13 +223,13 @@ def verify_instructor_student_access(student_id: int, current_user: Dict[str, An
             """
             SELECT TOP 1 1
             FROM Classes c
-            JOIN Enrollments e ON c.class_id = e.class_id
+            JOIN ClassEnrollments e ON c.class_id = e.class_id
             WHERE c.instructor_id = ? AND e.student_id = ?
             UNION ALL
             SELECT TOP 1 1
             FROM Rooms r
             JOIN ExamSessions s ON r.room_id = s.room_id
-            WHERE (r.instructor_id = ? OR EXISTS (
+            WHERE (r.creator_id = ? OR EXISTS (
                 SELECT 1 FROM RoomProctors rp WHERE rp.room_id = r.room_id AND rp.instructor_id = ?
             )) AND s.student_id = ?
             """,

@@ -3,6 +3,7 @@ import { fetchWithAuth } from '@/services/apiClient';
 
 interface UseAutoSaveDraftOptions {
   roomId: number | null;
+  sessionId: number | null;
   questionId: number | string | null | undefined;
   code: string;
   language: string;
@@ -14,25 +15,30 @@ interface UseAutoSaveDraftOptions {
  */
 export function useAutoSaveDraft({
   roomId,
+  sessionId,
   questionId,
   code,
   language,
   enabled,
 }: UseAutoSaveDraftOptions) {
   useEffect(() => {
+    const numericQuestionId = Number(questionId);
     if (!enabled || !roomId || !questionId || !code) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       try {
         localStorage.setItem(`exam_draft_${roomId}_${questionId}`, code);
       } catch {}
+      if (!sessionId || !Number.isFinite(numericQuestionId) || numericQuestionId <= 0) {
+        return;
+      }
       fetchWithAuth('/api/v1/drafts', {
         method: 'POST',
         signal: controller.signal,
         body: JSON.stringify({
-          room_id: roomId,
-          question_id: Number(questionId),
-          code_content: code,
+          session_id: sessionId,
+          question_id: numericQuestionId,
+          draft_code: code,
           language,
         }),
       }).catch(() => {});
@@ -42,5 +48,5 @@ export function useAutoSaveDraft({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [roomId, questionId, code, language, enabled]);
+  }, [roomId, sessionId, questionId, code, language, enabled]);
 }

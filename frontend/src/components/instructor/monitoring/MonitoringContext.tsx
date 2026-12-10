@@ -48,7 +48,7 @@ interface MonitoringContextType {
   violations: ViolationAlert[];
   announcements: SentAnnouncement[];
   activeToast: ViolationAlert | null;
-  extendSession: (minutes: number, reason?: string, notify?: boolean) => void;
+  extendSession: (minutes: number, reason?: string, notify?: boolean, roomIdOverride?: number | string) => Promise<void> | void;
   sendAnnouncement: (
     targetType: 'all' | 'group' | 'individual',
     targetLabel: string,
@@ -245,35 +245,57 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
     return () => clearInterval(timer);
   }, []);
 
-  // Gia hạn thời gian phòng tùy chỉnh
+  // Gia hạn thời gian phòng tùy chỉnh (đồng bộ xuống Backend + phát WS)
   const extendSession = useCallback(
-    (minutes: number, reason?: string, notify: boolean = true) => {
-      setSession((prev) => ({
-        ...prev,
-        remainingMinutes: prev.remainingMinutes + minutes,
-      }));
+    async (minutes: number, reason?: string, notify: boolean = true, roomIdOverride?: number | string) => {
+      const targetRoomId = roomIdOverride ? String(roomIdOverride) : session.id;
+      if (!targetRoomId || !/^\d+$/.test(targetRoomId)) {
+        setToastNotice('Không xác định được phòng thi đang hoạt động để gia hạn.');
+        setTimeout(() => setToastNotice(null), 4000);
+        return;
+      }
 
-      const noticeText = `Đã gia hạn thành công +${minutes} phút cho phòng ${session.roomCode}!`;
-      setToastNotice(noticeText);
-      setTimeout(() => setToastNotice(null), 4000);
+      try {
+        await fetchWithAuth(`/api/v1/rooms/${targetRoomId}/extend`, {
+          method: 'POST',
+          body: JSON.stringify({
+            minutes,
+            reason: reason || undefined,
+            notify,
+          }),
+        });
 
-      if (notify) {
-        const annMsg = reason
-          ? `Giảng viên đã gia hạn thêm ${minutes} phút làm bài. Lý do: ${reason}`
-          : `Giảng viên đã gia hạn thêm ${minutes} phút làm bài cho cả phòng.`;
+        setSession((prev) => ({
+          ...prev,
+          remainingMinutes: prev.remainingMinutes + minutes,
+        }));
 
-        const newAnn: SentAnnouncement = {
-          id: `ANN-${Date.now().toString().slice(-4)}`,
-          targetType: 'all',
-          targetLabel: `Toàn bộ phòng thi (${session.attendedStudents} SV)`,
-          message: annMsg,
-          type: 'time',
-          timestamp: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        };
-        setAnnouncements((prev) => [newAnn, ...prev]);
+        const noticeText = `Đã gia hạn thành công +${minutes} phút cho phòng ${session.roomCode || `#${targetRoomId}`}!`;
+        setToastNotice(noticeText);
+        setTimeout(() => setToastNotice(null), 4000);
+
+        if (notify) {
+          const annMsg = reason
+            ? `Giảng viên đã gia hạn thêm ${minutes} phút làm bài. Lý do: ${reason}`
+            : `Giảng viên đã gia hạn thêm ${minutes} phút làm bài cho cả phòng.`;
+
+          const newAnn: SentAnnouncement = {
+            id: `ANN-${Date.now().toString().slice(-4)}`,
+            targetType: 'all',
+            targetLabel: `Toàn bộ phòng thi (${session.attendedStudents} SV)`,
+            message: annMsg,
+            type: 'time',
+            timestamp: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          };
+          setAnnouncements((prev) => [newAnn, ...prev]);
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Không thể gia hạn phòng thi. Vui lòng thử lại.';
+        setToastNotice(errMsg);
+        setTimeout(() => setToastNotice(null), 4500);
       }
     },
-    [session.roomCode, session.attendedStudents]
+    [session.id, session.roomCode, session.attendedStudents]
   );
 
   const wsSenderRef = useRef<((msg: any) => void) | null>(null);
@@ -346,12 +368,15 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
       );
 
       if (/^\d+$/.test(id)) {
-        const reviewStatus =
-          action === 'record' ? 'confirmed' : action === 'warn' ? 'warned' : 'dismissed';
+        const reviewStatus: 'confirmed' | 'rejected' =
+          action === 'dismiss' ? 'rejected' : 'confirmed';
         fetchWithAuth(`/api/v1/violations/${id}/review`, {
           method: 'PATCH',
           body: JSON.stringify({ review_status: reviewStatus }),
-        }).catch(() => null);
+        }).catch(() => {
+          setToastNotice('Không thể đồng bộ trạng thái xử lý vi phạm lên máy chủ.');
+          setTimeout(() => setToastNotice(null), 3500);
+        });
       }
 
       if (action === 'warn') {

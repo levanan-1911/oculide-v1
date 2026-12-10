@@ -134,7 +134,12 @@ except ImportError:
 
 settings = Settings()
 
-_REQUIRED_SECRETS = ("DATABASE_PASSWORD", "JWT_SECRET_KEY", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")
+_REQUIRED_SECRETS = ["JWT_SECRET_KEY", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"]
+# Chỉ bắt buộc DATABASE_PASSWORD khi dùng SQL Authentication (có DATABASE_USERNAME);
+# LocalDB / Windows Authentication (Trusted_Connection=yes) để trống cả username & password.
+if str(getattr(settings, "DATABASE_USERNAME", "") or "").strip():
+    _REQUIRED_SECRETS.insert(0, "DATABASE_PASSWORD")
+
 _missing = [key for key in _REQUIRED_SECRETS if not str(getattr(settings, key, "") or "").strip()]
 if _missing:
     raise RuntimeError(

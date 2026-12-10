@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { fetchWithAuth } from '@/services/apiClient';
 import {
   X,
   AlertTriangle,
@@ -37,6 +38,8 @@ export interface StudentViolationIncident {
 
 export interface StudentReportRecord {
   id: string;
+  userId?: number;
+  roomId?: number;
   name: string;
   studentClass: string;
   examTitle: string;
@@ -46,6 +49,12 @@ export interface StudentReportRecord {
   passedCases: string;
   isPublished: boolean;
   violations: StudentViolationIncident[];
+  latestSubmission?: {
+    questionTitle?: string;
+    language?: string;
+    codeContent: string;
+    submittedAt?: string;
+  } | null;
 }
 
 interface ReviewViolationModalProps {
@@ -76,9 +85,69 @@ export default function ReviewViolationModal({
 }: ReviewViolationModalProps) {
   const [selectedIncidentIndex, setSelectedIncidentIndex] = useState(0);
   const [decisionAction, setDecisionAction] = useState<'confirm' | 'reject'>('confirm');
-  const [penaltyPoints, setPenaltyPoints] = useState<number>(0);
   const [resolutionNote, setResolutionNote] = useState<string>('');
   const [activeEvidenceTab, setActiveEvidenceTab] = useState<'webcam' | 'screen'>('webcam');
+  const [fetchedCode, setFetchedCode] = useState<{
+    questionTitle?: string;
+    language?: string;
+    codeContent: string;
+    submittedAt?: string;
+  } | null>(null);
+  const [isLoadingCode, setIsLoadingCode] = useState(false);
+
+  // Reset state & nạp mã nguồn thực tế khi mở modal hoặc chuyển thí sinh
+  useEffect(() => {
+    if (!isOpen || !record) return;
+    setSelectedIncidentIndex(0);
+    setDecisionAction('confirm');
+    setResolutionNote('');
+    setActiveEvidenceTab('webcam');
+
+    if (record.latestSubmission) {
+      setFetchedCode(record.latestSubmission);
+      setIsLoadingCode(false);
+      return;
+    }
+
+    if (!record.userId) {
+      setFetchedCode(null);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingCode(true);
+    const qs = record.roomId ? `?room_id=${encodeURIComponent(String(record.roomId))}` : '';
+    fetchWithAuth<Array<{
+      question_title?: string;
+      language?: string;
+      code_content?: string;
+      submitted_at?: string;
+    }>>(`/api/v1/submissions/student/${record.userId}${qs}`)
+      .then((list) => {
+        if (cancelled) return;
+        const latest = Array.isArray(list) && list.length > 0 ? list[0] : null;
+        if (latest?.code_content) {
+          setFetchedCode({
+            questionTitle: latest.question_title,
+            language: latest.language,
+            codeContent: latest.code_content,
+            submittedAt: latest.submitted_at,
+          });
+        } else {
+          setFetchedCode(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedCode(null);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingCode(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, record]);
 
   if (!isOpen || !record) return null;
 
@@ -89,14 +158,13 @@ export default function ReviewViolationModal({
 
   const handleApplyDecision = () => {
     if (!currentIncident || currentIncident.status !== 'pending') return;
-    const penalty = decisionAction === 'confirm' ? penaltyPoints : 0;
     const note =
       resolutionNote.trim() ||
       (decisionAction === 'confirm'
-        ? `Xác nhận vi phạm quy chế thi. Trừ ${penalty} điểm.`
+        ? 'Xác nhận vi phạm quy chế thi và lưu biên bản vào hệ thống.'
         : 'Bác bỏ cảnh báo AI do nhận diện nhầm, chấp nhận giải trình.');
 
-    onResolveViolation(record.id, currentIncident.id, decisionAction, penalty, note);
+    onResolveViolation(record.id, currentIncident.id, decisionAction, 0, note);
     setResolutionNote('');
 
     if (selectedIncidentIndex < incidents.length - 1) {
@@ -111,8 +179,8 @@ export default function ReviewViolationModal({
     onBatchResolveAll(
       record.id,
       'confirm',
-      penaltyPoints,
-      resolutionNote.trim() || `Xác nhận tất cả vi phạm. Trừ ${penaltyPoints} điểm vào kết quả.`
+      0,
+      resolutionNote.trim() || 'Xác nhận tất cả vi phạm chờ duyệt vào biên bản.'
     );
     onClose();
   };
@@ -248,23 +316,14 @@ export default function ReviewViolationModal({
                           />
                         </div>
                       ) : (
-                        <div className="absolute inset-0 bg-slate-900 flex items-center justify-center">
-                          <div className="relative flex flex-col items-center justify-center text-slate-500">
-                            <User className="h-28 w-28 opacity-40 text-slate-400" />
-                            <span className="text-xs font-mono text-slate-400 mt-1">
-                              Khung hình giám sát Webcam HD (1080p)
-                            </span>
-                          </div>
-
-                          {/* Bounding Box trung tính */}
-                          <div className="absolute top-[28%] right-[22%] w-36 h-36 rounded border-2 border-slate-400 bg-slate-800/40 flex flex-col justify-between p-1.5 shadow-md">
-                            <span className="self-start rounded bg-slate-800 px-1 text-[8.5px] font-mono font-bold text-white uppercase tracking-wider">
-                              AI DETECT: {currentIncident.evidenceSnapshot.detectedObject}
-                            </span>
-                            <span className="self-end rounded bg-black/80 px-1 text-[8px] font-mono font-bold text-slate-200">
-                              Conf: {currentIncident.confidence}%
-                            </span>
-                          </div>
+                        <div className="absolute inset-0 bg-slate-900 flex flex-col items-center justify-center p-6 text-center">
+                          <User className="h-14 w-14 opacity-40 text-slate-400 mb-2" />
+                          <p className="text-xs font-semibold text-slate-300">
+                            Không có ảnh chụp Webcam đính kèm cho cảnh báo này
+                          </p>
+                          <p className="text-[11px] text-slate-400 mt-1 max-w-sm">
+                            Cảnh báo được ghi nhận từ sự kiện trình duyệt hoặc tại thời điểm camera không khả dụng.
+                          </p>
                         </div>
                       )}
 
@@ -294,26 +353,37 @@ export default function ReviewViolationModal({
                     </>
                   ) : (
                     <div className="absolute inset-0 bg-slate-900 p-4 font-mono text-xs text-slate-300 flex flex-col justify-between overflow-hidden">
-                      <div className="flex items-center justify-between border-b border-white/10 pb-2 text-slate-400">
-                        <span className="text-slate-200 font-bold">solution.cpp • Oculide Sandbox</span>
-                        <span className="text-slate-300 font-semibold">{record.passedCases}</span>
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2 text-slate-400 gap-2">
+                        <span className="text-slate-200 font-bold truncate">
+                          {fetchedCode?.questionTitle
+                            ? `${fetchedCode.questionTitle} (${fetchedCode.language || 'code'})`
+                            : 'Bài nộp gần nhất trên Oculide'}
+                        </span>
+                        <span className="text-slate-300 font-semibold shrink-0">{record.passedCases}</span>
                       </div>
-                      <pre className="text-[11px] text-slate-300 overflow-x-auto py-2 leading-relaxed opacity-90 select-none">
-{`#include <iostream>
-using namespace std;
-
-// Trạng thái màn hình lúc xảy ra cảnh báo lúc ${currentIncident.timestamp}
-// Sinh viên đang thao tác trên IDE Oculide
-int main() {
-    int n;
-    cin >> n;
-    // Bằng chứng giám sát màn hình ghi nhận thời điểm vi phạm
-    return 0;
-}`}
-                      </pre>
+                      {isLoadingCode ? (
+                        <div className="flex-1 flex items-center justify-center text-slate-400 text-xs">
+                          Đang tải mã nguồn bài nộp của thí sinh...
+                        </div>
+                      ) : fetchedCode?.codeContent ? (
+                        <pre className="flex-1 text-[11px] text-slate-200 overflow-auto py-2 leading-relaxed">
+                          {fetchedCode.codeContent}
+                        </pre>
+                      ) : (
+                        <div className="flex-1 flex flex-col items-center justify-center text-center text-slate-400 text-xs px-4">
+                          <p className="font-semibold text-slate-300">Chưa có bài nộp mã nguồn cho phiên này</p>
+                          <p className="mt-1 text-[11px] text-slate-400">
+                            Thí sinh chưa gửi bài chấm tự động nào trong ca thi hiện tại.
+                          </p>
+                        </div>
+                      )}
                       <div className="border-t border-white/10 pt-1.5 flex items-center justify-between text-[10px] text-slate-400">
-                        <span>Chế độ: Fullscreen Lock (Không chuyển tab)</span>
-                        <span className="text-slate-300 font-semibold font-serif">Ảnh chụp màn hình đối chiếu</span>
+                        <span>
+                          {fetchedCode?.submittedAt
+                            ? `Nộp lúc: ${new Date(fetchedCode.submittedAt).toLocaleString('vi-VN')}`
+                            : `Trạng thái: ${record.submitTime}`}
+                        </span>
+                        <span className="text-slate-300 font-semibold font-serif">Dữ liệu đối chiếu thực tế</span>
                       </div>
                     </div>
                   )}
@@ -400,42 +470,15 @@ int main() {
                         </button>
                       </div>
 
-                      {/* Cấu hình trừ điểm nếu xác nhận vi phạm */}
+                      {/* Thông báo kết quả thẩm định */}
                       {decisionAction === 'confirm' ? (
-                        <div className="mt-4 space-y-2 rounded-md bg-white p-3 border border-slate-200 text-xs dark:bg-slate-900 dark:border-white/10">
-                          <label className="font-serif font-bold text-slate-700 dark:text-slate-300 block">
-                            Chọn mức trừ điểm vi phạm:
-                          </label>
-                          <div className="flex flex-wrap gap-1.5">
-                            {[
-                              { val: 1.0, label: '-1.0đ (Nhẹ)' },
-                              { val: 2.0, label: '-2.0đ (Chuẩn)' },
-                              { val: 5.0, label: '-5.0đ (Nặng)' },
-                            ].map((opt) => (
-                              <button
-                                key={opt.val}
-                                type="button"
-                                onClick={() => setPenaltyPoints(opt.val)}
-                                className={`flex-1 min-w-[95px] whitespace-nowrap rounded px-2 py-1.5 text-[11px] font-mono font-bold transition cursor-pointer border ${
-                                  penaltyPoints === opt.val
-                                    ? 'bg-brand text-white border-brand'
-                                    : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200 dark:bg-white/5 dark:text-slate-400 dark:border-white/10'
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-
-                          <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between pt-1 border-t border-slate-200 dark:border-white/10">
-                            <span>Điểm bài thi dự kiến:</span>
-                            <span className="font-mono font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                              {record.testScore} - {penaltyPoints} ={' '}
-                              <strong className="text-slate-900 dark:text-white text-sm">
-                                {Math.max(0, record.testScore - penaltyPoints).toFixed(1)} / 10
-                              </strong>
-                            </span>
-                          </div>
+                        <div className="mt-4 space-y-1.5 rounded-md bg-white p-3 border border-slate-200 text-xs dark:bg-slate-900 dark:border-white/10">
+                          <p className="font-serif font-bold text-slate-800 dark:text-slate-200">
+                            Xác nhận biên bản vi phạm quy chế
+                          </p>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                            Trạng thái cảnh báo sẽ được lưu vĩnh viễn là <strong className="font-mono">confirmed</strong> trong CSDL để làm căn cứ xét kỷ luật. Điểm bài chấm tự động hiện tại (<strong className="font-mono">{record.testScore} / 10</strong>) được giữ nguyên để giảng viên đối chiếu riêng.
+                          </p>
                         </div>
                       ) : (
                         <div className="mt-4 rounded-md bg-white p-3 border border-slate-200 text-xs space-y-1 dark:bg-slate-900 dark:border-white/10">

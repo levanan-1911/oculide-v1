@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Query, Request, Body
+from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any, Union
 from datetime import datetime, timedelta
 
@@ -14,6 +15,7 @@ from core.permissions import (
     get_current_user,
     instructor_or_admin_required,
     instructor_required,
+    verify_class_access,
     verify_room_access,
     verify_student_room_access,
     sanitize_room_for_role,
@@ -270,6 +272,15 @@ async def create_new_room(
 
     if get_room_by_code(room_data.room_code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Mã phòng (room_code) đã tồn tại")
+
+    if room_data.class_id is not None:
+        verify_class_access(int(room_data.class_id), current_user)
+
+    verified_template_id = (
+        _verify_template_assignable(room_data.template_id, current_user)
+        if room_data.template_id is not None
+        else None
+    )
     
     livekit_room_name = f"room_{room_data.room_code}"
     # Khởi tạo LiveKit Room nếu chế độ thi yêu cầu video
@@ -296,7 +307,7 @@ async def create_new_room(
         passcode=room_data.passcode,
         livekit_room_name=livekit_room_name,
         class_id=room_data.class_id,
-        template_id=room_data.template_id,
+        template_id=verified_template_id,
         proctoring_config=cfg_str,
         status=room_data.status or "chua_mo",
         session_type=room_data.session_type,
@@ -607,6 +618,20 @@ async def update_room_details(
             detail="Phòng học không nhận session_type",
         )
 
+    if current_user.get("role") != "admin":
+        next_room_name = str(dumped.get("room_name") or room.get("room_name") or "").lower()
+        if session_type == "FINAL" or "cuối kỳ" in next_room_name or "kết thúc" in next_room_name:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Giảng viên không có quyền chuyển phòng sang kỳ thi kết thúc học phần (cuối kỳ).",
+            )
+
+    if "class_id" in dumped and dumped["class_id"] is not None:
+        verify_class_access(int(dumped["class_id"]), current_user)
+
+    if "template_id" in dumped and dumped["template_id"] is not None:
+        dumped["template_id"] = _verify_template_assignable(dumped["template_id"], current_user)
+
     # Quy chế khảo thí: Các kỳ thi không cho phép gia hạn thêm thời gian làm bài
     if "duration_minutes" in dumped and room.get("room_type") == "exam":
         new_dur = dumped["duration_minutes"]
@@ -619,6 +644,91 @@ async def update_room_details(
 
     updated = update_room(room_id, **dumped)
     return updated
+
+
+class RoomExtendRequest(BaseModel):
+    minutes: int = Field(..., ge=1, le=120, description="Số phút gia hạn (1 - 120 phút)")
+    reason: Optional[str] = Field(None, max_length=500, description="Lý do gia hạn thời gian")
+    notify: bool = Field(True, description="Gửi thông báo tới thí sinh qua WebSocket")
+
+
+@router.post("/{room_id}/extend")
+async def extend_room_duration(
+    room_id: int,
+    payload: RoomExtendRequest,
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required),
+):
+    """Gia hạn thời gian làm bài trực tiếp, lưu xuống SQL Server và phát WebSocket tới thí sinh."""
+    room = verify_room_access(room_id, current_user)
+    if _is_room_expired(room):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể gia hạn phòng thi đã đóng hoặc đã kết thúc",
+        )
+
+    from core.database import get_db_cursor
+
+    with get_db_cursor(commit=True) as cursor:
+        cursor.execute(
+            """
+            UPDATE Rooms
+            SET duration_minutes = ISNULL(duration_minutes, 0) + ?,
+                end_time = CASE
+                    WHEN end_time IS NOT NULL THEN DATEADD(MINUTE, ?, end_time)
+                    ELSE DATEADD(MINUTE, ISNULL(duration_minutes, 0) + ?, ISNULL(start_time, GETDATE()))
+                END,
+                updated_at = GETDATE()
+            OUTPUT INSERTED.duration_minutes, INSERTED.end_time
+            WHERE room_id = ?
+            """,
+            (payload.minutes, payload.minutes, payload.minutes, room_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+        new_duration = int(row[0] or 0)
+        new_end_time = row[1]
+
+    new_end_time_iso = new_end_time.isoformat() if isinstance(new_end_time, datetime) else (str(new_end_time) if new_end_time else None)
+
+    try:
+        from database.audit_db import log_audit_event
+        log_audit_event(
+            user_id=current_user.get("user_id"),
+            action="ROOM_EXTENDED",
+            resource_type="room",
+            resource_id=str(room_id),
+            details=f"Gia hạn +{payload.minutes} phút cho phòng {room.get('room_code')}. Lý do: {payload.reason or 'Không ghi chú'}",
+        )
+    except Exception:
+        pass
+
+    try:
+        await manager.broadcast_json(
+            room_id,
+            {
+                "type": "room_extended",
+                "room_id": room_id,
+                "room_code": room.get("room_code"),
+                "minutes": payload.minutes,
+                "duration_minutes": new_duration,
+                "end_time": new_end_time_iso,
+                "reason": payload.reason or "",
+                "notify": payload.notify,
+                "extended_by": current_user.get("full_name") or current_user.get("username") or "Giảng viên",
+            },
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "room_id": room_id,
+        "minutes": payload.minutes,
+        "duration_minutes": new_duration,
+        "end_time": new_end_time_iso,
+        "message": f"Đã gia hạn thêm {payload.minutes} phút cho phòng {room.get('room_code')}",
+    }
 
 def _verify_template_assignable(
     template_id: Optional[Union[int, str]],

@@ -29,7 +29,10 @@ function parseJwtPayload(token: string): any | null {
 async function verifyJwtSignatureIfConfigured(token: string): Promise<boolean> {
   const secret = process.env.JWT_SECRET_KEY;
   if (!secret) {
-    // Nếu chưa truyền JWT_SECRET_KEY vào Edge runtime, vẫn chỉ dựa vào payload (Backend API luôn xác minh chữ ký)
+    // Trong production bắt buộc phải cấu hình JWT_SECRET_KEY để xác minh chữ ký tại Edge Middleware
+    if (process.env.NODE_ENV === 'production') {
+      return false;
+    }
     return true;
   }
   try {

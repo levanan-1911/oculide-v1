@@ -43,8 +43,8 @@ export default function StudentTopbar({
     studentId: string;
   }>({
     name: "Sinh viên",
-    email: "student@school.edu.vn",
-    studentId: "SV001",
+    email: "",
+    studentId: "—",
   });
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -92,7 +92,7 @@ export default function StudentTopbar({
         if (stored) {
           const parsed = JSON.parse(stored);
           const name = parsed.full_name || parsed.fullName || parsed.name || parsed.username || "Sinh viên";
-          const email = parsed.email || "student@school.edu.vn";
+          const email = parsed.email || "";
           const studentId =
             parsed.student_id ||
             parsed.identifier_code ||
@@ -101,7 +101,7 @@ export default function StudentTopbar({
             parsed.studentId ||
             parsed.userCode ||
             parsed.username ||
-            "SV001";
+            "—";
           if (isSubscribed) {
             setUserProfile({ name, email, studentId });
             const init = name
@@ -133,14 +133,14 @@ export default function StudentTopbar({
         if (isSubscribed && me) {
           currentUserId = me.user_id;
           const name = me.full_name || me.username || "Sinh viên";
-          const email = me.email || "student@school.edu.vn";
+          const email = me.email || "";
           const studentId =
             me.student_id ||
             me.identifier_code ||
             me.ma_dinh_danh ||
             me.student_code ||
             me.username ||
-            "SV001";
+            "—";
           setUserProfile({ name, email, studentId });
           const init = name
             .split(" ")

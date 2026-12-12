@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import StudentDetailModal, { StudentDetailInfo } from '@/components/instructor/monitoring/StudentDetailModal';
@@ -37,6 +37,10 @@ describe('Instructor Monitoring & Vietnamese Violation Labels', () => {
   beforeEach(() => {
     localStorage.clear();
     vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>).ImageCapture;
   });
 
   it('StudentDetailModal shows empty screen state when student has no screenTrack (no cross-student leakage)', () => {
@@ -145,6 +149,16 @@ describe('Instructor Monitoring & Vietnamese Violation Labels', () => {
               detected_at: new Date().toISOString(),
               review_status: 'rejected',
             },
+            {
+              violation_id: 3,
+              student_id: 101,
+              student_code: '29201155630',
+              student_name: 'rita',
+              violation_type: 'copy_paste',
+              severity: 'low',
+              detected_at: new Date().toISOString(),
+              review_status: 'pending',
+            },
           ]),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -175,6 +189,7 @@ describe('Instructor Monitoring & Vietnamese Violation Labels', () => {
     });
     expect(screen.queryByText('looking_away')).not.toBeInTheDocument();
     expect(screen.queryByText('suspicious_object')).not.toBeInTheDocument();
+    expect(screen.queryByText('Dán mã nguồn (Paste)')).not.toBeInTheDocument();
   });
 
   it('StudentDetailModal renders real timeline events, dynamic environmentLabel, and unlock button when locked', async () => {
@@ -293,6 +308,65 @@ describe('Instructor Monitoring & Vietnamese Violation Labels', () => {
 
     await waitFor(() => {
       expect(screen.getByText('Nguyễn Văn A: Xin thầy mở khóa bài giúp em')).toBeInTheDocument();
+    });
+  });
+
+  it('StudentDetailModal reports empty stream when capturing without live tracks and saves real snapshot when screenTrack is live', async () => {
+    const user = userEvent.setup();
+    const onCapture = vi.fn().mockResolvedValue(true);
+
+    const { rerender } = render(
+      <StudentDetailModal
+        isOpen={true}
+        onClose={vi.fn()}
+        student={sampleStudent}
+        sessionType="LAB"
+        requireCamera={false}
+        onSendNotice={vi.fn()}
+        onRecordViolation={vi.fn()}
+        onCaptureSnapshot={onCapture}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /Chụp ảnh bằng chứng/i }));
+    expect(screen.getByText('Chưa có luồng màn hình/camera trực tiếp để chụp.')).toBeInTheDocument();
+    expect(onCapture).not.toHaveBeenCalled();
+
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn().mockReturnValue({ drawImage: vi.fn() }),
+      toDataURL: vi.fn().mockReturnValue('data:image/jpeg;base64,evidenceFrame'),
+    } as unknown as HTMLCanvasElement;
+    const origCreate = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tagName: string) => {
+      if (tagName.toLowerCase() === 'canvas') return fakeCanvas;
+      return origCreate(tagName);
+    });
+    (globalThis as Record<string, unknown>).ImageCapture = class {
+      async grabFrame() {
+        return { width: 1280, height: 720, close: vi.fn() };
+      }
+    };
+
+    rerender(
+      <StudentDetailModal
+        isOpen={true}
+        onClose={vi.fn()}
+        student={sampleStudent}
+        sessionType="LAB"
+        requireCamera={false}
+        screenTrack={{ mediaStreamTrack: { readyState: 'live' } }}
+        onSendNotice={vi.fn()}
+        onRecordViolation={vi.fn()}
+        onCaptureSnapshot={onCapture}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /Chụp ảnh bằng chứng/i }));
+    await waitFor(() => {
+      expect(onCapture).toHaveBeenCalledWith(sampleStudent, 'data:image/jpeg;base64,evidenceFrame');
+      expect(screen.getByText('Đã chụp khung hình thực tế và lưu bằng chứng vào hệ thống!')).toBeInTheDocument();
     });
   });
 });

@@ -19,6 +19,7 @@ export interface HealthServiceItem {
   id: string;
   name: string;
   category: string;
+  status?: string;
   description: string;
   metrics: HealthServiceMetric[];
   latencyMs: number;
@@ -30,6 +31,8 @@ interface SystemHealthTabProps {
 }
 
 export default function SystemHealthTab({ services }: SystemHealthTabProps) {
+  const allHealthy = services.length > 0 && services.every((s) => !s.status || s.status === 'healthy');
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-md border border-slate-300 bg-white p-4 shadow-xs dark:border-white/10 dark:bg-neutral-900">
@@ -39,15 +42,20 @@ export default function SystemHealthTab({ services }: SystemHealthTabProps) {
           </span>
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Hệ thống vận hành ổn định
+              {allHealthy ? 'Hệ thống vận hành ổn định' : 'Một số dịch vụ đang ở chế độ dự phòng'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Tất cả {services.length} dịch vụ đang hoạt động bình thường, không ghi nhận sự cố gián đoạn kết nối.
+              {allHealthy
+                ? `Tất cả ${services.length} dịch vụ đang hoạt động bình thường, không ghi nhận sự cố gián đoạn kết nối.`
+                : `Đang theo dõi ${services.length} dịch vụ hạ tầng; vui lòng kiểm tra thành phần có cảnh báo bên dưới.`}
             </p>
           </div>
         </div>
         <div className="text-xs text-slate-500 dark:text-slate-400 font-medium whitespace-nowrap pl-12 sm:pl-0">
-          Trạng thái: <strong className="font-bold text-slate-800 dark:text-slate-200">Hoạt động bình thường</strong>
+          Trạng thái:{' '}
+          <strong className="font-bold text-slate-800 dark:text-slate-200">
+            {allHealthy ? 'Hoạt động bình thường' : 'Cần kiểm tra'}
+          </strong>
         </div>
       </div>
 
@@ -84,8 +92,14 @@ export default function SystemHealthTab({ services }: SystemHealthTabProps) {
                   </div>
                 </div>
 
-                <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                  Hoạt động
+                <span
+                  className={`text-xs font-bold ${
+                    !svc.status || svc.status === 'healthy'
+                      ? 'text-slate-700 dark:text-slate-300'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {!svc.status || svc.status === 'healthy' ? 'Hoạt động' : 'Dự phòng / Gián đoạn'}
                 </span>
               </div>
 

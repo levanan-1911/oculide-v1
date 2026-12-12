@@ -40,6 +40,7 @@ export function useLiveKitRoom({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [localVideoTrack, setLocalVideoTrack] = useState<LocalVideoTrack | null>(null);
   const [localScreenTrack, setLocalScreenTrack] = useState<LocalVideoTrack | null>(null);
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [remoteTracks, setRemoteTracks] = useState<Record<string, RemoteVideoTrack>>({});
   const [participantTracks, setParticipantTracks] = useState<Record<string, ParticipantTracks>>({});
@@ -68,11 +69,13 @@ export function useLiveKitRoom({
         if (pub?.videoTrack) {
           const vTrack = pub.videoTrack as LocalVideoTrack;
           setLocalScreenTrack(vTrack);
+          setLocalScreenStream(vTrack.mediaStreamTrack ? new MediaStream([vTrack.mediaStreamTrack]) : null);
           setIsScreenSharing(true);
           if (vTrack.mediaStreamTrack) {
             vTrack.mediaStreamTrack.onended = () => {
               setIsScreenSharing(false);
               setLocalScreenTrack(null);
+              setLocalScreenStream(null);
             };
           }
           return true;
@@ -101,9 +104,11 @@ export function useLiveKitRoom({
         return false;
       }
       nativeScreenStreamRef.current = stream;
+      setLocalScreenStream(stream);
       setIsScreenSharing(true);
       videoTrack.onended = () => {
         setIsScreenSharing(false);
+        setLocalScreenStream(null);
         nativeScreenStreamRef.current = null;
       };
       return true;
@@ -120,12 +125,14 @@ export function useLiveKitRoom({
     }
     if (!roomRef.current) {
       setLocalScreenTrack(null);
+      setLocalScreenStream(null);
       setIsScreenSharing(false);
       return;
     }
     try {
       await roomRef.current.localParticipant.setScreenShareEnabled(false);
       setLocalScreenTrack(null);
+      setLocalScreenStream(null);
       setIsScreenSharing(false);
     } catch (err) {
       console.warn('Lỗi khi dừng chia sẻ màn hình:', err);
@@ -261,6 +268,7 @@ export function useLiveKitRoom({
           if (publication.source === Track.Source.ScreenShare) {
             setIsScreenSharing(false);
             setLocalScreenTrack(null);
+            setLocalScreenStream(null);
           }
         };
 
@@ -306,7 +314,13 @@ export function useLiveKitRoom({
                 });
                 const pub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
                 if (pub?.videoTrack) {
-                  setLocalScreenTrack(pub.videoTrack as LocalVideoTrack);
+                  const vTrack = pub.videoTrack as LocalVideoTrack;
+                  setLocalScreenTrack(vTrack);
+                  setLocalScreenStream(
+                    vTrack.mediaStreamTrack
+                      ? new MediaStream([vTrack.mediaStreamTrack])
+                      : nativeScreenStreamRef.current
+                  );
                   setIsScreenSharing(true);
                 }
               } catch (pubErr) {
@@ -377,6 +391,7 @@ export function useLiveKitRoom({
       roomRef.current = null;
       setLocalVideoTrack(null);
       setLocalScreenTrack(null);
+      setLocalScreenStream(null);
       setIsScreenSharing(false);
       setRemoteTracks({});
       setParticipantTracks({});
@@ -431,6 +446,7 @@ export function useLiveKitRoom({
     errorMsg,
     localVideoTrack,
     localScreenTrack,
+    localScreenStream,
     isScreenSharing,
     enableScreenShare,
     disableScreenShare,

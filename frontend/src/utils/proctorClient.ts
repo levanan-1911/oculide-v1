@@ -148,23 +148,38 @@ export class ProctoringClient {
       now - this.lastBurstAlertTimestamp >= 30000
     ) {
       this.lastBurstAlertTimestamp = now;
-      const token =
-        this.authToken ||
-        (typeof window !== "undefined" ? localStorage.getItem("oculide_token") || "" : "");
+      const token = this.getActiveToken();
+      const telemetryBody = JSON.stringify({
+        session_id: this.sessionId,
+        prev_len: this.lastCodeLength,
+        curr_len: currLen,
+        elapsed_sec: elapsedSec,
+        keystroke_count: this.keystrokeWindowCount,
+      });
       fetch(`${this.apiUrl}/api/v1/submissions/ide-telemetry`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({
-          session_id: this.sessionId,
-          prev_len: this.lastCodeLength,
-          curr_len: currLen,
-          elapsed_sec: elapsedSec,
-          keystroke_count: this.keystrokeWindowCount,
-        }),
-      }).catch(() => {});
+        body: telemetryBody,
+      })
+        .then(async (res) => {
+          if (res?.status === 401) {
+            const refreshed = await this.tryRefreshToken();
+            if (refreshed) {
+              await fetch(`${this.apiUrl}/api/v1/submissions/ide-telemetry`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${refreshed}`,
+                },
+                body: telemetryBody,
+              }).catch(() => {});
+            }
+          }
+        })
+        .catch(() => {});
     }
 
     if (elapsedSec >= 5 || delta >= 120) {
@@ -245,17 +260,49 @@ export class ProctoringClient {
     }
   }
 
+  private getActiveToken(): string {
+    const storedToken =
+      typeof window !== "undefined" ? localStorage.getItem("oculide_token") || "" : "";
+    if (storedToken) {
+      this.authToken = storedToken;
+      return storedToken;
+    }
+    return this.authToken || "";
+  }
+
+  private async tryRefreshToken(): Promise<string | null> {
+    if (typeof window === "undefined") return null;
+    try {
+      const { refreshAccessToken } = await import("@/services/apiClient");
+      const newToken = await refreshAccessToken();
+      if (newToken) {
+        this.authToken = newToken;
+      }
+      return newToken;
+    } catch {
+      return null;
+    }
+  }
+
   private async postAnalyze(payload: SnapshotPayload): Promise<any> {
     try {
-      const token = this.authToken || (typeof window !== "undefined" ? localStorage.getItem("oculide_token") || "" : "");
-      const response = await fetch(`${this.apiUrl}/api/v1/violations/analyze`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify(payload)
-      });
+      const sendAnalyze = (token: string) =>
+        fetch(`${this.apiUrl}/api/v1/violations/analyze`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify(payload)
+        });
+
+      let response = await sendAnalyze(this.getActiveToken());
+      if (response?.status === 401) {
+        const refreshed = await this.tryRefreshToken();
+        if (refreshed) {
+          response = await sendAnalyze(refreshed);
+        }
+      }
       return await response.json();
     } catch (err) {
       // Khi rớt mạng, client không crash

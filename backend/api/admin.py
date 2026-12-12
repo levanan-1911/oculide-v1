@@ -717,12 +717,15 @@ async def get_admin_dashboard_overview():
 async def system_health():
     """Kiểm tra thời gian thực trạng thái, độ trễ và số liệu của các thành phần hạ tầng"""
     import time
+    from urllib.parse import urlparse
     from core.database import ping_database
     from core.config import settings
     try:
         import redis.asyncio as redis_async
     except ImportError:
         redis_async = None
+
+    req_start = time.perf_counter()
 
     # 1. Database Check
     db_start = time.perf_counter()
@@ -737,11 +740,11 @@ async def system_health():
     ]
 
     # 2. Redis Check
-    redis_status = "healthy"
-    redis_latency = 1
+    redis_status = "down"
+    redis_latency = 0
     if redis_async is not None:
+        r_start = time.perf_counter()
         try:
-            r_start = time.perf_counter()
             r = redis_async.Redis(
                 host=settings.REDIS_HOST,
                 port=settings.REDIS_PORT,
@@ -755,8 +758,8 @@ async def system_health():
             redis_latency = max(1, int((time.perf_counter() - r_start) * 1000))
             redis_status = "healthy" if pong else "down"
         except Exception:
+            redis_latency = max(1, int((time.perf_counter() - r_start) * 1000))
             redis_status = "degraded"
-            redis_latency = 5
     else:
         redis_status = "degraded"
 
@@ -770,23 +773,81 @@ async def system_health():
     host = get_real_host_metrics()
     sys_settings = SystemSettingsManager.get_settings()
 
-    # 3. LiveKit Media
+    # 3. LiveKit Media Check (kiểm tra cấu hình + kết nối TCP thực tế tới LiveKit URL nếu có)
     livekit_configured = bool(settings.LIVEKIT_API_KEY and settings.LIVEKIT_API_SECRET)
-    livekit_status = "healthy" if livekit_configured else "degraded"
+    livekit_url = getattr(settings, "LIVEKIT_URL", "") or ""
+    livekit_reachable = False
+    livekit_latency = 0
+    if livekit_configured and livekit_url:
+        lk_start = time.perf_counter()
+        try:
+            parsed_lk = urlparse(livekit_url)
+            lk_host = parsed_lk.hostname
+            lk_port = parsed_lk.port or (443 if parsed_lk.scheme in ("wss", "https") else 80)
+            if lk_host:
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(lk_host, lk_port),
+                    timeout=0.4,
+                )
+                writer.close()
+                await writer.wait_closed()
+                livekit_reachable = True
+            livekit_latency = max(1, int((time.perf_counter() - lk_start) * 1000))
+        except Exception:
+            livekit_latency = max(1, int((time.perf_counter() - lk_start) * 1000))
+            livekit_reachable = False
+
+    if livekit_configured and livekit_reachable:
+        livekit_status = "healthy"
+        lk_conn_label = "Connected"
+    elif livekit_configured:
+        livekit_status = "degraded"
+        lk_conn_label = "Unreachable"
+    else:
+        livekit_status = "degraded"
+        lk_conn_label = "Chưa cấu hình"
+
     livekit_metrics = [
-        {"label": "LiveKit Cloud", "value": "Connected" if livekit_configured else "Dev Mode"},
+        {"label": "LiveKit Server", "value": lk_conn_label},
         {"label": "WebRTC Video", "value": "Screen + Cam"},
         {"label": "Bitrate Cap", "value": f"{sys_settings.max_livekit_bitrate_kbps} kbps"}
     ]
 
-    # 4. Code Sandbox (Docker / Judge)
+    # 4. Code Sandbox (Docker / Judge) Check thực tế Docker Daemon
+    docker_ok = False
+    sandbox_latency = 0
+    sbx_start = time.perf_counter()
+    d_client = None
+    try:
+        import docker as docker_sdk
+        d_client = docker_sdk.from_env(timeout=1)
+        d_client.ping()
+        docker_ok = True
+        sandbox_latency = max(1, int((time.perf_counter() - sbx_start) * 1000))
+    except Exception:
+        sandbox_latency = max(1, int((time.perf_counter() - sbx_start) * 1000))
+        docker_ok = False
+    finally:
+        if d_client is not None:
+            try:
+                d_client.close()
+            except Exception:
+                pass
+
+    sandbox_status = "healthy" if docker_ok else "degraded"
+    sandbox_state_label = (
+        "Sẵn sàng (Docker)"
+        if docker_ok
+        else ("Fallback local" if getattr(settings, "ALLOW_UNSAFE_LOCAL_SUBPROCESS", False) else "Docker chưa kết nối")
+    )
     sandbox_metrics = [
         {"label": "Worker tối đa", "value": f"{sys_settings.max_sandbox_workers} workers"},
         {"label": "Dung lượng code trần", "value": f"{sys_settings.max_code_file_size_mb} MB"},
-        {"label": "Trạng thái", "value": "Sẵn sàng"}
+        {"label": "Trạng thái", "value": sandbox_state_label}
     ]
 
-    # 5. Core API Server
+    # 5. Core API Server (độ trễ đo trực tiếp trong request)
+    api_latency = max(1, int((time.perf_counter() - req_start) * 1000))
     api_metrics = [
         {"label": "RAM Đang Dùng", "value": f"{host['ram_used_mb']} / {host['ram_total_mb']} MB ({host['ram_percent']}%)"},
         {"label": "Uptime Máy Chủ", "value": host["uptime"]},
@@ -799,8 +860,8 @@ async def system_health():
             "name": "Core Backend API (FastAPI)",
             "category": "Application Server",
             "status": "healthy",
-            "latencyMs": 2,
-            "uptimePercent": 99.99,
+            "latencyMs": api_latency,
+            "uptimePercent": 100.0,
             "lastChecked": "Vừa xong",
             "metrics": api_metrics,
             "description": "Xử lý xác thực người dùng, điều hướng phòng thi và quản lý API dữ liệu."
@@ -811,7 +872,7 @@ async def system_health():
             "category": "Data Storage",
             "status": db_status,
             "latencyMs": db_latency,
-            "uptimePercent": 100.0 if db_status == "healthy" else 95.0,
+            "uptimePercent": 100.0 if db_status == "healthy" else 0.0,
             "lastChecked": "Vừa xong",
             "metrics": db_metrics,
             "description": "Lưu trữ thông tin người dùng, lớp học, ngân hàng câu hỏi và bản nháp bài thi."
@@ -822,7 +883,7 @@ async def system_health():
             "category": "In-Memory Cache",
             "status": redis_status,
             "latencyMs": redis_latency,
-            "uptimePercent": 99.9,
+            "uptimePercent": 100.0 if redis_status == "healthy" else 0.0,
             "lastChecked": "Vừa xong",
             "metrics": redis_metrics,
             "description": "Quản lý phiên đăng nhập (JWT token blacklisting) và hàng đợi thông báo vi phạm."
@@ -832,8 +893,8 @@ async def system_health():
             "name": "LiveKit WebRTC Media Server",
             "category": "Streaming Engine",
             "status": livekit_status,
-            "latencyMs": 35,
-            "uptimePercent": 99.9,
+            "latencyMs": livekit_latency,
+            "uptimePercent": 100.0 if livekit_status == "healthy" else 0.0,
             "lastChecked": "Vừa xong",
             "metrics": livekit_metrics,
             "description": "Truyền tải video chia sẻ màn hình và webcam thời gian thực từ laptop sinh viên về màn hình giám sát của giảng viên."
@@ -842,9 +903,9 @@ async def system_health():
             "id": "code_sandbox",
             "name": "Máy chủ Chấm Code (Docker Sandbox / Judge)",
             "category": "Execution Engine",
-            "status": "healthy",
-            "latencyMs": 42,
-            "uptimePercent": 99.8,
+            "status": sandbox_status,
+            "latencyMs": sandbox_latency,
+            "uptimePercent": 100.0 if sandbox_status == "healthy" else 0.0,
             "lastChecked": "Vừa xong",
             "metrics": sandbox_metrics,
             "description": "Môi trường sandbox an toàn thực thi và chấm test case cho C/C++, Java, Python."
@@ -1646,7 +1707,7 @@ async def delete_admin_schedule(
 class FinalExamCreateRequest(BaseModel):
     title: str = Field(..., min_length=3, description="Tên kỳ thi / môn thi kết thúc học phần")
     course_code: str = Field(..., min_length=2, description="Mã môn học phần")
-    lecturer: Optional[str] = Field("TS. Nguyễn Văn Nam", description="Cán bộ coi thi phụ trách")
+    lecturer: Optional[str] = Field("", description="Cán bộ coi thi phụ trách")
     exam_date: str = Field(..., description="Ngày thi YYYY-MM-DD")
     start_time: str = Field(..., description="Giờ bắt đầu HH:MM")
     duration_minutes: int = Field(90, ge=15, le=300)

@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { getAuthToken, getAuthHeaders, fetchWithAuth } from '@/services/apiClient';
+import {
+  getAuthToken,
+  getAuthHeaders,
+  fetchWithAuth,
+  isTokenExpiringSoon,
+  ensureValidAccessToken,
+} from '@/services/apiClient';
 import { getWebSocketBaseUrl, buildRoomWebSocketUrl } from '@/utils/websocket';
 
 describe('apiClient utilities', () => {
@@ -121,6 +127,32 @@ describe('apiClient utilities', () => {
     expect(caught.message).not.toContain('thử đăng nhập quá nhiều lần');
     expect(caught.status).toBe(429);
     expect(caught.retryAfter).toBe(18);
+  });
+
+  it('ensureValidAccessToken proactively refreshes when token expires within buffer', async () => {
+    const createJwt = (offsetSec: number) => {
+      const h = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+      const p = btoa(JSON.stringify({ user_id: 1, exp: Math.floor(Date.now() / 1000) + offsetSec }));
+      return `${h}.${p}.sig`;
+    };
+    const expiringJwt = createJwt(30); // 30s < 60s buffer
+    const freshJwt = createJwt(2700);
+    localStorage.setItem('oculide_token', expiringJwt);
+    localStorage.setItem('oculide_refresh_token', 'rt-ensure');
+
+    expect(isTokenExpiringSoon(expiringJwt, 60_000)).toBe(true);
+    expect(isTokenExpiringSoon(freshJwt, 60_000)).toBe(false);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ access_token: freshJwt, refresh_token: 'rt-ensure-2' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    const token = await ensureValidAccessToken(60_000);
+    expect(token).toBe(freshJwt);
+    expect(localStorage.getItem('oculide_token')).toBe(freshJwt);
   });
 });
 

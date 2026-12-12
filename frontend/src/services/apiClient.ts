@@ -220,3 +220,58 @@ export async function fetchWithAuth<T = any>(
 
   return data as T;
 }
+
+/**
+ * Trích xuất thời điểm hết hạn (epoch ms) từ payload JWT Access Token.
+ * Trả về null nếu token không đúng định dạng hoặc thiếu claim exp.
+ */
+export function getTokenExpirationMs(token: string | null | undefined): number | null {
+  if (!token) return null;
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = base64.length % 4;
+    const padded = pad ? base64 + '='.repeat(4 - pad) : base64;
+    const payload = JSON.parse(atob(padded));
+    if (typeof payload.exp !== 'number') return null;
+    return payload.exp * 1000;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Kiểm tra Access Token đã hết hạn hoặc sắp hết hạn trong khoảng bufferMs.
+ */
+export function isTokenExpiringSoon(
+  token: string | null | undefined,
+  bufferMs = 60_000
+): boolean {
+  const expMs = getTokenExpirationMs(token);
+  if (expMs === null) return false;
+  return Date.now() >= expMs - bufferMs;
+}
+
+/**
+ * Đảm bảo trả về Access Token còn hạn (tự động làm mới qua refresh token nếu sắp/đã hết hạn).
+ */
+export async function ensureValidAccessToken(
+  bufferMs = 60_000
+): Promise<string | null> {
+  const current = getAuthToken();
+  if (!current) {
+    return await refreshAccessToken();
+  }
+  if (isTokenExpiringSoon(current, bufferMs)) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) return refreshed;
+    // Nếu refresh thất bại nhưng token hiện tại thực tế chưa hết hạn hoàn toàn thì vẫn cho phép dùng tiếp
+    const expMs = getTokenExpirationMs(current);
+    if (expMs !== null && Date.now() < expMs) {
+      return current;
+    }
+    return null;
+  }
+  return current;
+}

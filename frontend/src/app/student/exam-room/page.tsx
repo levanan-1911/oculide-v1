@@ -8,9 +8,16 @@ import { useCameraProctoring } from "@/hooks/exam/useCameraProctoring";
 import { useRoomSessionSync } from "@/hooks/exam/useRoomSessionSync";
 import { useAutoSaveDraft } from "@/hooks/exam/useAutoSaveDraft";
 import LiveKitVideoFeed from "@/components/livekit/LiveKitVideoFeed";
-import { fetchWithAuth, getAuthToken } from "@/services/apiClient";
+import { ensureValidAccessToken, fetchWithAuth, getAuthToken } from "@/services/apiClient";
 import { ProctoringClient } from "@/utils/proctorClient";
 import { buildRoomWebSocketUrl } from "@/utils/websocket";
+import {
+  captureScreenSnapshotFromSources,
+  captureVideoSnapshot,
+  getViolationStorageKeys,
+  resolveAutoLockPolicy,
+  summarizeCountedViolations,
+} from "@/utils/proctoringCapture";
 import CodeAutocompletePopup from "@/components/exam/CodeAutocompletePopup";
 import {
   MAX_ALLOWED_PASTE_LINES,
@@ -157,6 +164,7 @@ export default function ExamWorkspacePage() {
     (examRoomType === "exam" && proctoringConfig?.allowTabSwitch !== true)
   );
   const [isUserCameraOff, setIsUserCameraOff] = useState<boolean>(false);
+  const [examCamExemptReqStatus, setExamCamExemptReqStatus] = useState<"idle" | "sending" | "sent">("idle");
   const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
   const [examData, setExamData] = useState<ExamData>(initialEmptyExam);
   const [isLoadingExam, setIsLoadingExam] = useState<boolean>(true);
@@ -397,11 +405,6 @@ export default function ExamWorkspacePage() {
         }
         if (errCode === 'SESSION_LOCKED') {
           setIsLocked(true);
-          if (activeRoomId && typeof window !== "undefined") {
-            try {
-              localStorage.setItem(`exam_locked_${activeRoomId}`, "true");
-            } catch {}
-          }
           return;
         }
         const errMsg = String(err?.message || err?.detail || "");
@@ -557,6 +560,7 @@ export default function ExamWorkspacePage() {
     connectionState: livekitState,
     localVideoTrack,
     localScreenTrack,
+    localScreenStream,
     isScreenSharing,
     enableScreenShare,
     disableScreenShare,
@@ -568,8 +572,9 @@ export default function ExamWorkspacePage() {
     initialCameraEnabled: isCameraExplicitlyRequired,
   });
 
-  // Luồng camera vật lý trực tiếp & LiveKit qua custom hook
+  // Luồng camera vật lý trực tiếp & màn hình chia sẻ LiveKit
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const localScreenRef = useRef<HTMLVideoElement | null>(null);
   const proctorClientRef = useRef<ProctoringClient | null>(null);
   const { localStream, setLocalStream, isCameraOn, handleToggleCamera } = useCameraProctoring({
     localVideoTrack,
@@ -580,6 +585,32 @@ export default function ExamWorkspacePage() {
     toggleCamera,
     reattachKey: isCameraExpanded,
   });
+
+  useEffect(() => {
+    const screenVideoEl = localScreenRef.current;
+    if (!screenVideoEl) return;
+
+    if (localScreenTrack) {
+      localScreenTrack.attach(screenVideoEl);
+      return () => {
+        try {
+          localScreenTrack.detach(screenVideoEl);
+        } catch {}
+      };
+    }
+
+    if (localScreenStream) {
+      screenVideoEl.srcObject = localScreenStream;
+      screenVideoEl.play().catch(() => {});
+      return () => {
+        if (screenVideoEl.srcObject === localScreenStream) {
+          screenVideoEl.srcObject = null;
+        }
+      };
+    }
+
+    screenVideoEl.srcObject = null;
+  }, [localScreenTrack, localScreenStream]);
   const [activeProblemIdx, setActiveProblemIdx] = useState(0);
   const [codes, setCodes] = useState<Record<string, string>>({});
   const [selectedLanguage, setSelectedLanguage] = useState("cpp");
@@ -702,27 +733,31 @@ export default function ExamWorkspacePage() {
     };
   }, [examState, shouldBlockTabSwitch]);
 
-  // Cảnh báo AI & Đếm Vi Phạm - Phục hồi từ localStorage khi F5 reload trang
-  const [pasteCount, setPasteCount] = useState<number>(() => {
-    if (typeof window === "undefined" || !activeRoomId) return 0;
-    return Number(localStorage.getItem(`exam_paste_${activeRoomId}`)) || 0;
-  });
-  const [tabSwitchCount, setTabSwitchCount] = useState<number>(() => {
-    if (typeof window === "undefined" || !activeRoomId) return 0;
-    return Number(localStorage.getItem(`exam_tab_switch_${activeRoomId}`)) || 0;
-  });
-  const [aiViolationCount, setAiViolationCount] = useState<number>(() => {
-    if (typeof window === "undefined" || !activeRoomId) return 0;
-    return Number(localStorage.getItem(`exam_ai_violation_${activeRoomId}`)) || 0;
-  });
-  const [unlockViolationBaseline, setUnlockViolationBaseline] = useState<number>(() => {
-    if (typeof window === "undefined" || !activeRoomId) return 0;
-    return Number(localStorage.getItem(`exam_unlock_baseline_${activeRoomId}`)) || 0;
-  });
+  // Cảnh báo AI & Đếm Vi Phạm theo đúng session_id (nạp lại từ máy chủ, không dùng nhầm khóa roomId cũ)
+  const [pasteCount, setPasteCount] = useState<number>(0);
+  const [tabSwitchCount, setTabSwitchCount] = useState<number>(0);
+  const [aiViolationCount, setAiViolationCount] = useState<number>(0);
+  const [unlockViolationBaseline, setUnlockViolationBaseline] = useState<number>(0);
   const activeSessionIdRef = useRef<number | null>(null);
-  const totalViolationsRef = useRef<number>(0);
+  const totalLockViolationsRef = useRef<number>(0);
   const lastTabSwitchTsRef = useRef<number>(0);
+  const lastTabViolationTsRef = useRef<number>(0);
+  const tabLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tabWarnedRef = useRef<boolean>(false);
   const lastPasteTsRef = useRef<number>(0);
+  const lastPasteViolationTsRef = useRef<number>(0);
+  const pasteWarnedRef = useRef<boolean>(false);
+  const fullscreenWarnedRef = useRef<boolean>(false);
+  const lastFullscreenViolationTsRef = useRef<number>(0);
+  const reportViolationToBackendRef = useRef<((
+    violationType: "tab_switch" | "copy_paste" | "fullscreen_exit",
+    severity: "low" | "medium" | "high",
+    description: string,
+  ) => Promise<void>) | null>(null);
+  const localScreenTrackRef = useRef(localScreenTrack);
+  localScreenTrackRef.current = localScreenTrack;
+  const localScreenStreamRef = useRef(localScreenStream);
+  localScreenStreamRef.current = localScreenStream;
   const [warningToast, setWarningToast] = useState<string | null>(null);
   const [instructorNotices, setInstructorNotices] = useState<Array<{
     id: string;
@@ -741,14 +776,7 @@ export default function ExamWorkspacePage() {
   } | null>(null);
 
   // Trạng thái Khóa / Treo Máy do vi phạm (Chỉ Giảng viên mới được mở khóa từ xa)
-  const [isLocked, setIsLocked] = useState<boolean>(() => {
-    if (typeof window === "undefined" || !activeRoomId) return false;
-    try {
-      return localStorage.getItem(`exam_locked_${activeRoomId}`) === "true";
-    } catch {
-      return false;
-    }
-  });
+  const [isLocked, setIsLocked] = useState<boolean>(false);
   const [helpRequested, setHelpRequested] = useState(false);
   const isExamActive = examState === "doing" && !isLocked && lateApprovalState === "none";
   const needsScreenShareOverlay =
@@ -765,56 +793,35 @@ export default function ExamWorkspacePage() {
   const applyRemoteUnlock = useCallback(() => {
     setIsLocked(false);
     setHelpRequested(false);
-    const nextBaseline = totalViolationsRef.current;
+    const nextBaseline = totalLockViolationsRef.current;
     setUnlockViolationBaseline(nextBaseline);
-    if (activeRoomId && typeof window !== "undefined") {
+    const sessId = activeSessionIdRef.current || activeSessionId;
+    if (sessId && typeof window !== "undefined") {
       try {
-        localStorage.removeItem(`exam_locked_${activeRoomId}`);
-        localStorage.setItem(`exam_unlock_baseline_${activeRoomId}`, String(nextBaseline));
+        const keys = getViolationStorageKeys(sessId);
+        localStorage.removeItem(keys.locked);
+        localStorage.setItem(keys.baseline, String(nextBaseline));
       } catch {}
     }
     if (examProblemCountRef.current === 0) {
       setExamContentReloadKey((k) => k + 1);
     }
     showToast("ĐÃ MỞ KHÓA: Giảng viên đã phê duyệt mở khóa từ xa!");
-  }, [activeRoomId]);
+  }, [activeSessionId]);
 
   const applyRemoteUnlockRef = useRef(applyRemoteUnlock);
   applyRemoteUnlockRef.current = applyRemoteUnlock;
-
-  // Đồng bộ trạng thái khóa và số vi phạm khi activeRoomId sẵn sàng
-  useEffect(() => {
-    if (!activeRoomId || typeof window === "undefined") return;
-    try {
-      if (localStorage.getItem(`exam_locked_${activeRoomId}`) === "true") {
-        setIsLocked(true);
-      }
-      const savedPaste = Number(localStorage.getItem(`exam_paste_${activeRoomId}`));
-      if (savedPaste) setPasteCount((prev) => Math.max(prev, savedPaste));
-      const savedTab = Number(localStorage.getItem(`exam_tab_switch_${activeRoomId}`));
-      if (savedTab) setTabSwitchCount((prev) => Math.max(prev, savedTab));
-      const savedAi = Number(localStorage.getItem(`exam_ai_violation_${activeRoomId}`));
-      if (savedAi) setAiViolationCount((prev) => Math.max(prev, savedAi));
-      const savedBaseline = Number(localStorage.getItem(`exam_unlock_baseline_${activeRoomId}`));
-      if (savedBaseline) setUnlockViolationBaseline(savedBaseline);
-    } catch {}
-  }, [activeRoomId]);
 
   // Đồng bộ thống kê dán code / rời tab từ máy chủ khi ở màn hình Hoàn thành (kể cả khi F5 reload)
   useEffect(() => {
     if (examState !== "completed" || !activeRoomId) return;
     let cancelled = false;
-    fetchWithAuth<Array<{ violation_type?: string }>>(`/api/v1/violations/my?room_id=${activeRoomId}`)
+    fetchWithAuth<Array<{ violation_type?: string; severity?: string; review_status?: string }>>(`/api/v1/violations/my?room_id=${activeRoomId}`)
       .then((rows) => {
         if (cancelled || !Array.isArray(rows)) return;
-        let tabs = 0;
-        let pastes = 0;
-        for (const v of rows) {
-          if (v.violation_type === "tab_switch") tabs++;
-          else if (v.violation_type === "copy_paste") pastes++;
-        }
-        setTabSwitchCount((prev) => Math.max(prev, tabs));
-        setPasteCount((prev) => Math.max(prev, pastes));
+        const summary = summarizeCountedViolations(rows);
+        setTabSwitchCount(summary.tabSwitchCount);
+        setPasteCount(summary.pasteCount);
       })
       .catch(() => {});
     return () => {
@@ -925,39 +932,40 @@ export default function ExamWorkspacePage() {
     }
   };
 
-  const isTabSwitchBlocked = shouldBlockTabSwitch;
-  const totalViolations = pasteCount + (isTabSwitchBlocked ? tabSwitchCount : 0) + aiViolationCount;
-  totalViolationsRef.current = totalViolations;
-  const effectiveViolations = Math.max(0, totalViolations - unlockViolationBaseline);
-  const maxViolationsAllowed =
-    proctoringConfig?.maxTabSwitches && Number(proctoringConfig.maxTabSwitches) < 999
-      ? Number(proctoringConfig.maxTabSwitches)
-      : 3;
+  const {
+    isTabSwitchBlocked,
+    isAutoLockEnabled,
+    maxViolationsAllowed,
+  } = resolveAutoLockPolicy(examRoomType, proctoringConfig);
+  const totalLockViolations = pasteCount + (isTabSwitchBlocked ? tabSwitchCount : 0);
+  totalLockViolationsRef.current = totalLockViolations;
+  const effectiveViolations = Math.max(0, totalLockViolations - unlockViolationBaseline);
 
-  // Khóa bài khi vượt quá số lần vi phạm cấu hình (mặc định 3 lần), trừ khi cấu hình autoLock = false
+  // Khóa bài khi vượt quá số lần vi phạm cấu hình, trừ phòng Lab hoặc khi cấu hình autoLock = false
   useEffect(() => {
-    if (proctoringConfig?.autoLock === false) {
+    if (!isAutoLockEnabled) {
       return;
     }
 
     if (effectiveViolations >= maxViolationsAllowed && !isLocked && examState === "doing") {
       setIsLocked(true);
       setHelpRequested(false);
-      if (activeRoomId && typeof window !== "undefined") {
+      const sessId = activeSessionIdRef.current || activeSessionId;
+      if (sessId && typeof window !== "undefined") {
         try {
-          localStorage.setItem(`exam_locked_${activeRoomId}`, "true");
+          localStorage.setItem(getViolationStorageKeys(sessId).locked, "true");
         } catch {}
       }
-      if (activeSessionId) {
+      if (sessId) {
         // Đồng bộ trạng thái khóa trực tiếp vào CSDL để không thể F5 mở lại
-        fetchWithAuth(`/api/v1/sessions/${activeSessionId}/status`, {
+        fetchWithAuth(`/api/v1/sessions/${sessId}/status`, {
           method: "PATCH",
           body: JSON.stringify({ status: "locked" }),
         }).catch(() => {});
       }
       showToast(`BÀI THI BỊ KHÓA: Bạn đã ghi nhận ${effectiveViolations}/${maxViolationsAllowed} lần vi phạm quy chế! Đang chờ Giảng viên phê duyệt mở khóa.`);
     }
-  }, [effectiveViolations, maxViolationsAllowed, isLocked, examState, activeRoomId, activeSessionId, proctoringConfig]);
+  }, [isAutoLockEnabled, effectiveViolations, maxViolationsAllowed, isLocked, examState, activeSessionId]);
 
   // Polling dự phòng kiểm tra mở khóa khi sinh viên đang bị khóa (tránh rớt WebSocket)
   useEffect(() => {
@@ -984,8 +992,11 @@ export default function ExamWorkspacePage() {
     };
   }, [isLocked, examState, activeSessionId]);
 
-  // Bắt buộc toàn màn hình khi đang làm bài trong IDE (tôn trọng tùy chỉnh lockdownFullscreen của giảng viên)
-  const isFullscreenEnforced = proctoringConfig?.lockdownFullscreen !== false;
+  // Bắt buộc toàn màn hình khi là phòng thi nghiêm túc (phòng Lab mặc định tự do trừ khi giảng viên bật khóa toàn diện)
+  const isFullscreenEnforced =
+    examRoomType === "lab"
+      ? proctoringConfig?.lockdownFullscreen === true && proctoringConfig?.allowTabSwitch === false
+      : proctoringConfig?.lockdownFullscreen !== false;
 
   // Tự động kích hoạt toàn màn hình nếu ca thi bật ràng buộc Lockdown; chỉ chạy khi không bị modal Chia sẻ màn hình che phủ
   useEffect(() => {
@@ -1014,18 +1025,31 @@ export default function ExamWorkspacePage() {
     enterFullscreen();
   }, [isFullscreenEnforced, isExamActive, needsScreenShareOverlay]);
 
-  // Giám sát trạng thái toàn màn hình khi có ràng buộc Lockdown
+  // Giám sát trạng thái toàn màn hình khi có ràng buộc Lockdown (nhắc nhở lần đầu, tái phạm mới ghi vi phạm)
   useEffect(() => {
     function handleFullscreenChange() {
       if (!document.fullscreenElement && isExamActive && !needsScreenShareOverlay) {
         setIsFullscreen(false);
         if (isFullscreenEnforced) {
           setShowFullscreenWarningModal(true);
+          if (!fullscreenWarnedRef.current) {
+            fullscreenWarnedRef.current = true;
+            const warnMsg =
+              "Bạn vừa thoát chế độ toàn màn hình. Đây là nhắc nhở lần đầu — vui lòng bật lại toàn màn hình, lần tiếp theo sẽ bị ghi nhận vi phạm.";
+            pushInstructorNotice("Nhắc nhở toàn màn hình", warnMsg, "warning");
+            showToast(`NHẮC NHỞ: ${warnMsg}`);
+            return;
+          }
+
+          const now = Date.now();
+          if (now - lastFullscreenViolationTsRef.current < 10000) return;
+          lastFullscreenViolationTsRef.current = now;
+
           showToast("CẢNH BÁO QUY CHẾ: Bạn vừa thoát chế độ toàn màn hình!");
-          reportViolationToBackend(
+          void reportViolationToBackendRef.current?.(
             "fullscreen_exit",
             "medium",
-            "Sinh viên thoát chế độ làm bài toàn màn hình."
+            "Sinh viên thoát chế độ làm bài toàn màn hình sau khi đã được nhắc nhở."
           );
         }
       } else if (document.fullscreenElement) {
@@ -1087,52 +1111,63 @@ export default function ExamWorkspacePage() {
           } else if (sess.status === "rejected_late") {
             setLateApprovalState("rejected");
           }
+          const keys = getViolationStorageKeys(sess.session_id);
           const isSessionLocked = sess.status === "locked" || sess.status === "bi_khoa" || Boolean(sess.is_locked);
+          let wasLockedLocally = false;
+          let savedBaseline = 0;
+          if (typeof window !== "undefined") {
+            try {
+              wasLockedLocally = localStorage.getItem(keys.locked) === "true";
+              savedBaseline = Number(localStorage.getItem(keys.baseline)) || 0;
+              pasteWarnedRef.current = localStorage.getItem(keys.pasteWarned) === "true";
+              tabWarnedRef.current = localStorage.getItem(keys.tabWarned) === "true";
+            } catch {}
+          }
           if (isSessionLocked) {
             setIsLocked(true);
-            if (activeRoomId && typeof window !== "undefined") {
+            if (typeof window !== "undefined") {
               try {
-                localStorage.setItem(`exam_locked_${activeRoomId}`, "true");
+                localStorage.setItem(keys.locked, "true");
+              } catch {}
+            }
+          } else {
+            setIsLocked(false);
+            if (typeof window !== "undefined") {
+              try {
+                localStorage.removeItem(keys.locked);
               } catch {}
             }
           }
 
-          // Nạp lịch sử vi phạm thực tế từ máy chủ (tránh bị reset khi reload trang)
+          // Nạp lịch sử vi phạm thực tế từ máy chủ (luôn đồng bộ theo session_id và bỏ qua mục low / rejected)
           try {
             const serverViolations = await fetchWithAuth<Array<{
               violation_id: number;
               violation_type: string;
+              severity?: string;
+              review_status?: string;
             }>>(`/api/v1/violations/session/${sess.session_id}`);
-            if (Array.isArray(serverViolations) && serverViolations.length > 0) {
-              let tabs = 0;
-              let pastes = 0;
-              let ais = 0;
-              for (const v of serverViolations) {
-                if (v.violation_type === "tab_switch") tabs++;
-                else if (v.violation_type === "copy_paste") pastes++;
-                else if (v.violation_type !== "fullscreen_exit") ais++;
+            if (Array.isArray(serverViolations)) {
+              const summary = summarizeCountedViolations(serverViolations);
+              setTabSwitchCount(summary.tabSwitchCount);
+              setPasteCount(summary.pasteCount);
+              setAiViolationCount(summary.aiViolationCount);
+              if (summary.pasteCount > 0) pasteWarnedRef.current = true;
+              if (summary.tabSwitchCount > 0) tabWarnedRef.current = true;
+              if (wasLockedLocally && !isSessionLocked) {
+                savedBaseline = Math.max(savedBaseline, summary.pasteCount + summary.tabSwitchCount);
               }
-              setTabSwitchCount((prev) => {
-                const next = Math.max(prev, tabs);
-                if (activeRoomId && typeof window !== "undefined") {
-                  try { localStorage.setItem(`exam_tab_switch_${activeRoomId}`, String(next)); } catch {}
-                }
-                return next;
-              });
-              setPasteCount((prev) => {
-                const next = Math.max(prev, pastes);
-                if (activeRoomId && typeof window !== "undefined") {
-                  try { localStorage.setItem(`exam_paste_${activeRoomId}`, String(next)); } catch {}
-                }
-                return next;
-              });
-              setAiViolationCount((prev) => {
-                const next = Math.max(prev, ais);
-                if (activeRoomId && typeof window !== "undefined") {
-                  try { localStorage.setItem(`exam_ai_violation_${activeRoomId}`, String(next)); } catch {}
-                }
-                return next;
-              });
+              setUnlockViolationBaseline(savedBaseline);
+              if (typeof window !== "undefined") {
+                try {
+                  localStorage.setItem(keys.tab, String(summary.tabSwitchCount));
+                  localStorage.setItem(keys.paste, String(summary.pasteCount));
+                  localStorage.setItem(keys.ai, String(summary.aiViolationCount));
+                  if (savedBaseline > 0) {
+                    localStorage.setItem(keys.baseline, String(savedBaseline));
+                  }
+                } catch {}
+              }
             }
           } catch {}
 
@@ -1161,12 +1196,14 @@ export default function ExamWorkspacePage() {
         }
 
         const me = await fetchWithAuth<{ user_id: number }>("/api/v1/auth/me");
-        const token = getAuthToken();
-        if (cancelled || !me?.user_id || !token || typeof window === "undefined") return;
+        const initialToken = await ensureValidAccessToken(60_000);
+        if (cancelled || !me?.user_id || !initialToken || typeof window === "undefined") return;
 
-        const connectWs = () => {
+        const connectWs = async () => {
           if (cancelled) return;
-          const wsUrl = buildRoomWebSocketUrl(activeRoomId, me.user_id, token);
+          const freshToken = (await ensureValidAccessToken(60_000)) || initialToken;
+          if (cancelled || !freshToken) return;
+          const wsUrl = buildRoomWebSocketUrl(activeRoomId, me.user_id, freshToken);
           ws = new WebSocket(wsUrl);
           let pingTimer: ReturnType<typeof setInterval> | null = null;
           ws.onopen = () => {
@@ -1180,7 +1217,7 @@ export default function ExamWorkspacePage() {
             if (pingTimer) clearInterval(pingTimer);
             if (!cancelled) {
               setTimeout(() => {
-                if (!cancelled) connectWs();
+                if (!cancelled) void connectWs();
               }, 3000);
             }
           };
@@ -1279,10 +1316,12 @@ export default function ExamWorkspacePage() {
                 setProctoringConfig(msg.proctoringConfig);
               }
               if (msg.cameraExempt === true) {
+                setExamCamExemptReqStatus("idle");
                 setIsUserCameraOff(true);
                 handleToggleCamera(false).catch(() => null);
                 showToast("Giảng viên đã cho phép bạn tắt camera (miễn kiểm tra camera do sự cố).");
               } else if (msg.cameraExempt === false) {
+                setExamCamExemptReqStatus("idle");
                 setIsUserCameraOff(false);
                 handleToggleCamera(true).catch(() => null);
                 showToast("Giảng viên đã bật lại yêu cầu camera cho bạn.");
@@ -1359,10 +1398,11 @@ export default function ExamWorkspacePage() {
             } else if (msg.type === "proctor_reminder") {
               if ((!msg.student_id || String(msg.student_id) === String(me.user_id)) && msg.message) {
                 pushInstructorNotice(
-                  "Nhắc nhở từ Giảng viên",
+                  "Nhắc nhở tập trung",
                   String(msg.message),
                   "warning"
                 );
+                showToast(`NHẮC NHỞ: ${String(msg.message)}`);
               }
             } else if (msg.type === "violation_report_created") {
               if (String(msg.student_id || "") === String(me.user_id) && msg.review_status === "confirmed") {
@@ -1375,15 +1415,22 @@ export default function ExamWorkspacePage() {
             } else if (msg.type === "violation_alert") {
               if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
                 const vType = msg.violation_type || msg.violation?.violation_type || "";
-                // Không đếm trùng sự kiện browser (copy_paste / tab_switch / fullscreen_exit) vào aiViolationCount
-                if (vType === "copy_paste" || vType === "tab_switch" || vType === "fullscreen_exit") {
+                const vSeverity = String(msg.severity || msg.violation?.severity || "").toLowerCase();
+                // Không đếm trùng sự kiện browser hoặc các cảnh báo mức thấp (chỉ tham khảo)
+                if (
+                  vType === "copy_paste" ||
+                  vType === "tab_switch" ||
+                  vType === "fullscreen_exit" ||
+                  vSeverity === "low"
+                ) {
                   return;
                 }
                 setAiViolationCount((prev) => {
                   const next = prev + 1;
-                  if (activeRoomId && typeof window !== "undefined") {
+                  const sessId = activeSessionIdRef.current;
+                  if (sessId && typeof window !== "undefined") {
                     try {
-                      localStorage.setItem(`exam_ai_violation_${activeRoomId}`, String(next));
+                      localStorage.setItem(getViolationStorageKeys(sessId).ai, String(next));
                     } catch {}
                   }
                   return next;
@@ -1436,34 +1483,33 @@ export default function ExamWorkspacePage() {
     onRoomClosed: handleRoomClosedByInstructor,
   });
 
-  // Hàm chụp ảnh từ webcam của sinh viên làm bằng chứng vi phạm
-  const captureWebcamSnapshot = (): string | null => {
-    try {
-      const video = localVideoRef.current;
-      if (!video || !video.videoWidth || !video.videoHeight) {
-        return null;
-      }
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.min(video.videoWidth, 640);
-      canvas.height = Math.min(video.videoHeight, 480);
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return null;
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL("image/jpeg", 0.65);
-    } catch (err) {
-      console.warn("Không thể chụp frame vi phạm:", err);
-      return null;
-    }
-  };
+  // Chụp ảnh từ webcam của sinh viên
+  const captureWebcamSnapshot = useCallback((): string | null => {
+    return captureVideoSnapshot(localVideoRef.current, 640, 0.65);
+  }, []);
 
-  const reportViolationToBackend = useCallback((
+  // Chụp ảnh toàn màn hình đang chia sẻ (dùng cho tab_switch / fullscreen_exit)
+  const captureScreenSnapshot = useCallback(async (): Promise<string | null> => {
+    return captureScreenSnapshotFromSources({
+      videoEl: localScreenRef.current,
+      mediaStreamTrack: localScreenTrackRef.current?.mediaStreamTrack ?? null,
+      stream: localScreenStreamRef.current,
+      maxWidth: 1280,
+      quality: 0.7,
+    });
+  }, []);
+
+  const reportViolationToBackend = useCallback(async (
     violationType: "tab_switch" | "copy_paste" | "fullscreen_exit",
     severity: "low" | "medium" | "high",
     description: string,
   ) => {
     const sessId = activeSessionIdRef.current || activeSessionId;
     if (!sessId) return;
-    const snapshotBase64 = captureWebcamSnapshot();
+    const preferScreen = violationType === "tab_switch" || violationType === "fullscreen_exit";
+    const snapshotBase64 = preferScreen
+      ? ((await captureScreenSnapshot()) || captureWebcamSnapshot())
+      : captureWebcamSnapshot();
 
     fetchWithAuth("/api/v1/violations", {
       method: "POST",
@@ -1475,26 +1521,54 @@ export default function ExamWorkspacePage() {
         snapshot_url: snapshotBase64,
       }),
     }).catch(() => {});
-  }, [activeSessionId]);
+  }, [activeSessionId, captureScreenSnapshot, captureWebcamSnapshot]);
+  reportViolationToBackendRef.current = reportViolationToBackend;
 
-  const recordPasteAttempt = useCallback((description: string) => {
+  const recordPasteAttempt = useCallback((description: string, lineCount?: number) => {
     const now = Date.now();
     // Chống đếm trùng 2 lần cho cùng 1 thao tác (ví dụ keydown Ctrl+V + paste event)
     if (now - lastPasteTsRef.current < 150) return;
     lastPasteTsRef.current = now;
 
+    const sessId = activeSessionIdRef.current || activeSessionId;
+    if (!pasteWarnedRef.current) {
+      pasteWarnedRef.current = true;
+      if (sessId && typeof window !== "undefined") {
+        try {
+          localStorage.setItem(getViolationStorageKeys(sessId).pasteWarned, "true");
+        } catch {}
+      }
+      const warnMsg = lineCount
+        ? `Chỉ được phép dán tối đa ${MAX_ALLOWED_PASTE_LINES} dòng/lần (bạn vừa dán ${lineCount} dòng). Đây là nhắc nhở lần đầu; lần tiếp theo sẽ bị ghi nhận vi phạm.`
+        : "Hệ thống hạn chế dán nội dung từ ngoài vào phòng làm bài. Đây là nhắc nhở lần đầu; lần tiếp theo sẽ bị ghi nhận vi phạm.";
+      pushInstructorNotice("Nhắc nhở quy chế dán code", warnMsg, "warning");
+      showToast(`NHẮC NHỞ: ${warnMsg}`);
+      return;
+    }
+
+    // Cooldown 15 giây giữa các lần ghi nhận vi phạm dán code để tránh spam đếm chồng
+    if (now - lastPasteViolationTsRef.current < 15000) {
+      showToast(
+        lineCount
+          ? `Chỉ được phép dán tối đa ${MAX_ALLOWED_PASTE_LINES} dòng mỗi lần (nội dung dán có ${lineCount} dòng).`
+          : "Hệ thống không cho phép dán nội dung từ ngoài vào phòng làm bài."
+      );
+      return;
+    }
+    lastPasteViolationTsRef.current = now;
+
     setPasteCount((prev) => {
       const next = prev + 1;
-      if (activeRoomId && typeof window !== "undefined") {
+      if (sessId && typeof window !== "undefined") {
         try {
-          localStorage.setItem(`exam_paste_${activeRoomId}`, String(next));
+          localStorage.setItem(getViolationStorageKeys(sessId).paste, String(next));
         } catch {}
       }
       return next;
     });
-    showToast("CẢNH BÁO: Hệ thống chặn thao tác dán mã nguồn từ ngoài vào!");
-    reportViolationToBackend("copy_paste", "medium", description);
-  }, [activeRoomId, reportViolationToBackend]);
+    showToast("CẢNH BÁO VI PHẠM: Hệ thống đã ghi nhận hành vi dán mã nguồn sau khi đã nhắc nhở!");
+    void reportViolationToBackend("copy_paste", "medium", description);
+  }, [activeSessionId, reportViolationToBackend]);
 
   // Bắt mọi thao tác dán (Ctrl+V, Shift+Insert, chuột phải Paste) ở mức toàn trang khi đang làm bài
   useEffect(() => {
@@ -1522,62 +1596,100 @@ export default function ExamWorkspacePage() {
     return () => document.removeEventListener("paste", handleGlobalPaste, true);
   }, [isExamActive, recordPasteAttempt]);
 
-  // Giám sát chuyển tab & rời cửa sổ (Luôn ghi nhận thống kê số lần rời tab/cửa sổ; chỉ cảnh báo/phạt khóa khi bật chặn tab)
+  // Giám sát chuyển tab & rời cửa sổ với thời gian ân hạn 4s và nhắc nhở lần đầu trước khi ghi vi phạm
   useEffect(() => {
+    const isTabSwitchAllowed =
+      proctoringConfig?.allowTabSwitch === true ||
+      (examRoomType === "lab" && proctoringConfig?.allowTabSwitch !== false);
+    const shouldPenalize = shouldBlockTabSwitch && !isTabSwitchAllowed;
+
+    const cancelPendingTabLeave = () => {
+      if (tabLeaveTimerRef.current) {
+        clearTimeout(tabLeaveTimerRef.current);
+        tabLeaveTimerRef.current = null;
+      }
+    };
+
     const recordTabOrWindowLeave = (reason: string) => {
       if (!isExamActive) return;
       // Bỏ qua sự kiện blur phát sinh khi hộp thoại chọn chia sẻ màn hình của trình duyệt đang mở
       if (isRequestingScreenShare || (isScreenShareRequired && !isScreenSharing)) return;
+      // Phòng thực hành hoặc phòng cho phép chuyển tab: không nhắc nhở và không ghi nhận vi phạm
+      if (!shouldPenalize) return;
 
       const now = Date.now();
       if (now - lastTabSwitchTsRef.current < 800) return;
       lastTabSwitchTsRef.current = now;
 
-      setTabSwitchCount((prev) => {
-        const next = prev + 1;
-        if (activeRoomId && typeof window !== "undefined") {
-          try {
-            localStorage.setItem(`exam_tab_switch_${activeRoomId}`, String(next));
-          } catch {}
+      if (tabLeaveTimerRef.current) return;
+
+      tabLeaveTimerRef.current = setTimeout(() => {
+        tabLeaveTimerRef.current = null;
+        if (!isExamActive) return;
+
+        const firedAt = Date.now();
+        const sessId = activeSessionIdRef.current || activeSessionId;
+
+        if (!tabWarnedRef.current) {
+          tabWarnedRef.current = true;
+          if (sessId && typeof window !== "undefined") {
+            try {
+              localStorage.setItem(getViolationStorageKeys(sessId).tabWarned, "true");
+            } catch {}
+          }
+          const warnMsg =
+            "Bạn vừa rời khỏi cửa sổ làm bài hơn 4 giây. Vui lòng quay lại màn hình thi — lần tiếp theo sẽ bị ghi nhận vi phạm.";
+          pushInstructorNotice("Nhắc nhở rời màn hình thi", warnMsg, "warning");
+          showToast(`NHẮC NHỞ: ${warnMsg}`);
+          return;
         }
-        return next;
-      });
 
-      const isTabSwitchAllowed =
-        proctoringConfig?.allowTabSwitch === true ||
-        (examRoomType === "lab" && proctoringConfig?.allowTabSwitch !== false);
-      const shouldPenalize = shouldBlockTabSwitch && !isTabSwitchAllowed;
+        if (firedAt - lastTabViolationTsRef.current < 10000) return;
+        lastTabViolationTsRef.current = firedAt;
 
-      if (shouldPenalize) {
-        showToast("CẢNH BÁO QUY CHẾ: Rời khỏi cửa sổ bài thi (Chuyển tab)!");
-      }
-      // Lưu đầy đủ số liệu lên backend (dùng severity='low' khi phòng Lab cho phép rời tab để không cộng điểm rủi ro khóa bài)
-      reportViolationToBackend(
-        "tab_switch",
-        shouldPenalize ? "medium" : "low",
-        reason,
-      );
+        setTabSwitchCount((prev) => {
+          const next = prev + 1;
+          if (sessId && typeof window !== "undefined") {
+            try {
+              localStorage.setItem(getViolationStorageKeys(sessId).tab, String(next));
+            } catch {}
+          }
+          return next;
+        });
+
+        showToast("CẢNH BÁO QUY CHẾ: Rời khỏi cửa sổ bài thi quá thời gian cho phép!");
+        void reportViolationToBackend("tab_switch", "medium", reason);
+      }, 4000);
     };
 
     function handleVisibilityChange() {
       if (document.hidden) {
-        recordTabOrWindowLeave("Sinh viên chuyển tab hoặc ẩn cửa sổ làm bài.");
+        recordTabOrWindowLeave("Sinh viên chuyển tab hoặc ẩn cửa sổ làm bài hơn 4 giây.");
+      } else {
+        cancelPendingTabLeave();
       }
     }
 
     function handleWindowBlur() {
-      recordTabOrWindowLeave("Sinh viên chuyển tiêu điểm rời khỏi cửa sổ làm bài.");
+      recordTabOrWindowLeave("Sinh viên chuyển tiêu điểm rời khỏi cửa sổ làm bài hơn 4 giây.");
+    }
+
+    function handleWindowFocus() {
+      cancelPendingTabLeave();
     }
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("blur", handleWindowBlur);
+    window.addEventListener("focus", handleWindowFocus);
     return () => {
+      cancelPendingTabLeave();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("blur", handleWindowBlur);
+      window.removeEventListener("focus", handleWindowFocus);
     };
   }, [
     isExamActive,
-    activeRoomId,
+    activeSessionId,
     shouldBlockTabSwitch,
     proctoringConfig,
     examRoomType,
@@ -1603,17 +1715,18 @@ export default function ExamWorkspacePage() {
 
       if (shouldRecordViolation && !isLocked) {
         showToast("CẢNH BÁO QUY CHẾ: Bạn vừa dừng chia sẻ màn hình! Hành vi này đã được ghi nhận vi phạm.");
-        reportViolationToBackend(
+        void reportViolationToBackend(
           "tab_switch",
           proctoringConfig?.tabSwitchSeverity || "high",
           "Sinh viên dừng chia sẻ màn hình làm bài trong phiên thi."
         );
 
+        const sessId = activeSessionIdRef.current || activeSessionId;
         setTabSwitchCount((prev) => {
           const next = prev + 1;
-          if (activeRoomId && typeof window !== "undefined") {
+          if (sessId && typeof window !== "undefined") {
             try {
-              localStorage.setItem(`exam_tab_switch_${activeRoomId}`, String(next));
+              localStorage.setItem(getViolationStorageKeys(sessId).tab, String(next));
             } catch {}
           }
           return next;
@@ -1622,7 +1735,7 @@ export default function ExamWorkspacePage() {
     }
 
     wasScreenSharingRef.current = isScreenSharing;
-  }, [isScreenSharing, examState, isScreenShareRequired, shouldBlockTabSwitch, proctoringConfig, isLocked, activeRoomId]);
+  }, [isScreenSharing, examState, isScreenShareRequired, shouldBlockTabSwitch, proctoringConfig, isLocked, activeSessionId, reportViolationToBackend]);
 
   const codeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [autocompleteItems, setAutocompleteItems] = useState<CodeSuggestionItem[]>([]);
@@ -1786,11 +1899,9 @@ export default function ExamWorkspacePage() {
     const lineCount = countPasteLines(pastedText);
     if (lineCount > MAX_ALLOWED_PASTE_LINES) {
       e.preventDefault();
-      showToast(
-        `Chỉ được phép dán tối đa ${MAX_ALLOWED_PASTE_LINES} dòng mỗi lần (nội dung dán có ${lineCount} dòng).`
-      );
       recordPasteAttempt(
-        `Sinh viên cố gắng dán ${lineCount} dòng mã nguồn (vượt mức tối đa ${MAX_ALLOWED_PASTE_LINES} dòng/lần).`
+        `Sinh viên cố gắng dán ${lineCount} dòng mã nguồn (vượt mức tối đa ${MAX_ALLOWED_PASTE_LINES} dòng/lần).`,
+        lineCount,
       );
     }
   }
@@ -1818,6 +1929,27 @@ export default function ExamWorkspacePage() {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+  };
+
+  const handleRequestExamCamExempt = async () => {
+    if (!activeRoomId || examCamExemptReqStatus !== "idle") return;
+    setExamCamExemptReqStatus("sending");
+    try {
+      await fetchWithAuth(`/api/v1/support`, {
+        method: "POST",
+        body: JSON.stringify({
+          room_id: activeRoomId,
+          session_id: activeSessionIdRef.current || activeSessionId || undefined,
+          issue_type: "technical",
+          message: "[Yêu cầu miễn Camera] Sinh viên bị hư/mất camera trong lúc làm bài thi.",
+        }),
+      });
+      setExamCamExemptReqStatus("sent");
+      showToast("Đã gửi yêu cầu miễn Camera tới Giảng viên. Vui lòng giữ nguyên màn hình!");
+    } catch (err: any) {
+      setExamCamExemptReqStatus("idle");
+      showToast(err?.message || "Không thể gửi yêu cầu miễn Camera lúc này.");
+    }
   };
 
   const handleRequestInstructorHelp = async () => {
@@ -2071,8 +2203,12 @@ export default function ExamWorkspacePage() {
         // Giữ lại exam_paste_ & exam_tab_switch_ để màn hình Hoàn thành luôn hiển thị đúng số liệu kể cả khi F5
         localStorage.setItem(`oculide_submitted_room_${activeRoomId}`, "true");
         localStorage.removeItem(`exam_start_timestamp_${activeRoomId}`);
-        localStorage.removeItem(`exam_locked_${activeRoomId}`);
-        localStorage.removeItem(`exam_unlock_baseline_${activeRoomId}`);
+        const sessId = activeSessionIdRef.current || activeSessionId;
+        if (sessId) {
+          const keys = getViolationStorageKeys(sessId);
+          localStorage.removeItem(keys.locked);
+          localStorage.removeItem(keys.baseline);
+        }
         sessionStorage.removeItem("oculide_student_pending_exam");
       }
 
@@ -2263,22 +2399,31 @@ export default function ExamWorkspacePage() {
         {/* Thanh Giám sát vi phạm + Đếm ngược + Nút Nộp bài */}
         <div className="flex items-center gap-2.5 sm:gap-3">
           
-          {/* Bộ đếm vi phạm */}
-          <div className="hidden sm:flex items-center gap-1.5 rounded-md bg-slate-50 border border-slate-300 px-3 py-1.5 text-xs dark:bg-[#221e27] dark:border-white/10">
-            <span className="text-[#5a565e] dark:text-[#b0a7aa]">Vi phạm:</span>
-            <span
-              className={`font-mono font-bold px-2 py-0.5 rounded text-xs ${
-                effectiveViolations >= maxViolationsAllowed
-                  ? "bg-rose-700 text-white"
-                  : effectiveViolations > 0
-                  ? "bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300"
-                  : "bg-emerald-100 text-emerald-900 dark:bg-emerald-500/10 dark:text-emerald-400"
-              }`}
-              title={unlockViolationBaseline > 0 ? `Tổng tích lũy từ đầu ca: ${totalViolations}` : undefined}
-            >
-              {effectiveViolations} / {maxViolationsAllowed}
-            </span>
-          </div>
+          {/* Bộ đếm vi phạm (chỉ hiển thị ngưỡng khóa với phòng thi có auto-lock; phòng thực hành hiển thị chế độ Thực hành) */}
+          {isAutoLockEnabled ? (
+            <div className="hidden sm:flex items-center gap-1.5 rounded-md bg-slate-50 border border-slate-300 px-3 py-1.5 text-xs dark:bg-[#221e27] dark:border-white/10">
+              <span className="text-[#5a565e] dark:text-[#b0a7aa]">Vi phạm:</span>
+              <span
+                className={`font-mono font-bold px-2 py-0.5 rounded text-xs ${
+                  effectiveViolations >= maxViolationsAllowed
+                    ? "bg-rose-700 text-white"
+                    : effectiveViolations > 0
+                    ? "bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300"
+                    : "bg-emerald-100 text-emerald-900 dark:bg-emerald-500/10 dark:text-emerald-400"
+                }`}
+                title={unlockViolationBaseline > 0 ? `Tổng tích lũy từ đầu ca: ${totalLockViolations}` : undefined}
+              >
+                {effectiveViolations} / {maxViolationsAllowed}
+              </span>
+            </div>
+          ) : (
+            <div className="hidden sm:flex items-center gap-1.5 rounded-md bg-slate-50 border border-slate-300 px-3 py-1.5 text-xs dark:bg-[#221e27] dark:border-white/10">
+              <span className="text-[#5a565e] dark:text-[#b0a7aa]">Chế độ:</span>
+              <span className="font-mono font-bold px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-900 dark:bg-emerald-500/10 dark:text-emerald-400">
+                Thực hành
+              </span>
+            </div>
+          )}
 
           {/* Đồng hồ đếm ngược */}
           <div
@@ -2710,9 +2855,24 @@ export default function ExamWorkspacePage() {
                         </button>
                       </div>
                     ) : (
-                      <div className="flex flex-col items-center justify-center gap-1 text-slate-500">
-                        <Camera size={22} className="animate-pulse" />
-                        <span className="text-[9px] font-mono">Đang kết nối camera...</span>
+                      <div className="flex flex-col items-center justify-center gap-1.5 px-2 text-center text-slate-400">
+                        <Camera size={20} className="animate-pulse text-slate-500" />
+                        <span className="text-[9px] font-mono leading-tight">Đang kết nối camera...</span>
+                        {activeRoomId && !isCameraExemptForMe && (
+                          <button
+                            type="button"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            disabled={examCamExemptReqStatus !== "idle"}
+                            onClick={handleRequestExamCamExempt}
+                            className="rounded border border-amber-500/40 bg-amber-500/20 px-2 py-0.5 text-[9px] font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-60 transition cursor-pointer"
+                          >
+                            {examCamExemptReqStatus === "sent"
+                              ? "Đã xin miễn Cam"
+                              : examCamExemptReqStatus === "sending"
+                              ? "Đang gửi..."
+                              : "Hư cam? Xin miễn"}
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -2736,6 +2896,14 @@ export default function ExamWorkspacePage() {
               playsInline
               muted
               style={{ position: "fixed", left: -9999, top: -9999, width: 320, height: 240, opacity: 0, pointerEvents: "none" }}
+              aria-hidden="true"
+            />
+            <video
+              ref={localScreenRef}
+              autoPlay
+              playsInline
+              muted
+              style={{ position: "fixed", left: -9999, top: -9999, width: 640, height: 360, opacity: 0, pointerEvents: "none" }}
               aria-hidden="true"
             />
 
@@ -3196,7 +3364,7 @@ export default function ExamWorkspacePage() {
               </h2>
               {unlockViolationBaseline > 0 && (
                 <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                  (Tổng vi phạm tích lũy trong ca: {totalViolations})
+                  (Tổng vi phạm quy chế tích lũy: {totalLockViolations})
                 </p>
               )}
               <p className="text-xs text-slate-500 dark:text-[#a59fa3] leading-relaxed">

@@ -36,7 +36,7 @@ import {
   downloadStudentSampleTemplate,
 } from '../excelParser';
 
-const SEMESTERS = ['HK1 2026–2027', 'HK2 2026–2027', 'HKT 2026-27', 'HKT 2025-26'];
+const SEMESTERS: string[] = [];
 
 export default function CreateClassPage() {
   const router = useRouter();
@@ -47,14 +47,19 @@ export default function CreateClassPage() {
   const [courseCode, setCourseCode] = useState('');
   const [sectionCode, setSectionCode] = useState('');
   const [className, setClassName] = useState('');
-  const [semester, setSemester] = useState('HK1 2026–2027');
+  const [semester, setSemester] = useState('');
   const [dbSemesters, setDbSemesters] = useState<string[]>([]);
+  const [dbSemesterDates, setDbSemesterDates] = useState<Record<string, { start: string; end: string }>>({});
   const [credits, setCredits] = useState<number | ''>(3);
   const [description, setDescription] = useState('');
 
   // Thời gian bắt đầu, kết thúc, số buổi học, giờ học theo tín chỉ (Bắt buộc để tự động đóng lớp)
-  const [startDate, setStartDate] = useState('2026-09-01');
-  const [endDate, setEndDate] = useState('2027-01-15');
+  const [startDate, setStartDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [endDate, setEndDate] = useState(() => {
+    const d = new Date();
+    d.setMonth(d.getMonth() + 4);
+    return d.toISOString().slice(0, 10);
+  });
   const [totalSessions, setTotalSessions] = useState<number | ''>(15);
   const [creditHours, setCreditHours] = useState<number | ''>(45);
 
@@ -63,7 +68,7 @@ export default function CreateClassPage() {
     Array<{ id: number; name: string; email: string; code?: string }>
   >([]);
   const [selectedInstructorId, setSelectedInstructorId] = useState<number | null>(null);
-  const [selectedLecturerName, setSelectedLecturerName] = useState('TS. Huỳnh Bá Diệu');
+  const [selectedLecturerName, setSelectedLecturerName] = useState('');
   const [isLoadingInstructors, setIsLoadingInstructors] = useState(false);
 
   // Danh sách sinh viên
@@ -301,8 +306,21 @@ export default function CreateClassPage() {
           const list = await listRes.json();
           if (Array.isArray(list) && list.length > 0) {
             const names = list.map((item: any) => item.ten_hoc_ky || item.ma_hoc_ky);
+            const dateMap: Record<string, { start: string; end: string }> = {};
+            list.forEach((item: any) => {
+              const nameKey = item.ten_hoc_ky || item.ma_hoc_ky;
+              const sRaw = item.ngay_bat_dau || item.start_date;
+              const eRaw = item.ngay_ket_thuc || item.end_date;
+              if (nameKey && sRaw && eRaw) {
+                dateMap[nameKey] = {
+                  start: String(sRaw).slice(0, 10),
+                  end: String(eRaw).slice(0, 10),
+                };
+              }
+            });
             setDbSemesters(names);
-            
+            setDbSemesterDates(dateMap);
+
             // Tự động nhận diện học kỳ hiện tại theo công thức
             let detectedSem: string | null = null;
             if (curRes && curRes.ok) {
@@ -314,10 +332,13 @@ export default function CreateClassPage() {
               detectedSem = matchInList ? (matchInList.ten_hoc_ky || matchInList.ma_hoc_ky) : null;
             }
 
-            if (detectedSem && names.includes(detectedSem)) {
-              setSemester(detectedSem);
-            } else if (names.length > 0) {
-              setSemester(names[0]);
+            const chosenSem = detectedSem && names.includes(detectedSem) ? detectedSem : names[0] || '';
+            if (chosenSem) {
+              setSemester(chosenSem);
+              if (dateMap[chosenSem]) {
+                setStartDate(dateMap[chosenSem].start);
+                setEndDate(dateMap[chosenSem].end);
+              }
             }
           }
         }
@@ -603,7 +624,7 @@ export default function CreateClassPage() {
     const id = classCode.trim().toUpperCase();
     const name = className.trim();
     const sem = semester.trim();
-    const gv = selectedLecturerName.trim() || 'TS. Huỳnh Bá Diệu';
+    const gv = selectedLecturerName.trim() || 'Chưa phân công';
 
     if (!id) {
       setErrorMessage('Vui lòng nhập Mã lớp học phần (ví dụ: CMU-CS 316 AIS).');
@@ -941,7 +962,14 @@ export default function CreateClassPage() {
                       </label>
                       <select
                         value={semester}
-                        onChange={(e) => setSemester(e.target.value)}
+                        onChange={(e) => {
+                          const nextSem = e.target.value;
+                          setSemester(nextSem);
+                          if (dbSemesterDates[nextSem]) {
+                            setStartDate(dbSemesterDates[nextSem].start);
+                            setEndDate(dbSemesterDates[nextSem].end);
+                          }
+                        }}
                         className="h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 outline-none transition focus:border-slate-900 focus:ring-1 focus:ring-slate-900/20 dark:border-white/10 dark:bg-neutral-950 dark:text-white"
                       >
                         {(dbSemesters.length > 0 ? dbSemesters : SEMESTERS).map((sem) => (

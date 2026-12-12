@@ -25,7 +25,13 @@ echo [OK] Docker Desktop dang hoat dong tot.
 
 :: 2. Nap bien moi truong tu backend\.env (dong bo MSSQL_SA_PASSWORD, JWT, CORS) & khoi dong Container Production
 echo.
-echo [*] 2/3. Dang dong bo cau hinh ^& khoi dong Docker (Database, Redis, Backend, Workers, Frontend Production)...
+set "BUILD_FLAG="
+if /i "%~1"=="--build" (
+    set "BUILD_FLAG=--build"
+    echo [*] 2/3. Dang dong bo cau hinh ^& BUILD lai Docker ^(che do --build^)...
+) else (
+    echo [*] 2/3. Dang dong bo cau hinh ^& khoi dong nhanh Docker ^(dung: start_demo.bat --build neu can build lai code^)...
+)
 set "DOCKER_BUILDKIT=1"
 set "COMPOSE_DOCKER_CLI_BUILD=1"
 
@@ -45,13 +51,17 @@ set "COMPOSE_CMD=docker compose"
 docker compose version >nul 2>&1
 if errorlevel 1 set "COMPOSE_CMD=docker-compose"
 
-%COMPOSE_CMD% up -d --build --remove-orphans
+%COMPOSE_CMD% up -d %BUILD_FLAG% --remove-orphans
 if errorlevel 1 (
     echo [LOI] Khong the khoi dong Docker Compose. Vui long kiem tra log.
     pause
     exit /b 1
 )
-echo [OK] Toan bo 6/6 container Docker da duoc build va khoi dong o che do Production.
+if defined BUILD_FLAG (
+    echo [OK] Toan bo 6/6 container Docker da duoc build va khoi dong o che do Production.
+) else (
+    echo [OK] Toan bo 6/6 container Docker da duoc khoi dong nhanh o che do Production.
+)
 
 :: 3. Kiem tra va chay Cloudflare Tunnel
 echo.
@@ -74,12 +84,28 @@ if not errorlevel 1 (
 ) else if not "%CF_BIN%"=="" (
     if exist "%USERPROFILE%\.cloudflared\config.yml" (
         echo [*] Dang khoi chay Cloudflare Tunnel theo cau hinh may local ^(.cloudflared\config.yml^)...
-        start /min "Cloudflare Tunnel (oculide.id.vn)" "%CF_BIN%" tunnel run
+        start /min "Cloudflare Tunnel (oculide.id.vn)" "%CF_BIN%" tunnel --edge-ip-version 4 run
     ) else (
         echo [*] Dang khoi chay Cloudflare Tunnel bang token du phong...
-        start /min "Cloudflare Tunnel (oculide.id.vn)" "%CF_BIN%" tunnel run --token eyJhIjoiMWRjM2U4ZDI5Mjg1MzlmZDEzZmFkMTgzZTNkZDJjMGQiLCJ0IjoiMmNkZjc5OTctZGQ4OS00NjliLTliNmUtZjVhNWIyN2IyZGM2IiwicyI6Ik9UUTFaVGhoWVdNdE16ZzRZeTAwWVRBekxUbGtNalV0WkdRMllXRmtObUpoTkRRMSJ9
+        start /min "Cloudflare Tunnel (oculide.id.vn)" "%CF_BIN%" tunnel --edge-ip-version 4 run --token eyJhIjoiMWRjM2U4ZDI5Mjg1MzlmZDEzZmFkMTgzZTNkZDJjMGQiLCJ0IjoiMmNkZjc5OTctZGQ4OS00NjliLTliNmUtZjVhNWIyN2IyZGM2IiwicyI6Ik9UUTFaVGhoWVdNdE16ZzRZeTAwWVRBekxUbGtNalV0WkdRMllXRmtObUpoTkRRMSJ9
     )
-    timeout /t 4 /nobreak >nul
+    set "CF_READY=0"
+    echo [*] Dang cho Cloudflare Tunnel ket noi san sang...
+    for /l %%i in (1,1,20) do (
+        if "!CF_READY!"=="0" (
+            curl -fsS --max-time 2 http://127.0.0.1:20241/ready >nul 2>&1
+            if not errorlevel 1 (
+                set "CF_READY=1"
+            ) else (
+                timeout /t 1 /nobreak >nul
+            )
+        )
+    )
+    if "!CF_READY!"=="1" (
+        echo [OK] Cloudflare Tunnel da ket noi san sang.
+    ) else (
+        echo [CANH BAO] Cloudflare Tunnel van dang khoi tao ^(qua 20s^), se tiep tuc mo trinh duyet...
+    )
     set "TUNNEL_FOUND=1"
 ) else (
     echo [THONG BAO] Khong tim thay cloudflared.exe tren may nay. He thong van hoat dong tot tren Localhost.

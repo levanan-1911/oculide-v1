@@ -25,6 +25,7 @@ import {
   Sparkles,
   Eye,
   Info,
+  Unlock,
 } from 'lucide-react';
 
 export interface StudentDetailInfo {
@@ -35,6 +36,7 @@ export interface StudentDetailInfo {
   statusText: string;
   isLate?: boolean;
   isLocked?: boolean;
+  isAbsent?: boolean;
   violationsCount: number;
   entryTime: string;
   fps: number;
@@ -61,11 +63,13 @@ interface StudentDetailModalProps {
   sessionType: 'LAB' | 'EXAM';
   requireCamera: boolean;
   isCameraExempt?: boolean;
+  environmentLabel?: string;
   videoTrack?: any;
   screenTrack?: any;
   onSendNotice: (studentId: string, studentName: string) => void;
   onRecordViolation: (studentId: string) => void;
   onToggleCameraExempt?: (student: StudentDetailInfo, exempt: boolean) => void;
+  onUnlockStudent?: (student: StudentDetailInfo) => void;
   onNextStudent?: () => void;
   onPrevStudent?: () => void;
 }
@@ -77,11 +81,13 @@ export default function StudentDetailModal({
   sessionType,
   requireCamera,
   isCameraExempt = false,
+  environmentLabel,
   videoTrack,
   screenTrack,
   onSendNotice,
   onRecordViolation,
   onToggleCameraExempt,
+  onUnlockStudent,
   onNextStudent,
   onPrevStudent,
 }: StudentDetailModalProps) {
@@ -310,10 +316,12 @@ export default function StudentDetailModal({
                   <div className="absolute top-1 left-1.5 flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.2 text-[9px] font-mono text-white">
                     <span
                       className={`h-1 w-1 rounded-full ${
-                        hasAlert ? 'bg-slate-800' : 'bg-stone-300'
+                        hasAlert ? 'bg-rose-400' : videoTrack ? 'bg-emerald-400' : 'bg-stone-400'
                       }`}
                     />
-                    <span>CAM • {student.fps} FPS</span>
+                    <span>
+                      {videoTrack ? (student.fps > 0 ? `CAM • ${student.fps} FPS` : 'CAM • LIVE') : 'CAM • TẮT'}
+                    </span>
                   </div>
 
                   <div className="absolute bottom-1 left-1.5 bg-black/80 px-1.5 py-0.2 rounded text-[9px] font-serif font-bold text-white truncate max-w-[120px]">
@@ -346,8 +354,12 @@ export default function StudentDetailModal({
                   <Video className="h-10 w-10 text-stone-700" />
                 )}
                 <div className="absolute top-2 left-2 flex items-center gap-1.5 rounded bg-black/80 px-2 py-0.5 text-[10px] font-mono text-white">
-                  <span className="h-1.5 w-1.5 rounded-full bg-stone-300" />
-                  <span>WEBCAM THÍ SINH • 1080p ({student.fps} FPS)</span>
+                  <span className={`h-1.5 w-1.5 rounded-full ${videoTrack ? 'bg-emerald-400' : 'bg-stone-400'}`} />
+                  <span>
+                    {videoTrack
+                      ? `WEBCAM THÍ SINH • ${student.fps > 0 ? `${student.fps} FPS` : 'LIVE'}`
+                      : 'WEBCAM THÍ SINH • CHƯA BẬT'}
+                  </span>
                 </div>
                 <div
                   className={`absolute inset-8 rounded border pointer-events-none ${
@@ -378,6 +390,17 @@ export default function StudentDetailModal({
                   <Camera className="h-4 w-4 text-stone-300" />
                   Chụp ảnh bằng chứng
                 </button>
+
+                {student.isLocked && onUnlockStudent && (
+                  <button
+                    type="button"
+                    onClick={() => onUnlockStudent(student)}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-700 px-3.5 py-2 text-xs font-serif font-bold text-white transition shadow-sm cursor-pointer"
+                  >
+                    <Unlock className="h-4 w-4" />
+                    Mở khóa bài thi
+                  </button>
+                )}
 
                 {onToggleCameraExempt && student.userId && (
                   <button
@@ -460,7 +483,10 @@ export default function StudentDetailModal({
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-stone-400">Môi trường thi:</span>
-                <strong className="text-stone-200">Kiosk Mode (Khóa tab)</strong>
+                <strong className="text-stone-200">
+                  {environmentLabel ||
+                    (sessionType === 'EXAM' ? 'Khóa toàn màn hình (Chặn chuyển tab)' : 'Thực hành tự do')}
+                </strong>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-stone-400">Thời gian vào phòng:</span>
@@ -542,8 +568,12 @@ export default function StudentDetailModal({
                       <span
                         className={`mt-1 h-1.5 w-1.5 rounded-full shrink-0 ${
                           evt.type === 'critical'
-                            ? 'bg-brand'
-                            : 'bg-stone-400'
+                            ? 'bg-rose-500'
+                            : evt.type === 'warning'
+                            ? 'bg-amber-400'
+                            : evt.type === 'code'
+                            ? 'bg-emerald-400'
+                            : 'bg-sky-400'
                         }`}
                       />
                       <div className="min-w-0 flex-1">

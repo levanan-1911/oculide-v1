@@ -737,6 +737,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                        u.email AS student_email,
                        CASE 
                            WHEN pl.status IN ('completed', 'da_nop', 'submitted') THEN 'completed'
+                           WHEN pl.status IN ('locked', 'bi_khoa') THEN 'locked'
                            WHEN pl.status = 'pending_late' THEN 'pending_late'
                            WHEN pl.status = 'rejected_late' THEN 'absent'
                            WHEN pl.status IN ('late', 'muon', 'diem_danh_muon') THEN 'late'
@@ -776,6 +777,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                        u.email AS student_email,
                        CASE 
                            WHEN pl.status IN ('completed', 'da_nop', 'submitted') THEN 'completed'
+                           WHEN pl.status IN ('locked', 'bi_khoa') THEN 'locked'
                            WHEN pl.status = 'pending_late' THEN 'pending_late'
                            WHEN pl.status = 'rejected_late' THEN 'absent'
                            WHEN pl.status IN ('late', 'muon', 'diem_danh_muon') THEN 'late'

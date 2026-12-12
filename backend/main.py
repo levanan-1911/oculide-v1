@@ -412,7 +412,10 @@ app.include_router(notifications.router, prefix="/api/notifications", tags=["Not
 
 # Phục vụ ảnh Webcam Snapshots có xác thực JWT (Header hoặc Cookie) & kiểm tra phân quyền (chống lộ PII)
 uploads_dir = os.getenv("UPLOADS_DIR") or os.path.join(os.path.dirname(__file__), "uploads")
-os.makedirs(os.path.join(uploads_dir, "snapshots"), exist_ok=True)
+try:
+    os.makedirs(os.path.join(uploads_dir, "snapshots"), exist_ok=True)
+except OSError as exc:
+    logger.error("Không thể khởi tạo thư mục snapshots tại %s: %s", uploads_dir, exc)
 _SNAPSHOT_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$")
 _SNAPSHOT_META_RE = re.compile(r"^(?:snap|vio)_s(\d+)_u(\d+)_")
 
@@ -591,9 +594,17 @@ async def websocket_endpoint(
                         continue
                     target_student_id = message.get("student_id")
                     if target_student_id:
+                        try:
+                            from database.session_db import get_sessions_by_student, update_session_status
+                            for s in get_sessions_by_student(int(target_student_id), room_id=room_id, active_only=False):
+                                if str(s.get("status") or "").lower() in ("locked", "bi_khoa"):
+                                    update_session_status(s["session_id"], "active")
+                        except Exception:
+                            pass
                         await manager.send_personal_message(
                             json.dumps({
                                 "type": "student_unlocked",
+                                "room_id": room_id,
                                 "student_id": int(target_student_id),
                                 "unlocked_by": token_user_id,
                             }),

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { refreshAccessToken } from '@/services/apiClient';
+import { notifyInstructorProfileUpdated } from '@/utils/instructorProfile';
 
 interface AuthGuardProps {
   children: React.ReactNode;
@@ -133,6 +134,7 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
             if (cancelled) return;
             const mergedUser = { ...localUser, ...meData };
             localStorage.setItem('oculide_user', JSON.stringify(mergedUser));
+            notifyInstructorProfileUpdated();
             if (meData?.role) {
               effectiveRole = String(meData.role).toLowerCase();
             }

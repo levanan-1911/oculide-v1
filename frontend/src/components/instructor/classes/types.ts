@@ -104,6 +104,7 @@ export interface QuestionTemplate {
 
 export interface RoomAttendee {
   studentId: string;
+  userId?: number;
   studentName: string;
   studentEmail: string;
   status: 'waiting' | 'in_exam' | 'absent' | 'late' | 'pending_late';

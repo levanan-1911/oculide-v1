@@ -27,6 +27,18 @@ export interface SentAnnouncement {
   timestamp: string;
 }
 
+export interface SupportAlertItem {
+  requestId: number;
+  roomId: string;
+  roomCode: string;
+  studentId: number;
+  studentName: string;
+  studentCode: string;
+  issueType: string;
+  message: string;
+  timestamp: string;
+}
+
 export interface MonitoringSessionInfo {
   id: string;
   roomCode: string;
@@ -46,6 +58,7 @@ interface MonitoringContextType {
   setSessionType: (type: 'LAB' | 'EXAM') => void;
   setRequireCamera: (req: boolean) => void;
   violations: ViolationAlert[];
+  supportRequests: SupportAlertItem[];
   announcements: SentAnnouncement[];
   activeToast: ViolationAlert | null;
   extendSession: (minutes: number, reason?: string, notify?: boolean) => void;
@@ -109,6 +122,7 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
   }, []);
 
   const [violations, setViolations] = useState<ViolationAlert[]>([]);
+  const [supportRequests, setSupportRequests] = useState<SupportAlertItem[]>([]);
   const [announcements, setAnnouncements] = useState<SentAnnouncement[]>([]);
 
   const [activeToast, setActiveToast] = useState<ViolationAlert | null>(null);
@@ -131,6 +145,7 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
             requireCamera: prev.requireCamera, // Bảo lưu lựa chọn camera của người dùng
           }));
           setViolations([]);
+          setSupportRequests([]);
           setActiveToast(null);
           return;
         }
@@ -217,8 +232,33 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
                   : v.review_status === 'dismissed' || v.review_status === 'rejected'
                   ? 'dismissed'
                   : 'pending',
+              snapshotUrl: v.snapshot_url || null,
             }));
             setViolations(mapped);
+          }
+
+          const openSupport = await fetchWithAuth<any[]>(
+            `/api/v1/support/room/${running.room_id}?status=open`
+          ).catch(() => []);
+          if (!isCancelled && Array.isArray(openSupport)) {
+            const mappedSupport: SupportAlertItem[] = openSupport.map((req: any) => ({
+              requestId: Number(req.request_id),
+              roomId: String(running.room_id),
+              roomCode: running.room_code || '',
+              studentId: Number(req.student_id || 0),
+              studentName: req.student_name || `Sinh viên #${req.student_id || ''}`,
+              studentCode: req.student_code || String(req.student_id || ''),
+              issueType: req.issue_type || 'permission',
+              message: req.sos_message || 'Sinh viên gửi yêu cầu hỗ trợ.',
+              timestamp: req.sent_at
+                ? new Date(req.sent_at).toLocaleTimeString('vi-VN', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })
+                : '--:--',
+            }));
+            setSupportRequests(mappedSupport);
           }
         }
       } catch {
@@ -377,6 +417,7 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
         setSessionType,
         setRequireCamera,
         violations,
+        supportRequests,
         announcements,
         activeToast,
         extendSession,

@@ -35,6 +35,10 @@ export interface StudentParseResult {
   metadata?: ClassMetadataFromExcel;
 }
 
+function normalizeHeaderCell(cell: string): string {
+  return (cell || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 // Giải mã trực tiếp tệp .xlsx (ZIP + XML chuẩn Office Open XML) ngay trên trình duyệt
 export async function extractRowsFromXlsxBuffer(buffer: ArrayBuffer): Promise<string[][]> {
   const view = new DataView(buffer);
@@ -257,6 +261,7 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
   }
 
   let rawRows: string[][] = [];
+  let rawText = '';
   try {
     const buffer = await file.arrayBuffer();
     const bytes = new Uint8Array(buffer);
@@ -270,8 +275,8 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
     if (isZipSignature) {
       rawRows = await extractRowsFromXlsxBuffer(buffer);
     } else {
-      const text = new TextDecoder('utf-8').decode(buffer);
-      rawRows = parseTextToRows(text);
+      rawText = new TextDecoder('utf-8').decode(buffer);
+      rawRows = parseTextToRows(rawText);
     }
   } catch (err) {
     return {
@@ -301,13 +306,14 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
   // 1. Quét tìm dòng tiêu đề thật sự (Bỏ qua các dòng quốc hiệu, tiêu ngữ, tên trường phía trên)
   let headerRowIndex = -1;
   for (let i = 0; i < Math.min(rawRows.length, 15); i++) {
-    const cells = rawRows[i].map((c) => (c || '').trim().toLowerCase());
+    const cells = rawRows[i].map(normalizeHeaderCell);
     const hasCodeCol = cells.some(
       (c) =>
         (c.includes('mã') ||
           c.includes('mssv') ||
           c.includes('code') ||
           c.includes('studentid') ||
+          c.includes('student id') ||
           c.includes('student_id') ||
           c.includes('sinh viên')) &&
         !c.includes('stt') &&
@@ -380,6 +386,27 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
     }
   }
 
+  // Hỗ trợ nhận diện mã lớp từ phần tiêu đề HTML nằm trước <table> (VD: DANH SÁCH SINH VIÊN LỚP IS-CS 211 A)
+  if (!metadata.classCode && rawText) {
+    const tableIdx = rawText.toLowerCase().indexOf('<table');
+    const preambleSource = tableIdx >= 0 ? rawText.slice(0, tableIdx) : rawText.slice(0, 500);
+    const preambleClean = preambleSource.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const preambleMatch = preambleClean.match(
+      /(?:danh\s+sách\s+sinh\s+viên\s+lớp|lớp\s+học\s+phần|lớp)\s*:?\s*([A-Z0-9][A-Z0-9\-\s]{2,30}?)(?=\s*(?:-|–|môn|học phần|sĩ số|số tc|gv|giảng viên|$))/i
+    );
+    if (preambleMatch) {
+      const fullClassCode = preambleMatch[1].trim();
+      metadata.classCode = fullClassCode;
+      const parts = fullClassCode.split(/\s+/);
+      if (parts.length >= 2) {
+        metadata.classSection = parts[parts.length - 1];
+        metadata.courseCode = parts.slice(0, -1).join(' ');
+      } else {
+        metadata.classSection = fullClassCode;
+      }
+    }
+  }
+
   // 1.2. Nhận diện Học kỳ & Năm học thông minh dựa vào từ khóa hoặc ngày tháng lập bảng
   const fullTextAllRows = rawRows.map((r) => r.join(' ')).join('\n');
   const hkExplicitMatch = fullTextAllRows.match(/(?:học kỳ|hoc ky|hk)\s*[:*]?\s*([123]|hè|he|t)\b/i);
@@ -424,7 +451,7 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
 
   const isHeaderRow = headerRowIndex >= 0;
   const maxCols = Math.max(...rawRows.map((r) => r.length), 0);
-  let headerRow = isHeaderRow ? rawRows[headerRowIndex].map((c) => c.trim().toLowerCase()) : [];
+  let headerRow = isHeaderRow ? rawRows[headerRowIndex].map(normalizeHeaderCell) : [];
   while (headerRow.length < maxCols) {
     headerRow.push('');
   }
@@ -449,7 +476,7 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
     // Tự động bỏ qua các dòng tiêu đề phụ (Sub-header điểm số, phần trăm, chia cột Họ/Tên)
     while (actualDataStartIndex < rawRows.length) {
       const nextRow = rawRows[actualDataStartIndex];
-      const nextRowLower = nextRow.map((c) => (c || '').trim().toLowerCase());
+      const nextRowLower = nextRow.map(normalizeHeaderCell);
       const hasRealCode = nextRow.some((c) =>
         /^(?:[123]\d{8,10}|SV\d{4,10}|\d{8,12})$/i.test(c.trim())
       );
@@ -483,6 +510,7 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
         (c.includes('mssv') ||
           c.includes('mã sv') ||
           c.includes('studentid') ||
+          c.includes('student id') ||
           c.includes('student_id') ||
           c.includes('mã sinh viên') ||
           c.includes('mã số sinh viên') ||
@@ -495,7 +523,22 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
     );
 
     firstNameIdx = headerRow.findIndex(
-      (c, idx) => idx !== codeIdx && (c === 'họ' || c === 'ho' || c === 'firstname' || c === 'first_name')
+      (c, idx) =>
+        idx !== codeIdx &&
+        (c === 'họ' ||
+          c === 'ho' ||
+          c === 'họ lót' ||
+          c === 'ho lot' ||
+          c === 'họ đệm' ||
+          c === 'ho dem' ||
+          c === 'họ và đệm' ||
+          c === 'ho va dem' ||
+          c === 'họ và tên đệm' ||
+          c === 'ho va ten dem' ||
+          c === 'họ và chữ đệm' ||
+          c === 'firstname' ||
+          c === 'first name' ||
+          c === 'first_name')
     );
     middleNameIdx = headerRow.findIndex(
       (c, idx) =>
@@ -505,6 +548,7 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
           c.includes('ten dem') ||
           c.includes('chữ đệm') ||
           c === 'middlename' ||
+          c === 'middle name' ||
           c === 'middle_name')
     );
     lastNameIdx = headerRow.findIndex(
@@ -512,7 +556,7 @@ export async function parseStudentFile(file: File): Promise<StudentParseResult> 
         idx !== codeIdx &&
         idx !== firstNameIdx &&
         idx !== middleNameIdx &&
-        (c === 'tên' || c === 'ten' || c === 'lastname' || c === 'last_name')
+        (c === 'tên' || c === 'ten' || c === 'lastname' || c === 'last name' || c === 'last_name')
     );
 
     nameIdx = headerRow.findIndex(

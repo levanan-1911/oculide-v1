@@ -57,7 +57,7 @@ export default function RoomAttendanceModal({
               ? 'pending_late'
               : rawStatus === 'late'
               ? 'late'
-              : rawStatus === 'waiting' || rawStatus === 'completed'
+              : rawStatus === 'waiting' || rawStatus === 'completed' || rawStatus === 'locked'
               ? 'present'
               : 'absent';
           return {

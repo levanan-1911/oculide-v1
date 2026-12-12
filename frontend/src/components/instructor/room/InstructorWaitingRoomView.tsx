@@ -19,6 +19,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Camera,
+  CameraOff,
   DoorOpen,
   Trash2,
   X,
@@ -86,6 +87,14 @@ export default function InstructorWaitingRoomView({
     last_submission_time?: string | null;
   }>>([]);
   const [scoreboardLoading, setScoreboardLoading] = useState(false);
+  const [cameraExemptRequests, setCameraExemptRequests] = useState<Array<{
+    request_id: number;
+    student_id: number;
+    student_name?: string;
+    student_code?: string;
+    message: string;
+    created_at?: string;
+  }>>([]);
   const [noticeTarget, setNoticeTarget] = useState<{
     type: 'all' | 'group' | 'individual';
     studentId?: string;
@@ -167,6 +176,7 @@ export default function InstructorWaitingRoomView({
 
         const realAttendees: RoomAttendee[] = (data.attendees || []).map((a: any) => ({
           studentId: String(a.student_id),
+          userId: a.user_id ? Number(a.user_id) : undefined,
           studentName: a.student_name,
           studentEmail: a.student_email || '',
           status:
@@ -174,7 +184,7 @@ export default function InstructorWaitingRoomView({
               ? 'pending_late'
               : a.status === 'late'
               ? 'late'
-              : a.status === 'waiting' || a.status === 'completed'
+              : a.status === 'waiting' || a.status === 'completed' || a.status === 'locked'
               ? 'waiting'
               : 'absent',
           joinedAt: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : undefined,
@@ -217,6 +227,31 @@ export default function InstructorWaitingRoomView({
 
         setRoom(realRoom);
         setAttendees(realAttendees);
+
+        if (data.room_id) {
+          try {
+            const supRows = await fetchWithAuth<Array<{
+              request_id: number;
+              student_id: number;
+              student_name?: string;
+              student_code?: string;
+              issue_type?: string;
+              message: string;
+              created_at?: string;
+            }>>(`/api/v1/support/room/${data.room_id}?status=open`);
+            if (!isCancelled && Array.isArray(supRows)) {
+              const camReqs = supRows.filter(
+                (r) =>
+                  r.issue_type === 'technical' ||
+                  String(r.message || '').toLowerCase().includes('camera') ||
+                  String(r.message || '').toLowerCase().includes('miễn cam')
+              );
+              setCameraExemptRequests(camReqs);
+            }
+          } catch {
+            // ignore support polling error
+          }
+        }
       } catch (err) {
         if (!isCancelled) {
           setLobbyLoadError(
@@ -390,6 +425,67 @@ export default function InstructorWaitingRoomView({
       (room.status === 'in_progress' && Number.isFinite(endTimeMs) && endTimeMs <= Date.now())
     )
   );
+
+  const handleCameraExemptDecision = async (
+    studentUserId: number,
+    approve: boolean,
+    requestId?: number,
+    studentName?: string
+  ) => {
+    if (!rawRoomId || !studentUserId) return;
+    try {
+      if (approve) {
+        const res = await fetchWithAuth<{ proctoring_config?: any }>(
+          `/api/v1/rooms/${rawRoomId}/proctoring-config`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              student_id: studentUserId,
+              camera_exempt: true,
+              reason: 'Sinh viên báo không có / hư camera trước khi vào phòng',
+            }),
+          }
+        );
+        if (res?.proctoring_config) {
+          setRoom((prev) => (prev ? { ...prev, proctoringConfig: res.proctoring_config } : prev));
+        }
+        if (requestId) {
+          await fetchWithAuth(`/api/v1/support/${requestId}/status`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: 'resolved' }),
+          }).catch(() => {});
+        }
+        showToast(`Đã duyệt miễn Camera cho ${studentName || `SV #${studentUserId}`}.`);
+      } else if (requestId) {
+        await fetchWithAuth(`/api/v1/support/${requestId}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'rejected' }),
+        });
+        showToast(`Đã từ chối yêu cầu miễn Camera của ${studentName || `SV #${studentUserId}`}.`);
+      } else {
+        const res = await fetchWithAuth<{ proctoring_config?: any }>(
+          `/api/v1/rooms/${rawRoomId}/proctoring-config`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              student_id: studentUserId,
+              camera_exempt: false,
+              reason: '',
+            }),
+          }
+        );
+        if (res?.proctoring_config) {
+          setRoom((prev) => (prev ? { ...prev, proctoringConfig: res.proctoring_config } : prev));
+        }
+        showToast(`Đã bật lại yêu cầu Camera cho ${studentName || `SV #${studentUserId}`}.`);
+      }
+      if (requestId) {
+        setCameraExemptRequests((prev) => prev.filter((r) => r.request_id !== requestId));
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Không thể cập nhật trạng thái miễn Camera.');
+    }
+  };
 
   // Toggle điểm danh thủ công: đồng bộ tức thì với Backend CSDL
   const handleToggleAttendance = async (studentId: string) => {
@@ -1119,6 +1215,50 @@ export default function InstructorWaitingRoomView({
           </div>
         </div>
 
+        {/* Banner Yêu cầu miễn Camera từ sinh viên trước khi vào phòng */}
+        {activeListTab === 'attendance' && cameraExemptRequests.length > 0 && (
+          <div className="rounded-md border border-amber-300 bg-amber-50 p-3.5 dark:border-amber-500/40 dark:bg-amber-500/10 space-y-2.5">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+              <CameraOff className="h-4 w-4 text-amber-600 dark:text-amber-300 shrink-0" />
+              <span>Có {cameraExemptRequests.length} sinh viên gửi yêu cầu miễn Camera (không có / hư webcam):</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {cameraExemptRequests.map((req) => (
+                <div
+                  key={`lobby-cam-req-${req.request_id}`}
+                  className="flex items-center justify-between gap-2 rounded-md border border-amber-200 bg-white px-3 py-2 text-xs dark:border-amber-500/30 dark:bg-neutral-900"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-bold text-slate-900 dark:text-white">
+                      {req.student_name || `Sinh viên #${req.student_id}`}
+                      {req.student_code ? ` (${req.student_code})` : ''}
+                    </p>
+                    <p className="truncate text-[11px] text-slate-600 dark:text-slate-300">
+                      {req.message}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleCameraExemptDecision(req.student_id, true, req.request_id, req.student_name)}
+                      className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                    >
+                      Duyệt miễn Cam
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCameraExemptDecision(req.student_id, false, req.request_id, req.student_name)}
+                      className="rounded border border-rose-300 bg-rose-50 px-2 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 cursor-pointer"
+                    >
+                      Từ chối
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Table */}
         {activeListTab === 'attendance' && (
           <div className="overflow-x-auto rounded-md border border-slate-200 shadow-2xs dark:border-white/10">
@@ -1174,6 +1314,26 @@ export default function InstructorWaitingRoomView({
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1.5">
+                          {(() => {
+                            const isExempt = Boolean(
+                              a.userId && (room.proctoringConfig as any)?.studentOverrides?.[String(a.userId)]?.cameraExempt
+                            );
+                            return a.userId ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleCameraExemptDecision(a.userId!, !isExempt, undefined, a.studentName)}
+                                className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold border transition cursor-pointer ${
+                                  isExempt
+                                    ? 'border-sky-300 bg-sky-50 text-sky-700 hover:bg-sky-100 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300'
+                                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-white/10 dark:bg-white/5 dark:text-slate-300'
+                                }`}
+                                title={isExempt ? 'Đang miễn camera — bấm để bật lại yêu cầu cam' : 'Miễn camera cho sinh viên không có / hư cam'}
+                              >
+                                {isExempt ? <Camera className="h-3 w-3" /> : <CameraOff className="h-3 w-3" />}
+                                <span>{isExempt ? 'Bật cam' : 'Miễn cam'}</span>
+                              </button>
+                            ) : null;
+                          })()}
                           <button
                             type="button"
                             onClick={() => handleOpenNotice({ type: 'individual', studentId: a.studentId, studentName: a.studentName })}

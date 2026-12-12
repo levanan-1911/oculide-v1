@@ -27,6 +27,11 @@ class DockerSandboxService:
             # Fallback sang Subprocess Runner nếu Docker daemon chưa sẵn sàng
             self.docker_client = None
 
+    @property
+    def docker_available(self) -> bool:
+        """Kiểm tra Docker Daemon có đang khả dụng để chạy container sandbox hay không."""
+        return self.docker_client is not None
+
     @staticmethod
     def normalize_output(text: Optional[str]) -> str:
         """

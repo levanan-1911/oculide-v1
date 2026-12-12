@@ -395,8 +395,21 @@ export default function ExamWorkspacePage() {
           setLateApprovalState('rejected');
           return;
         }
+        if (errCode === 'SESSION_LOCKED') {
+          setIsLocked(true);
+          if (activeRoomId && typeof window !== "undefined") {
+            try {
+              localStorage.setItem(`exam_locked_${activeRoomId}`, "true");
+            } catch {}
+          }
+          return;
+        }
         const errMsg = String(err?.message || err?.detail || "");
-        if (errMsg.includes("đã nộp") || errMsg.includes("không thể") || errMsg.includes("403") || errMsg.includes("Forbidden")) {
+        if (errMsg.includes("đã bị khóa") || errMsg.includes("đang bị khóa")) {
+          setIsLocked(true);
+          return;
+        }
+        if (errMsg.includes("đã nộp")) {
           localStorage.setItem(`oculide_submitted_room_${activeRoomId}`, "true");
           setExamState("completed");
           showToast("Bạn đã nộp bài thi cho phòng này. Không thể truy cập lại đề bài.");
@@ -738,6 +751,36 @@ export default function ExamWorkspacePage() {
   });
   const [helpRequested, setHelpRequested] = useState(false);
   const isExamActive = examState === "doing" && !isLocked && lateApprovalState === "none";
+  const needsScreenShareOverlay =
+    examState === "doing" &&
+    !isLoadingExam &&
+    examData.problems.length > 0 &&
+    lateApprovalState === "none" &&
+    !isLocked &&
+    isScreenShareRequired &&
+    !isScreenSharing;
+  const examProblemCountRef = useRef<number>(0);
+  examProblemCountRef.current = examData.problems.length;
+
+  const applyRemoteUnlock = useCallback(() => {
+    setIsLocked(false);
+    setHelpRequested(false);
+    const nextBaseline = totalViolationsRef.current;
+    setUnlockViolationBaseline(nextBaseline);
+    if (activeRoomId && typeof window !== "undefined") {
+      try {
+        localStorage.removeItem(`exam_locked_${activeRoomId}`);
+        localStorage.setItem(`exam_unlock_baseline_${activeRoomId}`, String(nextBaseline));
+      } catch {}
+    }
+    if (examProblemCountRef.current === 0) {
+      setExamContentReloadKey((k) => k + 1);
+    }
+    showToast("ĐÃ MỞ KHÓA: Giảng viên đã phê duyệt mở khóa từ xa!");
+  }, [activeRoomId]);
+
+  const applyRemoteUnlockRef = useRef(applyRemoteUnlock);
+  applyRemoteUnlockRef.current = applyRemoteUnlock;
 
   // Đồng bộ trạng thái khóa và số vi phạm khi activeRoomId sẵn sàng
   useEffect(() => {
@@ -899,6 +942,7 @@ export default function ExamWorkspacePage() {
 
     if (effectiveViolations >= maxViolationsAllowed && !isLocked && examState === "doing") {
       setIsLocked(true);
+      setHelpRequested(false);
       if (activeRoomId && typeof window !== "undefined") {
         try {
           localStorage.setItem(`exam_locked_${activeRoomId}`, "true");
@@ -915,12 +959,37 @@ export default function ExamWorkspacePage() {
     }
   }, [effectiveViolations, maxViolationsAllowed, isLocked, examState, activeRoomId, activeSessionId, proctoringConfig]);
 
+  // Polling dự phòng kiểm tra mở khóa khi sinh viên đang bị khóa (tránh rớt WebSocket)
+  useEffect(() => {
+    if (!isLocked || examState !== "doing" || !activeSessionId) return;
+    let cancelled = false;
+
+    const pollUnlockStatus = async () => {
+      try {
+        const sess = await fetchWithAuth<{ status?: string }>(`/api/v1/sessions/${activeSessionId}`);
+        if (cancelled || !sess) return;
+        const st = String(sess.status || "").toLowerCase();
+        if (st && st !== "locked" && st !== "bi_khoa" && st !== "disqualified" && st !== "kicked") {
+          applyRemoteUnlockRef.current();
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    };
+
+    const timer = setInterval(pollUnlockStatus, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isLocked, examState, activeSessionId]);
+
   // Bắt buộc toàn màn hình khi đang làm bài trong IDE (tôn trọng tùy chỉnh lockdownFullscreen của giảng viên)
   const isFullscreenEnforced = proctoringConfig?.lockdownFullscreen !== false;
 
-  // Tự động kích hoạt toàn màn hình nếu ca thi bật ràng buộc Lockdown; nếu trình duyệt chặn auto-fullscreen thì bật modal yêu cầu click
+  // Tự động kích hoạt toàn màn hình nếu ca thi bật ràng buộc Lockdown; chỉ chạy khi không bị modal Chia sẻ màn hình che phủ
   useEffect(() => {
-    if (!isFullscreenEnforced || !isExamActive) return;
+    if (!isFullscreenEnforced || !isExamActive || needsScreenShareOverlay) return;
 
     const enterFullscreen = async () => {
       try {
@@ -943,12 +1012,12 @@ export default function ExamWorkspacePage() {
       }
     };
     enterFullscreen();
-  }, [isFullscreenEnforced, isExamActive]);
+  }, [isFullscreenEnforced, isExamActive, needsScreenShareOverlay]);
 
   // Giám sát trạng thái toàn màn hình khi có ràng buộc Lockdown
   useEffect(() => {
     function handleFullscreenChange() {
-      if (!document.fullscreenElement && isExamActive) {
+      if (!document.fullscreenElement && isExamActive && !needsScreenShareOverlay) {
         setIsFullscreen(false);
         if (isFullscreenEnforced) {
           setShowFullscreenWarningModal(true);
@@ -967,7 +1036,7 @@ export default function ExamWorkspacePage() {
 
     document.addEventListener("fullscreenchange", handleFullscreenChange);
     return () => document.removeEventListener("fullscreenchange", handleFullscreenChange);
-  }, [isFullscreenEnforced, isExamActive]);
+  }, [isFullscreenEnforced, isExamActive, needsScreenShareOverlay]);
 
   // Đếm ngược thời gian qua custom hook
   const handleCountdownTick = useCallback(() => {
@@ -1124,18 +1193,7 @@ export default function ExamWorkspacePage() {
               msg.type === "room_unlocked"
             ) {
               if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
-                setIsLocked(false);
-                // Giữ nguyên số liệu pasteCount/tabSwitchCount để hiển thị báo cáo,
-                // chỉ nâng mốc baseline khóa để không bị khóa lại ngay lập tức sau khi mở khóa.
-                const nextBaseline = totalViolationsRef.current;
-                setUnlockViolationBaseline(nextBaseline);
-                if (activeRoomId && typeof window !== "undefined") {
-                  try {
-                    localStorage.removeItem(`exam_locked_${activeRoomId}`);
-                    localStorage.setItem(`exam_unlock_baseline_${activeRoomId}`, String(nextBaseline));
-                  } catch {}
-                }
-                showToast("ĐÃ MỞ KHÓA: Giảng viên đã phê duyệt mở khóa từ xa!");
+                applyRemoteUnlockRef.current();
               }
             } else if (
               msg.type === "ROOM_ENDED" ||
@@ -1770,15 +1828,15 @@ export default function ExamWorkspacePage() {
         method: "POST",
         body: JSON.stringify({
           room_id: activeRoomId,
-          session_id: activeSessionId || undefined,
+          session_id: activeSessionIdRef.current || activeSessionId || undefined,
           issue_type: "permission",
           message: `Yêu cầu mở khóa bài thi do vi phạm quy chế (rời tab: ${tabSwitchCount}, dán: ${pasteCount}, AI: ${aiViolationCount}).`
         })
       });
       showToast("Đã gửi yêu cầu mở khóa tới Giảng viên. Vui lòng giữ nguyên màn hình!");
-    } catch {
+    } catch (err: any) {
       setHelpRequested(false);
-      showToast("Không thể gửi yêu cầu mở khóa lúc này. Vui lòng thử lại!");
+      showToast(err?.message || "Không thể gửi yêu cầu mở khóa lúc này. Vui lòng thử lại!");
     }
   };
 
@@ -2117,7 +2175,7 @@ export default function ExamWorkspacePage() {
       )}
 
       {/* Modal Cảnh báo Thoát Toàn Màn Hình (Lockdown Enforcement) */}
-      {showFullscreenWarningModal && !isLocked && (
+      {showFullscreenWarningModal && examState === "doing" && lateApprovalState === "none" && !isLocked && !needsScreenShareOverlay && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-200">
           <div className="w-full max-w-md rounded-lg border-2 border-rose-500 bg-slate-900 p-6 text-white shadow-2xl text-center space-y-4">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-rose-500/20 text-rose-400">
@@ -2210,14 +2268,15 @@ export default function ExamWorkspacePage() {
             <span className="text-[#5a565e] dark:text-[#b0a7aa]">Vi phạm:</span>
             <span
               className={`font-mono font-bold px-2 py-0.5 rounded text-xs ${
-                totalViolations >= maxViolationsAllowed
+                effectiveViolations >= maxViolationsAllowed
                   ? "bg-rose-700 text-white"
-                  : totalViolations > 0
+                  : effectiveViolations > 0
                   ? "bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300"
                   : "bg-emerald-100 text-emerald-900 dark:bg-emerald-500/10 dark:text-emerald-400"
               }`}
+              title={unlockViolationBaseline > 0 ? `Tổng tích lũy từ đầu ca: ${totalViolations}` : undefined}
             >
-              {totalViolations} / {maxViolationsAllowed}
+              {effectiveViolations} / {maxViolationsAllowed}
             </span>
           </div>
 
@@ -2275,7 +2334,7 @@ export default function ExamWorkspacePage() {
       </header>
 
       {/* Banner cảnh báo chia sẻ màn hình bắt buộc khi đang làm bài mà chưa share */}
-      {examState === "doing" && !isScreenSharing && (
+      {examState === "doing" && isScreenShareRequired && !isScreenSharing && !needsScreenShareOverlay && !isLocked && lateApprovalState === "none" && (
         <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200 z-20">
           <div className="flex items-center gap-2">
             <Monitor className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 animate-pulse" />
@@ -2856,85 +2915,6 @@ export default function ExamWorkspacePage() {
             </div>
 
           </div>
-
-          {/* ------------------------------------------------------------------ */}
-          {/* MÀN HÌNH MÁY BỊ KHÓA / TREO BÀI THI DO VI PHẠM */}
-          {/* ------------------------------------------------------------------ */}
-          {isLocked && (
-            <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-              <div className="w-full max-w-md rounded-md border border-rose-300 bg-white dark:border-rose-500/40 dark:bg-neutral-900 p-6 shadow-xl space-y-5 text-center">
-                <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-md bg-rose-50 text-rose-700 dark:bg-rose-500/10 dark:text-rose-400 border border-rose-200 dark:border-rose-500/30">
-                  <Lock size={28} />
-                </div>
-
-                <div className="space-y-1.5">
-                  <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-3 py-1 text-xs font-bold text-rose-700 dark:bg-rose-500/10 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30">
-                    <ShieldAlert size={14} /> BÀI THI BỊ TẠM KHÓA
-                  </span>
-                  <h2 className="text-lg font-serif font-bold text-[#2A282D] dark:text-white">
-                    Đã ghi nhận 3 sự kiện vi phạm
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-[#a59fa3] leading-relaxed">
-                    Hệ thống đã tạm dừng làm bài do vượt quá số lần cảnh báo quy chế. Vui lòng liên hệ Giảng viên phụ trách để thẩm định và mở khóa.
-                  </p>
-                </div>
-
-                {/* Danh sách vi phạm */}
-                <div className="rounded-md bg-slate-50 dark:bg-[#221e27] p-3.5 border border-slate-300 dark:border-white/10 text-xs space-y-2 text-left">
-                  <p className="font-bold text-[#2A282D] dark:text-white">Nhật ký sự kiện:</p>
-                  <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
-                    <span>• Lần rời tab/cửa sổ thi:</span>
-                    <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{tabSwitchCount} lần</span>
-                  </div>
-                  <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
-                    <span>• Lần cố gắng dán code:</span>
-                    <span className="font-bold font-mono text-amber-600 dark:text-amber-400">{pasteCount} lần</span>
-                  </div>
-                  <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
-                    <span>• Cảnh báo AI Vision:</span>
-                    <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{aiViolationCount} lần</span>
-                  </div>
-                </div>
-
-                {/* Hướng dẫn quy chế: Sinh viên tuyệt đối không thể tự mở khóa */}
-                <div className="rounded-md bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 p-3 text-xs text-amber-900 dark:text-amber-200 text-left space-y-1">
-                  <p className="font-bold flex items-center gap-1.5">
-                    <AlertTriangle size={14} className="text-amber-600 shrink-0" />
-                    Quy định mở khóa bài thi:
-                  </p>
-                  <p className="text-[11px] leading-relaxed">
-                    Theo quy chế thi trực tuyến Oculide, <b>thí sinh không thể tự mở khóa</b> bài làm. Vui lòng giữ nguyên màn hình và liên hệ Giảng viên giám thị để được kiểm tra và kích hoạt mở khóa từ xa.
-                  </p>
-                </div>
-
-                <div className="pt-1 flex flex-col gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleRequestInstructorHelp}
-                    disabled={helpRequested}
-                    className="system-primary-action inline-flex items-center justify-center gap-2 rounded-md bg-slate-900 py-2.5 px-4 text-xs font-semibold text-white hover:bg-slate-800 transition-colors shadow-sm disabled:opacity-60 cursor-pointer"
-                  >
-                    {helpRequested ? (
-                      <>
-                        <CheckCircle2 size={15} className="text-emerald-400" />
-                        <span>Đã gửi tín hiệu tới Giảng viên — Đang chờ phê duyệt...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Send size={14} />
-                        <span>Gửi thông báo trợ giúp tới Giảng viên</span>
-                      </>
-                    )}
-                  </button>
-
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-center gap-1.5">
-                    <LoaderCircle size={13} className="animate-spin text-slate-400" />
-                    Hệ thống sẽ tự động mở khóa ngay khi Giảng viên nhấn duyệt.
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
         )
       )}
@@ -3105,7 +3085,7 @@ export default function ExamWorkspacePage() {
       )}
 
       {/* MÀN HÌNH ÉP CHIA SẺ MÀN HÌNH & TỰ ĐỘNG ÉP TOÀN MÀN HÌNH KHI ĐƯỢC CẤP QUYỀN */}
-      {isScreenShareRequired && !isScreenSharing && examState === "doing" && (
+      {needsScreenShareOverlay && (
         <div
           onClick={!isRequestingScreenShare ? handleTriggerScreenShare : undefined}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 backdrop-blur-md p-4 cursor-pointer select-none"
@@ -3171,7 +3151,7 @@ export default function ExamWorkspacePage() {
       )}
 
       {/* MODAL CẢNH BÁO QUY CHẾ: KHÔNG ĐƯỢC TỰ Ý THOÁT PHÒNG THI */}
-      {showExitPreventedModal && (
+      {showExitPreventedModal && !isLocked && lateApprovalState === "none" && !needsScreenShareOverlay && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4">
           <div className="w-full max-w-md rounded-xl border border-amber-500/30 bg-white p-6 shadow-2xl dark:border-amber-500/30 dark:bg-neutral-900 space-y-4 text-center">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
@@ -3195,6 +3175,88 @@ export default function ExamWorkspacePage() {
             >
               Đã hiểu, quay lại làm bài
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* MÀN HÌNH MÁY BỊ KHÓA / TREO BÀI THI DO VI PHẠM (độc lập với currentProblem để luôn hiển thị cả khi F5 lúc đang bị khóa) */}
+      {isLocked && examState === "doing" && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-md border border-rose-300 bg-white dark:border-rose-500/40 dark:bg-neutral-900 p-6 shadow-xl space-y-5 text-center">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-md bg-rose-50 text-rose-700 dark:bg-rose-500/10 dark:text-rose-400 border border-rose-200 dark:border-rose-500/30">
+              <Lock size={28} />
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-3 py-1 text-xs font-bold text-rose-700 dark:bg-rose-500/10 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30">
+                <ShieldAlert size={14} /> BÀI THI BỊ TẠM KHÓA
+              </span>
+              <h2 className="text-lg font-serif font-bold text-[#2A282D] dark:text-white">
+                Đã ghi nhận {effectiveViolations} / {maxViolationsAllowed} sự kiện vi phạm
+              </h2>
+              {unlockViolationBaseline > 0 && (
+                <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  (Tổng vi phạm tích lũy trong ca: {totalViolations})
+                </p>
+              )}
+              <p className="text-xs text-slate-500 dark:text-[#a59fa3] leading-relaxed">
+                Hệ thống đã tạm dừng làm bài do vượt quá số lần cảnh báo quy chế. Vui lòng liên hệ Giảng viên phụ trách để thẩm định và mở khóa.
+              </p>
+            </div>
+
+            {/* Danh sách vi phạm */}
+            <div className="rounded-md bg-slate-50 dark:bg-[#221e27] p-3.5 border border-slate-300 dark:border-white/10 text-xs space-y-2 text-left">
+              <p className="font-bold text-[#2A282D] dark:text-white">Nhật ký sự kiện:</p>
+              <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
+                <span>• Lần rời tab/cửa sổ thi:</span>
+                <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{tabSwitchCount} lần</span>
+              </div>
+              <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
+                <span>• Lần cố gắng dán code:</span>
+                <span className="font-bold font-mono text-amber-600 dark:text-amber-400">{pasteCount} lần</span>
+              </div>
+              <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
+                <span>• Cảnh báo AI Vision:</span>
+                <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{aiViolationCount} lần</span>
+              </div>
+            </div>
+
+            {/* Hướng dẫn quy chế: Sinh viên tuyệt đối không thể tự mở khóa */}
+            <div className="rounded-md bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 p-3 text-xs text-amber-900 dark:text-amber-200 text-left space-y-1">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle size={14} className="text-amber-600 shrink-0" />
+                Quy định mở khóa bài thi:
+              </p>
+              <p className="text-[11px] leading-relaxed">
+                Theo quy chế thi trực tuyến Oculide, <b>thí sinh không thể tự mở khóa</b> bài làm. Vui lòng giữ nguyên màn hình và liên hệ Giảng viên giám thị để được kiểm tra và kích hoạt mở khóa từ xa.
+              </p>
+            </div>
+
+            <div className="pt-1 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={handleRequestInstructorHelp}
+                disabled={helpRequested}
+                className="system-primary-action inline-flex items-center justify-center gap-2 rounded-md bg-slate-900 py-2.5 px-4 text-xs font-semibold text-white hover:bg-slate-800 transition-colors shadow-sm disabled:opacity-60 cursor-pointer"
+              >
+                {helpRequested ? (
+                  <>
+                    <CheckCircle2 size={15} className="text-emerald-400" />
+                    <span>Đã gửi tín hiệu tới Giảng viên — Đang chờ phê duyệt...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send size={14} />
+                    <span>Gửi thông báo trợ giúp tới Giảng viên</span>
+                  </>
+                )}
+              </button>
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-center gap-1.5">
+                <LoaderCircle size={13} className="animate-spin text-slate-400" />
+                Hệ thống sẽ tự động mở khóa ngay khi Giảng viên nhấn duyệt.
+              </p>
+            </div>
           </div>
         </div>
       )}

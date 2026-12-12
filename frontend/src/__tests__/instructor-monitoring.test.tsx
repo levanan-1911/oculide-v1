@@ -176,4 +176,123 @@ describe('Instructor Monitoring & Vietnamese Violation Labels', () => {
     expect(screen.queryByText('looking_away')).not.toBeInTheDocument();
     expect(screen.queryByText('suspicious_object')).not.toBeInTheDocument();
   });
+
+  it('StudentDetailModal renders real timeline events, dynamic environmentLabel, and unlock button when locked', async () => {
+    const user = userEvent.setup();
+    const onUnlock = vi.fn();
+
+    const lockedStudent: StudentDetailInfo = {
+      ...sampleStudent,
+      isLocked: true,
+      status: 'critical',
+      statusText: 'Đã bị khóa bài thi',
+      passedCases: '2/3 bài đạt',
+      gazeStatus: 'Nhìn thẳng (AI Active)',
+      faceDetected: 1,
+      timeline: [
+        {
+          time: '10:05:12',
+          text: 'Chuyển tab / Cửa sổ khác — Thoát khỏi trình duyệt thi',
+          type: 'critical',
+        },
+        {
+          time: '10:06:00',
+          text: 'Yêu cầu mở khóa bài thi — Em lỡ ấn nhầm Alt+Tab',
+          type: 'warning',
+        },
+      ],
+    };
+
+    render(
+      <StudentDetailModal
+        isOpen={true}
+        onClose={vi.fn()}
+        student={lockedStudent}
+        sessionType="EXAM"
+        requireCamera={true}
+        environmentLabel="Full-screen Browser (Trình duyệt chuẩn)"
+        onSendNotice={vi.fn()}
+        onRecordViolation={vi.fn()}
+        onUnlockStudent={onUnlock}
+      />
+    );
+
+    expect(screen.getByText('Full-screen Browser (Trình duyệt chuẩn)')).toBeInTheDocument();
+    expect(screen.queryByText('Kiosk Mode (Khóa tab)')).not.toBeInTheDocument();
+
+    const unlockBtn = screen.getByRole('button', { name: /Mở khóa bài thi/i });
+    await user.click(unlockBtn);
+    expect(onUnlock).toHaveBeenCalledTimes(1);
+    expect(onUnlock).toHaveBeenCalledWith(lockedStudent);
+
+    await user.click(screen.getByRole('button', { name: /Nhật ký sự kiện/i }));
+    expect(screen.getByText('Chuyển tab / Cửa sổ khác — Thoát khỏi trình duyệt thi')).toBeInTheDocument();
+    expect(screen.getByText('Yêu cầu mở khóa bài thi — Em lỡ ấn nhầm Alt+Tab')).toBeInTheDocument();
+  });
+
+  it('MonitoringContext loads open supportRequests alongside violations for running room', async () => {
+    localStorage.setItem('oculide_token', 'inst-token');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/rooms')) {
+        return new Response(
+          JSON.stringify([
+            {
+              room_id: 77,
+              room_code: '65KABC9B',
+              room_name: 'Phòng kiểm tra CS224',
+              room_type: 'exam',
+              status: 'in_progress',
+              is_active: true,
+              duration_minutes: 60,
+              class_code: 'CS224',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/support/room/77')) {
+        return new Response(
+          JSON.stringify([
+            {
+              request_id: 501,
+              room_id: 77,
+              student_id: 101,
+              student_name: 'Nguyễn Văn A',
+              student_code: '29201155630',
+              issue_type: 'permission',
+              sos_message: 'Xin thầy mở khóa bài giúp em',
+              sent_at: new Date().toISOString(),
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    function SupportProbe() {
+      const { supportRequests } = useMonitoring();
+      return (
+        <ul>
+          {supportRequests.map((req) => (
+            <li key={req.requestId}>
+              {req.studentName}: {req.message}
+            </li>
+          ))}
+        </ul>
+      );
+    }
+
+    render(
+      <MonitoringProvider>
+        <SupportProbe />
+      </MonitoringProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Nguyễn Văn A: Xin thầy mở khóa bài giúp em')).toBeInTheDocument();
+    });
+  });
 });

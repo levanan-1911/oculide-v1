@@ -37,13 +37,24 @@ async def submit_support_request(
         message=data.message
     )
     request_data["student_name"] = current_user.get("full_name")
-    request_data["student_code"] = current_user.get("student_id")
-    
+    request_data["student_code"] = (
+        current_user.get("student_id")
+        or current_user.get("identifier_code")
+        or current_user.get("username")
+        or str(current_user["user_id"])
+    )
+
+    ws_payload = {
+        **request_data,
+        "created_at": request_data["created_at"].isoformat() if hasattr(request_data.get("created_at"), "isoformat") else request_data.get("created_at"),
+        "resolved_at": request_data["resolved_at"].isoformat() if hasattr(request_data.get("resolved_at"), "isoformat") else request_data.get("resolved_at"),
+    }
+
     # Phát sự kiện Real-time thông báo cho giám thị phụ trách phòng
     try:
         await manager.broadcast_json(data.room_id, {
             "type": "support_request_alert",
-            "data": request_data
+            "data": ws_payload
         })
     except Exception:
         pass
@@ -91,11 +102,17 @@ async def change_support_status(
     if not updated:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Không tìm thấy yêu cầu hỗ trợ")
 
+    ws_updated = {
+        **updated,
+        "created_at": updated["created_at"].isoformat() if hasattr(updated.get("created_at"), "isoformat") else updated.get("created_at"),
+        "resolved_at": updated["resolved_at"].isoformat() if hasattr(updated.get("resolved_at"), "isoformat") else updated.get("resolved_at"),
+    }
+
     # Phát thông báo Real-time cập nhật trạng thái cho sinh viên trong phòng
     try:
         await manager.broadcast_json(req["room_id"], {
             "type": "support_status_update",
-            "data": updated
+            "data": ws_updated
         })
     except Exception:
         pass

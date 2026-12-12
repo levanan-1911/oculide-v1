@@ -174,9 +174,13 @@ async def get_user_notifications(
             """, (user_id,))
             for row in cursor.fetchall():
                 nid = f"ins-sos-{row[0]}"
+                issue_label = {
+                    "permission": "Yêu cầu mở khóa bài thi",
+                    "technical": "Yêu cầu miễn Camera / Kỹ thuật",
+                }.get(row[1], f"Yêu cầu hỗ trợ: {row[1]}")
                 notifications.append(NotificationItem(
                     id=nid,
-                    title=f"SOS khẩn cấp: {row[1]}",
+                    title=issue_label,
                     desc=f"{row[5]} ({row[4]}): {row[2]}",
                     time=_format_relative_time(row[3]),
                     type="danger",

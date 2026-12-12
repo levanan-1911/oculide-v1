@@ -602,6 +602,8 @@ export default function UserManagerPage() {
       return;
     }
 
+    const normalizeHeaderCell = (c: string) => (c || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+
     const warnings: string[] = [];
     let detectedDomain = 'school.edu.vn';
     let detectedClass = '';
@@ -624,7 +626,7 @@ export default function UserManagerPage() {
       }
 
       // Kiểm tra xem dòng này có phải là dòng tiêu đề các cột dữ liệu không
-      const cells = rows[i].map((c) => (c || '').trim().toLowerCase());
+      const cells = rows[i].map(normalizeHeaderCell);
 
       const hasCodeCol = cells.some(
         (c) =>
@@ -655,12 +657,18 @@ export default function UserManagerPage() {
           c.includes('họ & tên') ||
           c.includes('họ tên') ||
           c.includes('họ và tên đệm') ||
+          c.includes('họ và đệm') ||
           c.includes('họ đệm') ||
+          c.includes('họ lót') ||
+          c.includes('ho lot') ||
           c === 'họ' ||
           c === 'tên' ||
           c === 'firstname' ||
+          c === 'first name' ||
           c === 'lastname' ||
+          c === 'last name' ||
           c === 'middlename' ||
+          c === 'middle name' ||
           c.includes('full name') ||
           c.includes('fullname')
       );
@@ -708,13 +716,13 @@ export default function UserManagerPage() {
       while (headerRow.length < maxCols) {
         headerRow.push('');
       }
-      lowerHeader = headerRow.map((c) => c.toLowerCase());
+      lowerHeader = headerRow.map(normalizeHeaderCell);
 
       // Kiểm tra dòng tiêu đề phụ (Sub-header) nếu bảng có cấu trúc 2 tầng
       // (VD: Dòng 1 có ô gộp 'HỌ VÀ TÊN', dòng 2 bên dưới chia 'Họ và chữ đệm' / 'Tên')
       if (headerRowIndex + 1 < rows.length) {
         const nextRow = rows[headerRowIndex + 1].map((c) => (c || '').trim());
-        const nextRowLower = nextRow.map((c) => c.toLowerCase());
+        const nextRowLower = nextRow.map(normalizeHeaderCell);
         const hasSubHeaderWords = nextRowLower.some(
           (c) =>
             c === 'họ' ||
@@ -772,7 +780,22 @@ export default function UserManagerPage() {
 
       // B. Nhận diện các cột Họ và Tên: Hỗ trợ 3 cột riêng (Họ, Tên đệm, Tên), 2 cột (Họ đệm, Tên) hoặc 1 cột (Họ và tên)
       firstNameIdx = lowerHeader.findIndex(
-        (c, idx) => idx !== codeIdx && (c === 'họ' || c === 'ho' || c === 'firstname' || c === 'first_name')
+        (c, idx) =>
+          idx !== codeIdx &&
+          (c === 'họ' ||
+            c === 'ho' ||
+            c === 'họ lót' ||
+            c === 'ho lot' ||
+            c === 'họ đệm' ||
+            c === 'ho dem' ||
+            c === 'họ và đệm' ||
+            c === 'ho va dem' ||
+            c === 'họ và tên đệm' ||
+            c === 'ho va ten dem' ||
+            c === 'họ và chữ đệm' ||
+            c === 'firstname' ||
+            c === 'first name' ||
+            c === 'first_name')
       );
       middleNameIdx = lowerHeader.findIndex(
         (c, idx) =>
@@ -783,6 +806,7 @@ export default function UserManagerPage() {
             c.includes('chữ đệm') ||
             c.includes('chu dem') ||
             c === 'middlename' ||
+            c === 'middle name' ||
             c === 'middle_name')
       );
       lastNameIdx = lowerHeader.findIndex(
@@ -790,7 +814,7 @@ export default function UserManagerPage() {
           idx !== codeIdx &&
           idx !== firstNameIdx &&
           idx !== middleNameIdx &&
-          (c === 'tên' || c === 'ten' || c === 'lastname' || c === 'last_name')
+          (c === 'tên' || c === 'ten' || c === 'lastname' || c === 'last name' || c === 'last_name')
       );
 
       nameIdx = lowerHeader.findIndex(
@@ -893,6 +917,7 @@ export default function UserManagerPage() {
             c === 'department' ||
             c === 'major' ||
             c === 'majorid' ||
+            c === 'major id' ||
             c === 'major_id') &&
           !c.includes('lớp hp') &&
           !c.includes('xếp loại')
@@ -956,6 +981,7 @@ export default function UserManagerPage() {
             c.includes('tình trạng') ||
             c.includes('status') ||
             c.includes('studentstatus') ||
+            c.includes('student status') ||
             c.includes('student_status'))
       );
 

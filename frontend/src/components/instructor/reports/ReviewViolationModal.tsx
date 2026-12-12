@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   AlertTriangle,
@@ -79,6 +79,11 @@ export default function ReviewViolationModal({
   const [penaltyPoints, setPenaltyPoints] = useState<number>(0);
   const [resolutionNote, setResolutionNote] = useState<string>('');
   const [activeEvidenceTab, setActiveEvidenceTab] = useState<'webcam' | 'screen'>('webcam');
+  const [imgError, setImgError] = useState<boolean>(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [selectedIncidentIndex, record?.id]);
 
   if (!isOpen || !record) return null;
 
@@ -238,14 +243,21 @@ export default function ReviewViolationModal({
                 <div className="relative aspect-video w-full overflow-hidden rounded-md border border-slate-200 bg-slate-950 flex flex-col justify-between shadow-inner dark:border-white/10">
                   {activeEvidenceTab === 'webcam' ? (
                     <>
-                      {currentIncident.snapshot_url ? (
+                      {currentIncident.snapshot_url && !imgError ? (
                         <div className="absolute inset-0 flex items-center justify-center bg-black">
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
                             src={currentIncident.snapshot_url}
                             alt="AI Snapshot Bằng chứng"
                             className="max-h-full max-w-full object-contain"
+                            onError={() => setImgError(true)}
                           />
+                        </div>
+                      ) : currentIncident.snapshot_url && imgError ? (
+                        <div className="absolute inset-0 bg-slate-900 flex items-center justify-center p-6 text-center">
+                          <span className="text-xs font-medium text-amber-300">
+                            Không thể tải ảnh bằng chứng snapshot từ máy chủ.
+                          </span>
                         </div>
                       ) : (
                         <div className="absolute inset-0 bg-slate-900 flex items-center justify-center">

@@ -2,8 +2,8 @@
  * Shared instructor identity helpers.
  * Keep the fallback name aligned with ProfileView's initial instructor profile.
  */
-export const DEFAULT_INSTRUCTOR_PROFILE_NAME = 'Phạm Văn Long';
-export const DEFAULT_INSTRUCTOR_PROFILE_EMAIL = 'long.pham@oculide.edu.vn';
+export const DEFAULT_INSTRUCTOR_PROFILE_NAME = 'Giảng viên';
+export const DEFAULT_INSTRUCTOR_PROFILE_EMAIL = '';
 export const INSTRUCTOR_PROFILE_UPDATED_EVENT = 'oculide:instructor-profile-updated';
 
 export interface InstructorProfileIdentity {
@@ -28,8 +28,11 @@ export function readInstructorProfileIdentity(): InstructorProfileIdentity {
     if (stored) {
       const parsed: unknown = JSON.parse(stored);
       if (parsed && typeof parsed === 'object') {
-        const user = parsed as { name?: unknown; email?: unknown };
-        const name = typeof user.name === 'string' ? user.name.trim() : '';
+        const user = parsed as { full_name?: unknown; fullName?: unknown; name?: unknown; email?: unknown };
+        const fullNameSnake = typeof user.full_name === 'string' ? user.full_name.trim() : '';
+        const fullNameCamel = typeof user.fullName === 'string' ? user.fullName.trim() : '';
+        const shortName = typeof user.name === 'string' ? user.name.trim() : '';
+        const name = fullNameSnake || fullNameCamel || shortName;
         const email = typeof user.email === 'string' ? user.email.trim() : '';
 
         return {

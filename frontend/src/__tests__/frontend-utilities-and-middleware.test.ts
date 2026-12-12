@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { middleware } from '@/middleware';
@@ -144,9 +146,31 @@ describe('ipResolver, passwordGenerator, instructorProfile & apiClient Errors', 
     expect(localStorage.getItem('oculide_initial_passwords')).toBeNull();
   });
 
-  it('readInstructorProfileIdentity falls back gracefully on malformed JSON and extracts Vietnamese initials', () => {
+  it('readInstructorProfileIdentity reads full_name, prioritizes it over name, falls back safely, and extracts initials', () => {
+    localStorage.setItem(
+      'oculide_user',
+      JSON.stringify({ full_name: 'Lê Văn An', email: 'lean80469@gmail.com', username: 'lean80469' })
+    );
+    expect(readInstructorProfileIdentity()).toEqual({
+      name: 'Lê Văn An',
+      email: 'lean80469@gmail.com',
+    });
+
+    localStorage.setItem(
+      'oculide_user',
+      JSON.stringify({ full_name: 'Lê Văn An', name: 'Tên Cũ', email: 'lean80469@gmail.com' })
+    );
+    expect(readInstructorProfileIdentity().name).toBe('Lê Văn An');
+
+    localStorage.setItem('oculide_user', JSON.stringify({ name: 'Nguyễn Thị Bình', email: 'binh@school.edu.vn' }));
+    expect(readInstructorProfileIdentity()).toEqual({
+      name: 'Nguyễn Thị Bình',
+      email: 'binh@school.edu.vn',
+    });
+
     localStorage.setItem('oculide_user', '{broken_json');
     const fallback = readInstructorProfileIdentity();
+    expect(fallback.name).toBe('Giảng viên');
     expect(fallback.name.length).toBeGreaterThan(0);
     expect(getInstructorInitials('Huỳnh Trần Ngọc Trang')).toBe('NT');
     expect(getInstructorInitials('')).toBe('GV');
@@ -239,5 +263,70 @@ describe('excelExporter Formula Injection Prevention & excelParser Validation', 
     expect(result.metadata?.credits).toBe(3);
     expect(result.parsedStudents.length).toBeGreaterThanOrEqual(1);
     expect(result.parsedStudents[0].id).toBe('29211159451');
+  });
+
+  it('parseStudentFile parses DTU HTML .xls export with underscore headers (301810IS-CS211A.xls)', async () => {
+    const xlsPath = path.resolve(process.cwd(), '../docs/test_data/301810IS-CS211A.xls');
+    const bytes = fs.readFileSync(xlsPath);
+    const file = new File([bytes], '301810IS-CS211A.xls', { type: 'application/vnd.ms-excel' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      configurable: true,
+      value: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    });
+
+    const result = await parseStudentFile(file);
+
+    expect(result.errorMessage).toBeUndefined();
+    expect(result.warnings).toHaveLength(0);
+    expect(result.metadata?.classCode).toBe('IS-CS 211 A');
+    expect(result.metadata?.courseCode).toBe('IS-CS 211');
+    expect(result.metadata?.classSection).toBe('A');
+    expect(result.parsedStudents).toHaveLength(25);
+    expect(
+      result.parsedStudents.every(
+        (s) => s.id.length > 0 && s.name.length > 0 && s.email.endsWith('@dtu.edu.vn') && s.missingFields.length === 0
+      )
+    ).toBe(true);
+    expect(result.parsedStudents[0]).toMatchObject({
+      id: '31211154600',
+      name: 'Nguyễn Nguyên Hoài Bão',
+      email: 'nguyennhoaibao@dtu.edu.vn',
+    });
+    expect(result.parsedStudents[24]).toMatchObject({
+      id: '31219349511',
+      name: 'Nguyễn Tấn Vũ',
+      email: 'nguyentanvu6@dtu.edu.vn',
+    });
+  });
+
+  it('parseStudentFile parses UTF-8 BOM CSV matching sample template (301810IS-CS211A.csv)', async () => {
+    const csvPath = path.resolve(process.cwd(), '../docs/test_data/301810IS-CS211A.csv');
+    const bytes = fs.readFileSync(csvPath);
+    const file = new File([bytes], '301810IS-CS211A.csv', { type: 'text/csv' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      configurable: true,
+      value: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    });
+
+    const result = await parseStudentFile(file);
+
+    expect(result.errorMessage).toBeUndefined();
+    expect(result.warnings).toHaveLength(0);
+    expect(result.parsedStudents).toHaveLength(25);
+    expect(
+      result.parsedStudents.every(
+        (s) => s.id.length > 0 && s.name.length > 0 && s.email.endsWith('@dtu.edu.vn') && s.missingFields.length === 0
+      )
+    ).toBe(true);
+    expect(result.parsedStudents[0]).toMatchObject({
+      id: '31211154600',
+      name: 'Nguyễn Nguyên Hoài Bão',
+      email: 'nguyennhoaibao@dtu.edu.vn',
+    });
+    expect(result.parsedStudents[24]).toMatchObject({
+      id: '31219349511',
+      name: 'Nguyễn Tấn Vũ',
+      email: 'nguyentanvu6@dtu.edu.vn',
+    });
   });
 });

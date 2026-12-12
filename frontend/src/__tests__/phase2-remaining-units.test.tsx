@@ -216,4 +216,134 @@ describe('Phase 2 Frontend Unit Tests (UT_FE_012, 015, 017, 021, 024, 028)', () 
     expect(formatVn(null)).toBe('—');
     expect(formatVn('not-a-date')).toBe('—');
   });
+
+  it('useLiveKitRoom does not disconnect/reconnect when initialCameraEnabled toggles', async () => {
+    const lk = await import('livekit-client');
+    (lk.Room as any).mockImplementation(() => ({
+      state: 'connected',
+      connect: mockConnect,
+      disconnect: mockDisconnect,
+      on: vi.fn(),
+      off: vi.fn(),
+      localParticipant: {
+        setCameraEnabled: vi.fn().mockResolvedValue(undefined),
+        setMicrophoneEnabled: vi.fn().mockResolvedValue(undefined),
+        setScreenShareEnabled: vi.fn().mockResolvedValue(undefined),
+        getTrackPublication: vi.fn(),
+      },
+      remoteParticipants: new Map(),
+    }));
+    const { useLiveKitRoom } = await import('@/hooks/useLiveKitRoom');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          token: 'lk_jwt_tok',
+          server_url: 'wss://lk.local',
+          participant_identity: 'student_3',
+          room_name: 'room_9',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+
+    function Harness({ initialCameraEnabled }: { initialCameraEnabled: boolean }) {
+      const state = useLiveKitRoom({
+        roomId: 9,
+        mode: 'publish',
+        enabled: true,
+        initialCameraEnabled,
+      });
+      return <div data-testid="lk-pub-state">{state.connectionState}</div>;
+    }
+
+    const { rerender, unmount } = render(<Harness initialCameraEnabled={true} />);
+    await waitFor(() => {
+      expect(mockConnect).toHaveBeenCalledTimes(1);
+    });
+    expect(mockDisconnect).not.toHaveBeenCalled();
+
+    rerender(<Harness initialCameraEnabled={false} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('lk-pub-state').textContent).toBe('connected');
+    });
+    expect(mockConnect).toHaveBeenCalledTimes(1);
+    expect(mockDisconnect).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it('StudentDeviceCheckPage shows camera exemption button on camera error and submits support request', async () => {
+    localStorage.setItem('oculide_token', 'stu-token');
+    localStorage.setItem('oculide_user', JSON.stringify({ user_id: 3, role: 'student' }));
+    sessionStorage.setItem(
+      'oculide_student_pending_exam',
+      JSON.stringify({
+        roomId: 77,
+        roomCode: 'EX77',
+        examTitle: 'Midterm',
+        subject: 'DSA',
+        duration: 60,
+        roomType: 'exam',
+        proctoringConfig: { requireCamera: true },
+      })
+    );
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockRejectedValue(new Error('NotFoundError: Requested device not found')),
+      },
+    });
+
+    const supportPostBodies: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/v1/rooms/77/config')) {
+        return new Response(
+          JSON.stringify({ room_id: 77, proctoring_config: { requireCamera: true } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/support/my-requests')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/support') && init?.method === 'POST') {
+        supportPostBodies.push(JSON.parse(String(init.body || '{}')));
+        return new Response(
+          JSON.stringify({
+            request_id: 12,
+            room_id: 77,
+            student_id: 3,
+            issue_type: 'technical',
+            message: 'ok',
+            status: 'open',
+            created_at: new Date().toISOString(),
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const StudentDeviceCheckPage = (await import('@/app/student/device-check/page')).default;
+    render(<StudentDeviceCheckPage />);
+
+    const reqButton = await screen.findByRole('button', {
+      name: /Yêu cầu miễn Camera \(Không có \/ Hư cam\)/i,
+    });
+    fireEvent.click(reqButton);
+
+    await waitFor(() => {
+      expect(supportPostBodies.length).toBe(1);
+    });
+    expect(supportPostBodies[0]).toMatchObject({
+      room_id: 77,
+      issue_type: 'technical',
+    });
+  });
 });

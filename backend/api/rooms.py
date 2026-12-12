@@ -906,7 +906,11 @@ async def get_room_exam_content(
             if sess_st in ("locked", "bi_khoa", "disqualified", "kicked"):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Bài thi của bạn đang bị khóa do vi phạm quy chế. Vui lòng liên hệ Giảng viên để được phê duyệt mở khóa từ xa."
+                    detail={
+                        "code": "SESSION_LOCKED",
+                        "message": "Bài thi của bạn đang bị khóa do vi phạm quy chế. Vui lòng liên hệ Giảng viên để được phê duyệt mở khóa từ xa.",
+                        "room_code": room.get("room_code"),
+                    },
                 )
         verify_student_room_access(room, current_user, require_started=True, require_active_session=True)
         if not sess and str(room.get("status") or "").lower() in ("dang_dien_ra", "in_progress"):

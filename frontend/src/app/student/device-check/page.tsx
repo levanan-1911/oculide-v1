@@ -8,6 +8,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Camera,
+  CameraOff,
   CheckCircle2,
   Info,
   LoaderCircle,
@@ -15,6 +16,7 @@ import {
   Monitor,
   RefreshCw,
   ScanFace,
+  Send,
   ShieldCheck,
   Sparkles,
   Wifi,
@@ -104,6 +106,15 @@ export default function StudentDeviceCheckPage() {
     }
   };
 
+  // Yêu cầu miễn Camera (khi sinh viên không có / hư webcam trước khi vào phòng thi)
+  const [camRequestStatus, setCamRequestStatus] = useState<"idle" | "sending" | "sent" | "rejected">("idle");
+  const [camRequestReason, setCamRequestReason] = useState<string>(
+    "Thiết bị không có camera hoặc webcam bị hỏng"
+  );
+  const [camRequestFeedback, setCamRequestFeedback] = useState<string | null>(null);
+  const [showCamRequestBox, setShowCamRequestBox] = useState<boolean>(false);
+  const configPollBackoffRef = useRef<number>(0);
+
   // Tắt Camera khi phòng không yêu cầu và sinh viên chỉ bật thử để kiểm tra
   const stopCamera = () => {
     if (streamRef.current) {
@@ -148,23 +159,24 @@ export default function StudentDeviceCheckPage() {
     }
 
     // Đồng bộ cấu hình mới nhất từ backend (bao gồm trường hợp giảng viên miễn camera cho sinh viên hư cam)
-    try {
-      const saved = sessionStorage.getItem("oculide_student_pending_exam");
-      const parsed = saved ? JSON.parse(saved) : null;
-      const rId = parsed?.roomId;
-      if (rId) {
-        fetchWithAuth<any>(`/api/v1/rooms/${rId}/config`)
-          .then((cfgData) => {
-            if (!cfgData?.proctoring_config) return;
-            let liveCfg = cfgData.proctoring_config;
-            if (typeof liveCfg === "string") {
-              try {
-                liveCfg = JSON.parse(liveCfg);
-              } catch {
-                liveCfg = null;
-              }
+    const syncRoomConfigAndRequests = async () => {
+      try {
+        const saved = sessionStorage.getItem("oculide_student_pending_exam");
+        const parsed = saved ? JSON.parse(saved) : null;
+        const rId = parsed?.roomId;
+        if (!rId) return;
+
+        const cfgData = await fetchWithAuth<any>(`/api/v1/rooms/${rId}/config`);
+        if (cfgData?.proctoring_config) {
+          let liveCfg = cfgData.proctoring_config;
+          if (typeof liveCfg === "string") {
+            try {
+              liveCfg = JSON.parse(liveCfg);
+            } catch {
+              liveCfg = null;
             }
-            if (!liveCfg || typeof liveCfg !== "object") return;
+          }
+          if (liveCfg && typeof liveCfg === "object") {
             const rawUser = localStorage.getItem("oculide_user");
             const uid = rawUser ? JSON.parse(rawUser)?.user_id : null;
             const isExempt = Boolean(uid && liveCfg?.studentOverrides?.[String(uid)]?.cameraExempt);
@@ -183,13 +195,48 @@ export default function StudentDeviceCheckPage() {
             } catch {}
             if (isExempt || liveCfg.requireCamera === false || liveCfg.webcam_required === false) {
               stopCamera();
+              if (isExempt) {
+                setCamRequestStatus("idle");
+                setCamRequestFeedback("Giảng viên đã duyệt miễn Camera! Bạn có thể bấm Tiếp tục ngay.");
+              }
             }
-          })
-          .catch(() => {});
+          }
+        }
+
+        try {
+          const myReqs = await fetchWithAuth<Array<{
+            request_id: number;
+            issue_type?: string;
+            message?: string;
+            status?: string;
+          }>>(`/api/v1/support/my-requests?room_id=${rId}`);
+          if (Array.isArray(myReqs)) {
+            const latestCamReq = myReqs.find(
+              (req) =>
+                req.issue_type === "technical" ||
+                String(req.message || "").toLowerCase().includes("camera") ||
+                String(req.message || "").toLowerCase().includes("miễn cam")
+            );
+            if (latestCamReq) {
+              const st = String(latestCamReq.status || "").toLowerCase();
+              if (st === "open" || st === "in_progress") {
+                setCamRequestStatus("sent");
+                setCamRequestFeedback("Đã gửi yêu cầu miễn Camera tới Giảng viên — đang tự động kiểm tra phản hồi...");
+              } else if (st === "rejected") {
+                setCamRequestStatus("rejected");
+                setCamRequestFeedback("Yêu cầu miễn Camera bị từ chối. Vui lòng thử kết nối lại camera hoặc gửi lại yêu cầu.");
+              }
+            }
+          }
+        } catch {
+          // ignore support polling error
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
-    }
+    };
+
+    void syncRoomConfigAndRequests();
 
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     fetch("/api/health")
@@ -452,6 +499,109 @@ export default function StudentDeviceCheckPage() {
     (!isRoomAlreadyStarted || isCamReady) &&
     !isSavingCheck;
 
+  // Polling tự động phản hồi duyệt miễn Camera từ Giảng viên khi SV báo không có/hư cam
+  useEffect(() => {
+    const rId = sessionInfo?.roomId;
+    if (!rId || !isCameraRequired || isCameraExemptForMe) return;
+    if (camStatus !== "error" && camRequestStatus !== "sent") return;
+
+    let cancelled = false;
+    const pollCamApproval = async () => {
+      if (cancelled || Date.now() < configPollBackoffRef.current) return;
+      try {
+        const cfgData = await fetchWithAuth<any>(`/api/v1/rooms/${rId}/config`);
+        if (cancelled) return;
+        let liveCfg = cfgData?.proctoring_config;
+        if (typeof liveCfg === "string") {
+          try {
+            liveCfg = JSON.parse(liveCfg);
+          } catch {
+            liveCfg = null;
+          }
+        }
+        if (liveCfg && typeof liveCfg === "object") {
+          const isExemptNow = Boolean(
+            currentUserId && liveCfg?.studentOverrides?.[String(currentUserId)]?.cameraExempt
+          );
+          if (isExemptNow || liveCfg.requireCamera === false || liveCfg.webcam_required === false) {
+            setSessionInfo((prev) =>
+              prev ? ({ ...prev, proctoringConfig: liveCfg } as any) : prev
+            );
+            try {
+              const curSaved = sessionStorage.getItem("oculide_student_pending_exam");
+              if (curSaved) {
+                const curParsed = JSON.parse(curSaved);
+                sessionStorage.setItem(
+                  "oculide_student_pending_exam",
+                  JSON.stringify({ ...curParsed, proctoringConfig: liveCfg })
+                );
+              }
+            } catch {}
+            stopCamera();
+            setCamRequestStatus("idle");
+            setCamRequestFeedback("Giảng viên đã duyệt miễn Camera! Bạn có thể bấm Tiếp tục ngay.");
+            return;
+          }
+        }
+
+        const myReqs = await fetchWithAuth<Array<{
+          request_id: number;
+          issue_type?: string;
+          message?: string;
+          status?: string;
+        }>>(`/api/v1/support/my-requests?room_id=${rId}`);
+        if (!cancelled && Array.isArray(myReqs)) {
+          const latestCamReq = myReqs.find(
+            (req) =>
+              req.issue_type === "technical" ||
+              String(req.message || "").toLowerCase().includes("camera") ||
+              String(req.message || "").toLowerCase().includes("miễn cam")
+          );
+          if (latestCamReq && String(latestCamReq.status || "").toLowerCase() === "rejected") {
+            setCamRequestStatus("rejected");
+            setCamRequestFeedback("Yêu cầu miễn Camera bị từ chối. Vui lòng thử kết nối lại camera hoặc gửi lại yêu cầu.");
+          }
+        }
+      } catch (err: any) {
+        if (err?.status === 429) {
+          const waitMs = Math.max(15000, (Number(err?.retryAfter) || 15) * 1000);
+          configPollBackoffRef.current = Date.now() + waitMs;
+        }
+      }
+    };
+
+    const timer = setInterval(pollCamApproval, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [sessionInfo?.roomId, isCameraRequired, isCameraExemptForMe, camStatus, camRequestStatus, currentUserId]);
+
+  const handleRequestCameraExemption = async () => {
+    if (!sessionInfo?.roomId || camRequestStatus === "sending") return;
+    setCamRequestStatus("sending");
+    setCamRequestFeedback(null);
+    try {
+      const reasonText = camRequestReason.trim() || "Sinh viên không có camera / webcam bị hỏng trước khi vào phòng thi.";
+      await fetchWithAuth("/api/v1/support", {
+        method: "POST",
+        body: JSON.stringify({
+          room_id: sessionInfo.roomId,
+          issue_type: "technical",
+          message: `[Yêu cầu miễn Camera] ${reasonText}`,
+        }),
+      });
+      setCamRequestStatus("sent");
+      setShowCamRequestBox(false);
+      setCamRequestFeedback("Đã gửi yêu cầu miễn Camera tới Giảng viên — đang tự động kiểm tra phản hồi...");
+    } catch (err: any) {
+      setCamRequestStatus("idle");
+      setCamRequestFeedback(
+        err?.message || "Không thể gửi yêu cầu miễn Camera lúc này. Vui lòng thử lại."
+      );
+    }
+  };
+
   return (
     <div className="mx-auto max-w-[1600px] space-y-6">
       {/* Navigation & Header */}
@@ -559,18 +709,46 @@ export default function StudentDeviceCheckPage() {
 
             {/* Thông báo lỗi khi không thể mở Webcam */}
             {camStatus === "error" && (
-              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 bg-black/95 text-center space-y-3">
-                <AlertCircle className="h-12 w-12 text-rose-500" />
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 bg-black/95 text-center space-y-3 overflow-y-auto">
+                <AlertCircle className="h-11 w-11 text-rose-500 shrink-0" />
                 <p className="text-xs text-rose-200 font-medium max-w-md leading-relaxed">
                   {cameraError || "Không thể truy cập Webcam. Vui lòng đóng các ứng dụng đang dùng camera (Meet, Zoom...) và cấp quyền."}
                 </p>
-                <button
-                  type="button"
-                  onClick={startCamera}
-                  className="rounded-md bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-500 transition cursor-pointer flex items-center gap-1.5 shadow-md"
-                >
-                  <RefreshCw size={14} /> Thử lại kết nối Camera
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={startCamera}
+                    className="rounded-md bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-500 transition cursor-pointer flex items-center gap-1.5 shadow-md"
+                  >
+                    <RefreshCw size={14} /> Thử lại kết nối Camera
+                  </button>
+                  {isCameraRequired && !isCameraExemptForMe && sessionInfo?.roomId && (
+                    <button
+                      type="button"
+                      disabled={camRequestStatus === "sending" || camRequestStatus === "sent"}
+                      onClick={handleRequestCameraExemption}
+                      className="rounded-md border border-amber-400/60 bg-amber-500/20 px-4 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500/30 transition cursor-pointer flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      {camRequestStatus === "sending" ? (
+                        <LoaderCircle size={14} className="animate-spin" />
+                      ) : (
+                        <CameraOff size={14} />
+                      )}
+                      <span>
+                        {camRequestStatus === "sent"
+                          ? "Đã gửi yêu cầu miễn Camera"
+                          : camRequestStatus === "sending"
+                          ? "Đang gửi yêu cầu..."
+                          : "Yêu cầu miễn Camera (Không có / Hư cam)"}
+                      </span>
+                    </button>
+                  )}
+                </div>
+                {camRequestFeedback && (
+                  <p className="text-[11px] text-amber-200 max-w-md bg-amber-950/60 border border-amber-500/30 rounded px-3 py-1.5">
+                    {camRequestFeedback}
+                  </p>
+                )}
               </div>
             )}
 
@@ -657,34 +835,100 @@ export default function StudentDeviceCheckPage() {
 
             <div className="space-y-3.5 text-xs">
               {/* ITEM 1: WEBCAM */}
-              <div className="flex items-center justify-between p-3.5 rounded-md bg-slate-50 dark:bg-neutral-950 border border-slate-300 dark:border-white/10">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 items-center justify-center rounded-md bg-brand-50 text-brand-700 dark:bg-brand-500/10 dark:text-brand-200">
-                    <Camera size={18} />
+              <div className="rounded-md bg-slate-50 dark:bg-neutral-950 border border-slate-300 dark:border-white/10 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-md bg-brand-50 text-brand-700 dark:bg-brand-500/10 dark:text-brand-200">
+                      <Camera size={18} />
+                    </div>
+                    <div>
+                      <p className="font-serif font-bold text-[#2A282D] dark:text-white">Webcam HD</p>
+                      <p className="text-[11px] text-slate-500">Giám sát hình ảnh trực tiếp qua AI</p>
+                    </div>
                   </div>
-                  <div>
-                    <p className="font-serif font-bold text-[#2A282D] dark:text-white">Webcam HD</p>
-                    <p className="text-[11px] text-slate-500">Giám sát hình ảnh trực tiếp qua AI</p>
-                  </div>
+                  {camStatus === "success" ? (
+                    <span className="flex items-center gap-1 font-mono font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800/40">
+                      <CheckCircle2 size={13} /> Sẵn sàng
+                    </span>
+                  ) : !isCameraRequired ? (
+                    <span className="flex items-center gap-1 font-mono font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded border border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10">
+                      {isCameraExemptForMe ? "Đã miễn camera" : "Không bắt buộc"}
+                    </span>
+                  ) : camStatus === "error" ? (
+                    <button
+                      type="button"
+                      onClick={startCamera}
+                      className="flex items-center gap-1 rounded bg-rose-50 px-2 py-1 text-xs font-bold text-rose-600 border border-rose-200 hover:bg-rose-100 transition cursor-pointer"
+                    >
+                      <RefreshCw size={12} /> Thử lại
+                    </button>
+                  ) : (
+                    <LoaderCircle size={16} className="animate-spin text-slate-900" />
+                  )}
                 </div>
-                {camStatus === "success" ? (
-                  <span className="flex items-center gap-1 font-mono font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800/40">
-                    <CheckCircle2 size={13} /> Sẵn sàng
-                  </span>
-                ) : !isCameraRequired ? (
-                  <span className="flex items-center gap-1 font-mono font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded border border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10">
-                    Không bắt buộc
-                  </span>
-                ) : camStatus === "error" ? (
-                  <button
-                    type="button"
-                    onClick={startCamera}
-                    className="flex items-center gap-1 rounded bg-rose-50 px-2 py-1 text-xs font-bold text-rose-600 border border-rose-200 hover:bg-rose-100 transition cursor-pointer"
-                  >
-                    <RefreshCw size={12} /> Thử lại
-                  </button>
-                ) : (
-                  <LoaderCircle size={16} className="animate-spin text-slate-900" />
+
+                {/* Nút yêu cầu miễn Camera cho sinh viên không có / hư webcam trước khi vào phòng thi */}
+                {isCameraRequired && !isCameraExemptForMe && sessionInfo?.roomId && camStatus !== "success" && (
+                  <div className="border-t border-slate-200 dark:border-white/10 pt-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                        Không có camera hoặc webcam bị hỏng?
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowCamRequestBox((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200 transition cursor-pointer"
+                      >
+                        <CameraOff size={12} />
+                        <span>
+                          {camRequestStatus === "sent"
+                            ? "Đã gửi yêu cầu miễn Cam"
+                            : "Yêu cầu miễn Camera"}
+                        </span>
+                      </button>
+                    </div>
+
+                    {(showCamRequestBox || camStatus === "error") && camRequestStatus !== "sent" && (
+                      <div className="space-y-2 rounded border border-amber-200 bg-amber-50/70 p-2.5 dark:border-amber-500/30 dark:bg-amber-500/10">
+                        <input
+                          type="text"
+                          value={camRequestReason}
+                          onChange={(e) => setCamRequestReason(e.target.value)}
+                          placeholder="Nhập lý do (VD: Laptop không có webcam / hư camera)..."
+                          className="w-full rounded border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-800 outline-none focus:border-amber-500 dark:border-white/15 dark:bg-neutral-900 dark:text-slate-200"
+                        />
+                        <button
+                          type="button"
+                          disabled={camRequestStatus === "sending"}
+                          onClick={handleRequestCameraExemption}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded bg-amber-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60 transition cursor-pointer"
+                        >
+                          {camRequestStatus === "sending" ? (
+                            <LoaderCircle size={12} className="animate-spin" />
+                          ) : (
+                            <Send size={12} />
+                          )}
+                          <span>Gửi yêu cầu tới Giảng viên</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {camRequestFeedback && (
+                      <p className={`text-[11px] rounded px-2.5 py-1.5 border ${
+                        camRequestStatus === "rejected"
+                          ? "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+                          : "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+                      }`}>
+                        {camRequestFeedback}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {isCameraExemptForMe && camRequestFeedback && (
+                  <p className="text-[11px] rounded px-2.5 py-1.5 border border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
+                    {camRequestFeedback}
+                  </p>
                 )}
               </div>
 

@@ -357,3 +357,153 @@ def test_waiting_room_entry_and_ai_verification_without_room_open():
         assert res_race.status_code == 403
         assert res_race.json()["detail"]["code"] == "LATE_APPROVAL_PENDING"
         assert res_race.json()["detail"]["room_code"] == "WAIT40"
+
+
+def test_multi_unlock_restores_db_session_and_supports_repeated_lock_unlock():
+    fake_room = {"room_id": 50, "room_code": "UNL50", "instructor_id": 2}
+    session_state = {"session_id": 701, "room_id": 50, "student_id": 3, "status": "locked"}
+
+    def _update_status(sid, new_status):
+        assert sid == 701
+        session_state["status"] = new_status
+        return True
+
+    with patch("api.sessions.verify_room_access", return_value=fake_room), \
+         patch("api.sessions.get_sessions_by_student", side_effect=lambda *a, **kw: [dict(session_state)]), \
+         patch("api.sessions.update_session_status", side_effect=_update_status), \
+         patch("websocket.connection_manager.manager.send_personal_message", new_callable=AsyncMock) as mock_pm, \
+         patch("websocket.connection_manager.manager.broadcast_json", new_callable=AsyncMock):
+        # 1st unlock restores DB session back to 'active'
+        res_u1 = client.post("/api/v1/sessions/room/50/unlock/3", headers=INSTRUCTOR_HDR)
+        assert res_u1.status_code == 200
+        assert res_u1.json()["unlocked_sessions"] == 1
+        assert session_state["status"] == "active"
+        assert mock_pm.await_count == 1
+
+        # 2nd lock by student succeeds because status is 'active' again
+        with patch("api.sessions.get_session_by_id", side_effect=lambda sid: dict(session_state)):
+            res_l2 = client.patch(
+                "/api/v1/sessions/701/status",
+                json={"status": "locked"},
+                headers=STUDENT_HDR,
+            )
+            assert res_l2.status_code == 200
+            assert session_state["status"] == "locked"
+
+        # 2nd unlock restores DB session back to 'active' again
+        res_u2 = client.post("/api/v1/sessions/room/50/unlock/3", headers=INSTRUCTOR_HDR)
+        assert res_u2.status_code == 200
+        assert res_u2.json()["unlocked_sessions"] == 1
+        assert session_state["status"] == "active"
+        assert mock_pm.await_count == 2
+
+
+def test_lobby_query_includes_locked_and_exam_content_returns_session_locked_code():
+    from database.room_db import get_room_lobby_details
+
+    captured_sql = []
+
+    class _LockedLobbyCursor:
+        def __init__(self):
+            self.step = 0
+            self.description = []
+
+        def execute(self, sql, params=()):
+            captured_sql.append(sql)
+            self.step += 1
+            if self.step == 1:
+                self.description = [
+                    ("room_id",), ("room_code",), ("room_name",), ("room_type",), ("session_type",),
+                    ("instructor_id",), ("description",), ("start_time",), ("end_time",),
+                    ("duration_minutes",), ("max_attempts",), ("is_active",), ("passcode",),
+                    ("livekit_room_name",), ("class_id",), ("class_code",), ("class_name",),
+                    ("course_name",), ("template_id",), ("template_title",), ("template_code",),
+                    ("proctoring_config",), ("status",), ("created_at",), ("updated_at",),
+                ]
+            else:
+                self.description = [
+                    ("student_id",), ("user_id",), ("student_name",), ("student_email",),
+                    ("status",), ("joined_at",), ("camera_ready",),
+                ]
+
+        def fetchone(self):
+            now = datetime.now()
+            return (
+                50, "UNL50", "Room 50", "exam", "MIDTERM", 2, "", now,
+                now + timedelta(hours=1), 60, 1, 1, "1234", "lk",
+                None, None, None, None, 1, "Tpl", "T1", "{}", "dang_dien_ra",
+                now, now,
+            )
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    class _LockedLobbyConn:
+        def cursor(self):
+            return _LockedLobbyCursor()
+
+        def close(self):
+            pass
+
+    with patch("database.room_db.get_db_connection", return_value=_LockedLobbyConn()):
+        get_room_lobby_details("UNL50")
+    assert any("WHEN pl.status IN ('locked', 'bi_khoa') THEN 'locked'" in s for s in captured_sql)
+
+    running_room = {
+        "room_id": 50,
+        "room_code": "UNL50",
+        "room_name": "Midterm",
+        "room_type": "exam",
+        "instructor_id": 2,
+        "is_active": True,
+        "status": "dang_dien_ra",
+    }
+    with patch("api.rooms.get_room_by_id", return_value=running_room), \
+         patch("api.rooms.is_student_already_submitted", return_value=False), \
+         patch("api.rooms.get_student_exam_session", return_value={"session_id": 701, "status": "locked"}):
+        res_locked = client.get("/api/v1/rooms/50/exam-content", headers=STUDENT_HDR)
+        assert res_locked.status_code == 403
+        assert res_locked.json()["detail"]["code"] == "SESSION_LOCKED"
+
+
+def test_support_camera_exemption_request_broadcasts_json_safe_payload():
+    import json
+
+    fake_room = {"room_id": 60, "room_code": "CAM60", "instructor_id": 2, "class_id": 5}
+    now = datetime.now()
+    created_req = {
+        "request_id": 901,
+        "room_id": 60,
+        "student_id": 3,
+        "session_id": None,
+        "issue_type": "technical",
+        "message": "[Yêu cầu miễn Camera] Không có webcam",
+        "status": "open",
+        "resolved_by": None,
+        "created_at": now,
+        "resolved_at": None,
+    }
+
+    with patch("api.support.get_room_by_id", return_value=fake_room), \
+         patch("api.support.verify_student_room_access"), \
+         patch("api.support.create_support_request", return_value=created_req), \
+         patch("api.support.manager.broadcast_json", new_callable=AsyncMock) as mock_bc:
+        res = client.post(
+            "/api/v1/support",
+            json={
+                "room_id": 60,
+                "issue_type": "technical",
+                "message": "[Yêu cầu miễn Camera] Không có webcam",
+            },
+            headers=STUDENT_HDR,
+        )
+        assert res.status_code == 201
+        mock_bc.assert_awaited_once()
+        ws_msg = mock_bc.call_args.args[1]
+        assert ws_msg["type"] == "support_request_alert"
+        # Must be strictly JSON-serializable without custom default=str (matches ConnectionManager.broadcast_json)
+        serialized = json.dumps(ws_msg)
+        assert "CAM60" in serialized or "technical" in serialized

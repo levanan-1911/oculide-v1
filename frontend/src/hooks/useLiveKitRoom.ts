@@ -45,6 +45,8 @@ export function useLiveKitRoom({
   const [participantTracks, setParticipantTracks] = useState<Record<string, ParticipantTracks>>({});
   const roomRef = useRef<LiveKitRoom | null>(null);
   const nativeScreenStreamRef = useRef<MediaStream | null>(null);
+  const initialCameraEnabledRef = useRef<boolean>(initialCameraEnabled);
+  initialCameraEnabledRef.current = initialCameraEnabled;
 
   const enableScreenShare = useCallback(async (): Promise<boolean> => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
@@ -53,6 +55,10 @@ export function useLiveKitRoom({
 
     if (roomRef.current && (roomRef.current.state === 'connected' || connectionState === 'connected')) {
       try {
+        if (nativeScreenStreamRef.current) {
+          nativeScreenStreamRef.current.getTracks().forEach((t) => t.stop());
+          nativeScreenStreamRef.current = null;
+        }
         const { Track } = await import('livekit-client');
         await roomRef.current.localParticipant.setScreenShareEnabled(true, {
           audio: false,
@@ -308,7 +314,7 @@ export function useLiveKitRoom({
               }
             }
           }
-          if (initialCameraEnabled !== false) {
+          if (initialCameraEnabledRef.current !== false) {
             try {
               await room.localParticipant.setCameraEnabled(true);
               const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
@@ -376,7 +382,49 @@ export function useLiveKitRoom({
       setParticipantTracks({});
       setConnectionState('idle');
     };
-  }, [roomId, mode, enabled, initialCameraEnabled]);
+  }, [roomId, mode, enabled]);
+
+  // Đồng bộ bật/tắt camera khi cấu hình phòng hoặc miễn camera thay đổi mà KHÔNG ngắt kết nối LiveKit (tránh rớt chia sẻ màn hình)
+  useEffect(() => {
+    if (mode !== 'publish' || connectionState !== 'connected' || !roomRef.current) return;
+    let cancelled = false;
+
+    const syncCameraRequirement = async () => {
+      const room = roomRef.current;
+      if (!room) return;
+      try {
+        const { Track } = await import('livekit-client');
+        if (cancelled || !roomRef.current) return;
+        const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+        if (initialCameraEnabled === false) {
+          if (camPub) {
+            await room.localParticipant.setCameraEnabled(false);
+          }
+          if (!cancelled) {
+            setLocalVideoTrack(null);
+          }
+        } else if (initialCameraEnabled === true && !camPub?.videoTrack) {
+          await room.localParticipant.setCameraEnabled(true);
+          const nextPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+          if (!cancelled && nextPub?.videoTrack) {
+            setLocalVideoTrack(nextPub.videoTrack as LocalVideoTrack);
+          }
+        }
+      } catch (camErr: any) {
+        if (!cancelled) {
+          console.warn('Lỗi đồng bộ camera LiveKit:', camErr);
+          if (initialCameraEnabled === true) {
+            setErrorMsg('Không thể truy cập Camera trình duyệt (Vui lòng tắt các ứng dụng đang chiếm webcam như Meet/Zoom và cấp quyền).');
+          }
+        }
+      }
+    };
+
+    void syncCameraRequirement();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialCameraEnabled, connectionState, mode]);
 
   return {
     connectionState,

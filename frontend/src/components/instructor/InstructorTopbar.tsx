@@ -37,8 +37,8 @@ export default function InstructorTopbar({
     email: string;
     role: string;
   }>({
-    name: 'Thầy Nguyễn Văn Nam',
-    email: 'nam.nv@school.edu.vn',
+    name: 'Giảng viên',
+    email: '',
     role: 'Giảng viên',
   });
 
@@ -50,7 +50,7 @@ export default function InstructorTopbar({
   const [theme, setTheme] = useState<'dark' | 'light'>('light');
   const [mounted, setMounted] = useState(false);
 
-  const { violations, reviewViolation } = useMonitoring();
+  const { violations, supportRequests, reviewViolation } = useMonitoring();
   const [activeRunningRoom, setActiveRunningRoom] = useState<{ roomCode: string; remainingMinutes: number } | null>(null);
 
   useEffect(() => {
@@ -118,6 +118,7 @@ export default function InstructorTopbar({
   }, []);
 
   const pendingViolations = violations.filter((v) => v.status === 'pending');
+  const totalNotifCount = pendingViolations.length + supportRequests.length;
 
   useEffect(() => {
     function syncUserProfile() {
@@ -125,8 +126,8 @@ export default function InstructorTopbar({
         const stored = localStorage.getItem('oculide_user');
         if (stored) {
           const parsed = JSON.parse(stored);
-          const name = parsed.full_name || parsed.name || parsed.username || 'Thầy Nguyễn Văn Nam';
-          const email = parsed.email || 'nam.nv@school.edu.vn';
+          const name = parsed.full_name || parsed.name || parsed.username || 'Giảng viên';
+          const email = parsed.email || '';
           setUserProfile({
             name,
             email,
@@ -254,9 +255,9 @@ export default function InstructorTopbar({
             className="relative flex h-9 w-9 items-center justify-center rounded-md border border-brand-300 bg-brand-50 text-brand-700 transition-colors hover:bg-brand-100 dark:border-brand-500/30 dark:bg-brand-500/10 dark:text-brand-200 dark:hover:bg-brand-500/20 cursor-pointer"
           >
             <Bell className="h-4 w-4" />
-            {pendingViolations.length > 0 && (
+            {totalNotifCount > 0 && (
               <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 font-mono text-[9px] font-bold text-white ring-2 ring-white dark:ring-[#1C1820]">
-                {pendingViolations.length}
+                {totalNotifCount}
               </span>
             )}
           </button>
@@ -285,7 +286,46 @@ export default function InstructorTopbar({
               </div>
 
               <div className="mt-3 space-y-2.5 max-h-72 overflow-y-auto pr-1">
-                {violations.length === 0 ? (
+                {supportRequests.map((req) => (
+                  <div
+                    key={`support-${req.requestId}`}
+                    className="rounded-md border border-rose-300 bg-rose-50/90 p-2.5 text-xs space-y-1.5 dark:border-rose-500/30 dark:bg-rose-500/10"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-rose-800 dark:text-rose-200">
+                        {req.studentName} ({req.studentCode})
+                      </span>
+                      <span className="font-mono text-[10px] text-rose-600 dark:text-rose-300">
+                        {req.timestamp}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] font-bold text-rose-700 dark:text-rose-200 flex items-center gap-1">
+                      <KeyRound className="h-3 w-3 shrink-0" />
+                      {req.issueType === 'technical'
+                        ? 'Yêu cầu miễn Camera / Kỹ thuật'
+                        : 'Yêu cầu mở khóa bài thi'}
+                    </p>
+                    <p className="text-[11px] text-slate-700 dark:text-stone-300 line-clamp-2">
+                      {req.message}
+                    </p>
+
+                    <div className="flex items-center justify-between pt-1 border-t border-rose-200 dark:border-rose-500/20">
+                      <span className="text-[10px] text-rose-600 dark:text-rose-300 font-mono">
+                        Phòng: {req.roomCode}
+                      </span>
+                      <Link
+                        href={`/instructor/monitoring?room=${encodeURIComponent(req.roomCode)}`}
+                        onClick={() => setIsNotifOpen(false)}
+                        className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-serif font-bold text-white hover:bg-rose-700"
+                      >
+                        Xử lý ngay
+                      </Link>
+                    </div>
+                  </div>
+                ))}
+
+                {violations.length === 0 && supportRequests.length === 0 ? (
                   <div className="p-6 text-center text-xs text-slate-500 dark:text-[#9F9690]">
                     Chưa ghi nhận sự cố vi phạm nào.
                   </div>

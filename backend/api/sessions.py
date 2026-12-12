@@ -196,20 +196,41 @@ async def unlock_student_exam(
     student_id: int,
     current_user: Dict[str, Any] = Depends(instructor_or_admin_required)
 ):
-    """Giảng viên mở khóa bài thi cho sinh viên từ xa qua WebSocket"""
+    """Giảng viên mở khóa bài thi cho sinh viên từ xa qua WebSocket và khôi phục trạng thái phiên trong CSDL"""
     verify_room_access(room_id, current_user)
+    unlocked_session_ids: List[int] = []
+    try:
+        student_sessions = get_sessions_by_student(student_id, room_id=room_id, active_only=False)
+        for s in student_sessions:
+            if str(s.get("status") or "").lower() in ("locked", "bi_khoa"):
+                update_session_status(s["session_id"], "active")
+                unlocked_session_ids.append(int(s["session_id"]))
+    except Exception:
+        pass
+
     import json
     from websocket.connection_manager import manager
+    unlock_payload = {
+        "type": "student_unlocked",
+        "room_id": room_id,
+        "student_id": student_id,
+        "unlocked_by": current_user["user_id"],
+    }
     await manager.send_personal_message(
-        json.dumps({
-            "type": "student_unlocked",
-            "student_id": student_id,
-            "unlocked_by": current_user["user_id"],
-        }),
+        json.dumps(unlock_payload),
         room_id,
         str(student_id),
     )
-    return {"message": "Đã gửi lệnh mở khóa bài thi cho sinh viên", "room_id": room_id, "student_id": student_id}
+    try:
+        await manager.broadcast_json(room_id, unlock_payload)
+    except Exception:
+        pass
+    return {
+        "message": "Đã gửi lệnh mở khóa bài thi cho sinh viên",
+        "room_id": room_id,
+        "student_id": student_id,
+        "unlocked_sessions": len(unlocked_session_ids),
+    }
 
 
 class LateApprovalRequest(BaseModel):

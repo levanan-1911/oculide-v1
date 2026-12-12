@@ -760,6 +760,9 @@ def enroll_student_to_class(
                 if not email or not email.strip() or "@" not in email:
                     raise ValueError(f"Thiếu địa chỉ email hợp lệ cho sinh viên '{student_name}' ({mssv}). Hệ thống không thể tự sinh email.")
                 student_email = email.strip().lower()
+                from services.system_settings_manager import is_email_domain_allowed
+                if not is_email_domain_allowed(student_email):
+                    raise ValueError(f"Email '{student_email}' không thuộc tên miền được hệ thống cho phép.")
                 cursor.execute(
                     "SELECT username, identifier_code FROM Users WHERE LOWER(email) = ?",
                     (student_email,),
@@ -770,13 +773,16 @@ def enroll_student_to_class(
                         f"Email '{student_email}' đã thuộc về tài khoản '{dup_email[0]}' (mã {dup_email[1] or 'N/A'}). "
                         "Vui lòng nhập email khác hoặc chọn đúng MSSV của sinh viên đó."
                     )
+                cursor.execute("SELECT TOP 1 role_id FROM Roles WHERE LOWER(role_name) = 'student'")
+                role_row = cursor.fetchone()
+                student_role_id = role_row[0] if role_row else 3
                 from core.security import get_password_hash
                 default_pwd_hash = get_password_hash(f"{mssv}@123")
                 cursor.execute("""
                     INSERT INTO Users (username, password_hash, email, full_name, role_id, identifier_code, is_active)
                     OUTPUT inserted.user_id
-                    VALUES (?, ?, ?, ?, 3, ?, 1)
-                """, (mssv, default_pwd_hash, student_email, student_name.strip(), mssv))
+                    VALUES (?, ?, ?, ?, ?, ?, 1)
+                """, (mssv, default_pwd_hash, student_email, student_name.strip(), student_role_id, mssv))
                 new_u = cursor.fetchone()
                 if new_u:
                     real_student_id = new_u[0]

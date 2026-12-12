@@ -1,5 +1,6 @@
 """Unit tests kiểm thử các bản vá cứng hóa AI Proctoring (Head Pose, Camera Cover, dHash, Cooldown, Sliding Window, IDOR)."""
 import base64
+import json
 import math
 import os
 import sys
@@ -358,8 +359,16 @@ def test_risk_engine_weights_and_threshold():
     assert score == 6
     assert score < LOCK_RISK_THRESHOLD
 
-    items.append({"severity": "high", "review_status": "pending"})  # +4 -> 10
+    items.append({"severity": "high", "review_status": "pending"})  # +4 -> 10 (chưa khóa)
     assert compute_risk_score_from_items(items) == 10
+    assert compute_risk_score_from_items(items) < LOCK_RISK_THRESHOLD
+
+    # Chỉ đạt ngưỡng khóa khi nhiều vi phạm nghiêm trọng cộng dồn >= LOCK_RISK_THRESHOLD (20)
+    items.extend([
+        {"severity": "critical", "review_status": "pending"},  # +6 -> 16
+        {"severity": "high", "review_status": "pending"},      # +4 -> 20
+    ])
+    assert compute_risk_score_from_items(items) == 20
     assert compute_risk_score_from_items(items) >= LOCK_RISK_THRESHOLD
 
 
@@ -437,3 +446,144 @@ def test_ide_telemetry_and_ast_plagiarism():
     pairs = find_room_plagiarism_pairs(subs, threshold=0.78)
     assert len(pairs) == 1
     assert {pairs[0]["student_a_id"], pairs[0]["student_b_id"]} == {11, 12}
+
+
+def test_no_face_detected_soft_reminder_before_violation():
+    from tasks.ai_proctoring_tasks import analyze_frame, _LOCAL_SESSION_STATE
+
+    _LOCAL_SESSION_STATE.clear()
+    recorded = []
+    published = []
+
+    class _FakeRedis:
+        def __init__(self):
+            self.store = {}
+
+        def get(self, k):
+            return self.store.get(k)
+
+        def set(self, k, v, **kw):
+            self.store[k] = v
+            return True
+
+        def publish(self, channel, payload):
+            published.append((channel, json.loads(payload)))
+            return 1
+
+        def close(self):
+            pass
+
+    no_face_res = {
+        "success": True,
+        "face_detected": False,
+        "face_count": 0,
+        "looking_at_screen": False,
+        "head_on_screen": False,
+        "head_pose": None,
+        "gaze": None,
+        "liveness": None,
+        "lighting": {"camera_status": "normal", "is_camera_off": False, "is_camera_covered": False},
+        "detected_objects": [],
+        "violations": [],
+        "confidence_score": 0.9,
+        "method": "mediapipe_facemesh",
+        "dhash": "abcdef1234567890",
+    }
+
+    with patch("tasks.ai_proctoring_tasks._save_snapshot_image", return_value="/uploads/nf.jpg"), \
+         patch("tasks.ai_proctoring_tasks.create_snapshot"), \
+         patch("tasks.ai_proctoring_tasks.create_violation", side_effect=lambda **k: recorded.append(k)), \
+         patch("tasks.ai_proctoring_tasks.create_system_log"), \
+         patch("tasks.ai_proctoring_tasks._get_redis_client", return_value=_FakeRedis()), \
+         patch("tasks.ai_proctoring_tasks.proctor_detector.process_frame", return_value=no_face_res):
+
+        with patch("time.time", return_value=100.0):
+            out0 = analyze_frame(1, 10, 801, "nf0", False, "periodic")
+        assert len(recorded) == 0
+
+        with patch("time.time", return_value=105.0):
+            out1 = analyze_frame(1, 10, 801, "nf1", False, "periodic")
+        assert out1["attention_status"] == "warning"
+        assert len(recorded) == 0
+        assert any(msg.get("type") == "proctor_reminder" for _, msg in published)
+
+        with patch("time.time", return_value=113.0):
+            out2 = analyze_frame(1, 10, 801, "nf2", False, "periodic")
+        assert out2["attention_status"] == "violation"
+        assert [v["violation_type"] for v in recorded] == ["no_face_detected"]
+        assert recorded[0]["severity"] == "medium"
+
+
+def test_create_violation_respects_room_autolock_policy():
+    from database.violation_db import create_violation, LOCK_RISK_THRESHOLD
+
+    def _run_case(room_type, raw_cfg):
+        executed_sql = []
+
+        class _FakeCursor:
+            def execute(self, sql, params=None):
+                executed_sql.append(sql)
+
+            def fetchone(self):
+                last = executed_sql[-1]
+                if "FROM ExamSessions s" in last:
+                    return (55, room_type, raw_cfg)
+                if "INSERT INTO Violations" in last:
+                    return (901, 10, 20, "copy_paste", "high", "test", None, "2026-01-01T00:00:00", False, "pending", None, None)
+                if "FROM Violations" in last:
+                    return (LOCK_RISK_THRESHOLD,)
+                return None
+
+            def close(self):
+                pass
+
+        class _FakeConn:
+            def cursor(self):
+                return _FakeCursor()
+
+            def commit(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch("database.violation_db.get_db_connection", return_value=_FakeConn()):
+            create_violation(10, 20, "copy_paste", "high", "test")
+        return any("UPDATE ExamSessions SET status = 'locked'" in q for q in executed_sql)
+
+    assert _run_case("lab", '{"autoLock": true}') is True  # explicit override allowed
+    assert _run_case("lab", "{}") is False                 # lab default never auto-locks
+    assert _run_case("exam", '{"autoLock": false}') is False
+    assert _run_case("exam", '{"maxTabSwitches": 999}') is False
+    assert _run_case("exam", '{"autoLock": true, "maxTabSwitches": 5}') is True
+
+
+def test_ide_telemetry_warns_first_before_recording_violation():
+    import asyncio
+    from api.submissions import report_ide_telemetry, IDETelemetryRequest, _IDE_BURST_WARNED_SESSIONS
+
+    session_id = 998877
+    _IDE_BURST_WARNED_SESSIONS.pop(session_id, None)
+    recorded = []
+    fake_session = {"session_id": session_id, "room_id": 5, "student_id": 42}
+    fake_room = {"room_id": 5, "room_type": "exam"}
+    student = {"user_id": 42, "role": "student"}
+    payload = IDETelemetryRequest(session_id=session_id, prev_len=10, curr_len=260, elapsed_sec=1.5, keystroke_count=2)
+
+    try:
+        with patch("api.submissions.get_session_by_id", return_value=fake_session), \
+             patch("api.submissions.get_room_by_id", return_value=fake_room), \
+             patch("api.submissions.create_violation", side_effect=lambda **k: recorded.append(k)):
+            res1 = asyncio.run(report_ide_telemetry(payload, current_user=student))
+            assert res1["is_suspicious_burst"] is True
+            assert res1.get("warning_only") is True
+            assert len(recorded) == 0
+
+            res2 = asyncio.run(report_ide_telemetry(payload, current_user=student))
+            assert res2["is_suspicious_burst"] is True
+            assert "warning_only" not in res2
+            assert len(recorded) == 1
+            assert recorded[0]["violation_type"] == "copy_paste"
+            assert recorded[0]["severity"] == "medium"
+    finally:
+        _IDE_BURST_WARNED_SESSIONS.pop(session_id, None)

@@ -143,7 +143,7 @@ export default function EditClassModal({
                 type="date"
                 name="startDate"
                 required
-                defaultValue={editingClass.startDate || '2026-09-01'}
+                defaultValue={editingClass.startDate || ''}
                 className="h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-xs outline-none focus:border-slate-900 dark:border-white focus:ring-1 focus:ring-slate-400/20 dark:border-white/10 dark:bg-neutral-950 dark:text-white"
               />
             </div>
@@ -153,7 +153,7 @@ export default function EditClassModal({
                 type="date"
                 name="endDate"
                 required
-                defaultValue={editingClass.endDate || '2027-01-15'}
+                defaultValue={editingClass.endDate || ''}
                 className="h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-xs outline-none focus:border-slate-900 dark:border-white focus:ring-1 focus:ring-slate-400/20 dark:border-white/10 dark:bg-neutral-950 dark:text-white"
               />
             </div>

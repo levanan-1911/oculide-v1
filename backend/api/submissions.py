@@ -232,12 +232,15 @@ class IDETelemetryRequest(BaseModel):
     keystroke_count: int = Field(..., ge=0)
 
 
+_IDE_BURST_WARNED_SESSIONS: Dict[int, float] = {}
+
+
 @router.post("/ide-telemetry")
 async def report_ide_telemetry(
     payload: IDETelemetryRequest,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Nhận nhịp độ gõ phím (keystroke dynamics) và phát hiện code xuất hiện đột ngột"""
+    """Nhận nhịp độ gõ phím (keystroke dynamics) và phát hiện code xuất hiện đột ngột (nhắc nhở trước, tái phạm mới ghi vi phạm)"""
     session = get_session_by_id(payload.session_id)
     if not session:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
@@ -249,14 +252,21 @@ async def report_ide_telemetry(
     )
     if analysis["is_suspicious_burst"]:
         room = get_room_by_id(session["room_id"])
-        if not room or room.get("room_type") != "classroom":
-            create_violation(
-                session_id=payload.session_id,
-                student_id=session["student_id"],
-                violation_type="copy_paste",
-                severity="high",
-                description=analysis["reason"],
-            )
+        room_type = str((room or {}).get("room_type") or "").lower()
+        if room_type != "classroom":
+            # Lần burst đầu tiên trong phiên: ghi nhận cảnh báo mức low để nhắc nhở, không cộng rủi ro khóa bài
+            already_warned = payload.session_id in _IDE_BURST_WARNED_SESSIONS
+            if not already_warned:
+                _IDE_BURST_WARNED_SESSIONS[payload.session_id] = float(payload.curr_len)
+                analysis["warning_only"] = True
+            else:
+                create_violation(
+                    session_id=payload.session_id,
+                    student_id=session["student_id"],
+                    violation_type="copy_paste",
+                    severity="medium" if room_type == "exam" else "low",
+                    description=analysis["reason"],
+                )
     return analysis
 
 

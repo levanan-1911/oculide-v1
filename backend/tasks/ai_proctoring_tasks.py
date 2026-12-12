@@ -303,8 +303,8 @@ def analyze_frame(
             pass
 
     # B. Quay đầu / Liếc mắt rời màn hình (Chỉ áp dụng khi camera mở rõ và có đúng 1 khuôn mặt)
-    raw_pitch = float(result.get("head_pose", {}).get("pitch", 0.0))
-    raw_yaw = float(result.get("head_pose", {}).get("yaw", 0.0))
+    raw_pitch = float((result.get("head_pose") or {}).get("pitch", 0.0))
+    raw_yaw = float((result.get("head_pose") or {}).get("yaw", 0.0))
 
     # Hiệu chỉnh góc nhìn cá nhân (Calibration 10s đầu) do vị trí webcam laptop cao/thấp khác nhau
     if face_count == 1 and result.get("method") == "mediapipe_facemesh" and not is_cam_off_or_covered:
@@ -365,9 +365,9 @@ def analyze_frame(
             else:
                 dwell = now - start_off
 
-            # Ngưỡng Dwell Time phân biệt theo hướng nhìn (cúi xuống >= 6s -> vi phạm, quay đầu >= 4s -> vi phạm)
+            # Ngưỡng Dwell Time nới rộng: nhắc nhở mềm trước, chỉ ghi vi phạm khi kéo dài liên tục
             warning_threshold = 3.0 if is_looking_down else 2.0
-            violation_threshold = 6.0 if is_looking_down else 4.0
+            violation_threshold = 10.0 if is_looking_down else 8.0
 
             if warning_threshold <= dwell < violation_threshold:
                 attention_status = "warning"
@@ -385,15 +385,15 @@ def analyze_frame(
                     "dwell_seconds": round(dwell, 1)
                 }
             elif dwell >= violation_threshold and not session_state.get("off_screen_violation_triggered", False):
-                gaze_dir = result.get("gaze", {}).get("gaze_direction", "rời màn hình")
-                head_yaw = result.get("head_pose", {}).get("yaw", 0.0)
+                gaze_dir = (result.get("gaze") or {}).get("gaze_direction", "rời màn hình")
+                head_yaw = (result.get("head_pose") or {}).get("yaw", 0.0)
 
                 desc = (
                     f"Thí sinh cúi mặt rời màn hình liên tục trong {round(dwell, 1)}s (Góc cúi: Pitch {pitch_angle}°)"
                     if is_looking_down
                     else f"Thí sinh quay đầu hoặc liếc mắt rời màn hình liên tục trong {round(dwell, 1)}s (Góc lệch: Yaw {head_yaw}°, Hướng mắt: {gaze_dir})"
                 )
-                if _add_violation_with_cooldown("looking_away", "high", desc, cooldown_sec=30.0):
+                if _add_violation_with_cooldown("looking_away", "medium", desc, cooldown_sec=60.0):
                     attention_status = "violation"
                 session_state["off_screen_violation_triggered"] = True
         else:
@@ -401,21 +401,33 @@ def analyze_frame(
             start_off = session_state.get("off_screen_start")
             if start_off:
                 dwell = now - start_off
-                # Nếu là hành vi liếc ngắn (2s - 6.9s) -> Ghi nhận vào chuỗi tần suất
-                if 2.0 <= dwell < 7.0 and not session_state.get("off_screen_violation_triggered", False):
+                # Nếu là hành vi liếc ngắn (2s - 7.9s) -> Theo dõi tần suất trong 60s
+                if 2.0 <= dwell < 8.0 and not session_state.get("off_screen_violation_triggered", False):
                     glances = [t for t in session_state.get("recent_glances", []) if now - t <= 60.0]
                     glances.append(now)
                     session_state["recent_glances"] = glances
 
-                    # Nếu trong 60 giây liếc lặp lại >= 4 lần
-                    if len(glances) >= 4:
-                        if _add_violation_with_cooldown(
-                            "looking_away",
-                            "medium",
-                            f"Thí sinh có hành vi liếc nhìn ngắt quãng lặp đi lặp lại {len(glances)} lần trong 60 giây",
-                            cooldown_sec=30.0,
-                        ):
-                            attention_status = "violation"
+                    # Nếu trong 60 giây liếc lặp lại >= 6 lần -> Nhắc nhở trước, tái phạm mới ghi vi phạm
+                    if len(glances) >= 6:
+                        if not session_state.get("recent_glances_warned", False):
+                            session_state["recent_glances_warned"] = True
+                            attention_status = "warning"
+                            gentle_reminder = {
+                                "type": "proctor_reminder",
+                                "room_id": room_id,
+                                "student_id": student_id,
+                                "session_id": session_id,
+                                "message": "Nhắc nhở: Bạn đang liếc rời màn hình nhiều lần. Vui lòng tập trung nhìn vào màn hình thi.",
+                                "dwell_seconds": round(dwell, 1),
+                            }
+                        else:
+                            if _add_violation_with_cooldown(
+                                "looking_away",
+                                "medium",
+                                f"Thí sinh có hành vi liếc nhìn ngắt quãng lặp đi lặp lại {len(glances)} lần trong 60 giây",
+                                cooldown_sec=60.0,
+                            ):
+                                attention_status = "violation"
                         session_state["recent_glances"] = []
 
             session_state["off_screen_start"] = None
@@ -425,7 +437,7 @@ def analyze_frame(
         session_state["off_screen_start"] = None
         session_state["off_screen_violation_triggered"] = False
 
-    # C. Vắng mặt khỏi camera (Ngưỡng Dwell Time >= 5s) - Chỉ tính khi camera đang mở bình thường và ai_face_enabled
+    # C. Vắng mặt / khuôn mặt không nằm trong khung hình (4s - <12s: nhắc nhở mềm; >= 12s: mới ghi nhận vi phạm)
     if face_count == 0 and not is_cam_off_or_covered and ai_face_enabled:
         start_no_face = session_state.get("no_face_start")
         if not start_no_face:
@@ -435,12 +447,23 @@ def analyze_frame(
         else:
             dwell_nf = now - start_no_face
 
-        if dwell_nf >= 5.0 and not session_state.get("no_face_violation_triggered", False):
+        if 4.0 <= dwell_nf < 12.0:
+            attention_status = "warning"
+            if gentle_reminder is None:
+                gentle_reminder = {
+                    "type": "proctor_reminder",
+                    "room_id": room_id,
+                    "student_id": student_id,
+                    "session_id": session_id,
+                    "message": "Nhắc nhở: Camera chưa nhận diện được khuôn mặt của bạn. Vui lòng ngồi ngay ngắn vào giữa khung hình.",
+                    "dwell_seconds": round(dwell_nf, 1),
+                }
+        elif dwell_nf >= 12.0 and not session_state.get("no_face_violation_triggered", False):
             if _add_violation_with_cooldown(
                 "no_face_detected",
                 "medium",
                 f"Không phát hiện khuôn mặt thí sinh trước camera trong {round(dwell_nf, 1)}s",
-                cooldown_sec=30.0,
+                cooldown_sec=60.0,
             ):
                 attention_status = "violation"
             session_state["no_face_violation_triggered"] = True

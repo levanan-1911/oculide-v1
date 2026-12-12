@@ -109,6 +109,59 @@ describe('ProctoringClient & Camera Frame Compression', () => {
     client.stop();
   });
 
+  it('prefers latest localStorage token and refreshes on 401 when reporting violations', async () => {
+    vi.useRealTimers();
+    const fillRect = vi.fn();
+    const toDataURL = vi.fn().mockReturnValue('data:image/jpeg;base64,black');
+    const getContext = vi.fn().mockReturnValue({ fillStyle: '', fillRect });
+    const origCreate = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      if (tag === 'canvas') {
+        return { width: 0, height: 0, getContext, toDataURL } as unknown as HTMLCanvasElement;
+      }
+      return origCreate(tag);
+    });
+
+    localStorage.setItem('oculide_token', 'newer-token-in-storage');
+    localStorage.setItem('oculide_refresh_token', 'refresh-proctor');
+
+    let analyzeAttempts = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const authHeader = (init?.headers as Record<string, string>)?.Authorization || '';
+      if (url.includes('/api/v1/violations/analyze')) {
+        analyzeAttempts += 1;
+        if (analyzeAttempts === 1) {
+          expect(authHeader).toBe('Bearer newer-token-in-storage');
+          return new Response(JSON.stringify({ detail: 'Token expired' }), { status: 401 });
+        }
+        expect(authHeader).toBe('Bearer refreshed-proctor-jwt');
+        return new Response(JSON.stringify({ status: 'ok', alert: false }), { status: 200 });
+      }
+      if (url.includes('/api/v1/auth/refresh')) {
+        return new Response(
+          JSON.stringify({ access_token: 'refreshed-proctor-jwt', refresh_token: 'refresh-proctor-2' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const client = new ProctoringClient(88, 'http://localhost:8000', 'initial-stale-jwt');
+    client.start({ videoWidth: 640, videoHeight: 480 } as HTMLVideoElement);
+    client.setCameraActive(false, true);
+
+    await waitFor(() => {
+      expect(analyzeAttempts).toBe(2);
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/auth/refresh'),
+      expect.anything()
+    );
+    expect(localStorage.getItem('oculide_token')).toBe('refreshed-proctor-jwt');
+    client.stop();
+  });
+
   it('stop() cancels timer and prevents any further snapshots from being sent', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ status: 'queued' }), { status: 200 })

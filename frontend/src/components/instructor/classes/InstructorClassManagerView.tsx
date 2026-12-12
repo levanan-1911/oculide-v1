@@ -114,10 +114,18 @@ export default function InstructorClassManagerView() {
       ]);
 
       const mappedStudents: StudentRow[] = (studentsRes || []).map((s: any) => ({
+        userId: typeof s.user_id === 'number' ? s.user_id : undefined,
         id: s.student_id || s.username || String(s.user_id),
         name: s.full_name || s.username,
         email: s.email || '',
-        status: 'Đang học',
+        status:
+          s.status === 'hoc_ghep'
+            ? 'Học ghép'
+            : s.status === 'hoc_lai'
+            ? 'Học lại'
+            : s.status === 'hoc_vuot'
+            ? 'Học vượt'
+            : 'Đang học',
       }));
 
       setClasses((prev) =>
@@ -163,15 +171,21 @@ export default function InstructorClassManagerView() {
         if (isCancelled) return;
 
         if (Array.isArray(data)) {
+          const formatClassDate = (val?: string | null) => {
+            if (!val) return 'Chưa thiết lập';
+            const raw = String(val).slice(0, 10);
+            const parts = raw.split('-');
+            return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : raw;
+          };
           const mapped: ClassRow[] = data.map((c) => ({
             id: c.class_code || String(c.class_id),
             name: c.class_name,
-            semester: c.semester || 'HK1 2026–2027',
-            startDate: '05/09/2026',
-            endDate: '15/01/2027',
-            status: 'Hoạt động',
+            semester: c.semester || 'Chưa xác định',
+            startDate: formatClassDate(c.start_date),
+            endDate: formatClassDate(c.end_date),
+            status: c.status || 'Hoạt động',
             studentCount: c.student_count || 0,
-            lecturer: c.instructor_name || 'TS. Huỳnh Bá Diệu',
+            lecturer: c.instructor_name || 'Chưa phân công',
             students: [],
             labs: [],
             exams: [],
@@ -273,7 +287,32 @@ export default function InstructorClassManagerView() {
   const [newStudentId, setNewStudentId] = useState('');
   const [newStudentName, setNewStudentName] = useState('');
   const [newStudentEmail, setNewStudentEmail] = useState('');
+  const [enrollStatus, setEnrollStatus] = useState<'dang_hoc' | 'hoc_ghep' | 'hoc_lai' | 'hoc_vuot'>('dang_hoc');
+  const [selectedSuggestion, setSelectedSuggestion] = useState<any | null>(null);
   const [addStudentError, setAddStudentError] = useState<string | null>(null);
+
+  const openAddStudentModal = () => {
+    setNewStudentId('');
+    setNewStudentName('');
+    setNewStudentEmail('');
+    setEnrollStatus('dang_hoc');
+    setSelectedSuggestion(null);
+    setAddStudentError(null);
+    setSystemStudentSuggestions([]);
+    setIsAddStudentOpen(true);
+  };
+
+  const closeAddStudentModal = () => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    setIsAddStudentOpen(false);
+    setNewStudentId('');
+    setNewStudentName('');
+    setNewStudentEmail('');
+    setEnrollStatus('dang_hoc');
+    setSelectedSuggestion(null);
+    setAddStudentError(null);
+    setSystemStudentSuggestions([]);
+  };
 
   // Modal xác nhận xóa sinh viên khỏi lớp
   const [deletingStudent, setDeletingStudent] = useState<StudentRow | null>(null);
@@ -336,12 +375,22 @@ export default function InstructorClassManagerView() {
     );
   }, [currentClass, searchStudent]);
 
-  // Tự động tìm kiếm gợi ý sinh viên trong hệ thống khi nhập MSSV
-  const handleStudentIdChange = (val: string) => {
-    setNewStudentId(val);
+  const isSuggestionEnrolled = (student: any) => {
+    if (student?.is_enrolled) return true;
+    const candidateId = String(student?.student_id || student?.username || '').trim().toUpperCase();
+    return Boolean(
+      currentClass?.students?.some(
+        (s) =>
+          (student?.user_id && s.userId === student.user_id) ||
+          (candidateId && s.id.toUpperCase() === candidateId)
+      )
+    );
+  };
+
+  const triggerStudentSearch = (rawQuery: string) => {
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
 
-    const trimmed = val.trim();
+    const trimmed = rawQuery.trim();
     if (trimmed.length < 2 || !currentClass) {
       setSystemStudentSuggestions([]);
       return;
@@ -351,9 +400,9 @@ export default function InstructorClassManagerView() {
       setIsSearchingSystem(true);
       try {
         const results = await fetchWithAuth<any[]>(
-          `/api/v1/classes/students/search?q=${encodeURIComponent(trimmed)}&class_id=${encodeURIComponent(currentClass.id)}&limit=5`
+          `/api/v1/classes/students/search?q=${encodeURIComponent(trimmed)}&class_id=${encodeURIComponent(currentClass.id)}&limit=8`
         );
-        setSystemStudentSuggestions(results || []);
+        setSystemStudentSuggestions(Array.isArray(results) ? results : []);
       } catch {
         setSystemStudentSuggestions([]);
       } finally {
@@ -362,17 +411,54 @@ export default function InstructorClassManagerView() {
     }, 300);
   };
 
+  // Tự động tìm kiếm gợi ý sinh viên trong hệ thống khi nhập MSSV hoặc Họ tên
+  const handleStudentIdChange = (val: string) => {
+    setNewStudentId(val);
+    setSelectedSuggestion(null);
+    if (addStudentError) setAddStudentError(null);
+    triggerStudentSearch(val);
+  };
+
+  const handleStudentNameChange = (val: string) => {
+    setNewStudentName(val);
+    if (addStudentError) setAddStudentError(null);
+    if (!selectedSuggestion && !newStudentId.trim()) {
+      triggerStudentSearch(val);
+    }
+  };
+
   const handleSelectSuggestion = (student: any) => {
-    setNewStudentId(student.student_id || student.username);
-    setNewStudentName(student.full_name);
-    setNewStudentEmail(student.email);
+    if (isSuggestionEnrolled(student)) return;
+    setSelectedSuggestion(student);
+    setNewStudentId(student.student_id || student.username || String(student.user_id));
+    setNewStudentName(student.full_name || '');
+    setNewStudentEmail(student.email || '');
+    setAddStudentError(null);
     setSystemStudentSuggestions([]);
   };
 
   // Thao tác: Thêm sinh viên mới qua API Backend
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newStudentId.trim() || !newStudentName.trim() || !currentClass) return;
+    if (!currentClass) return;
+
+    const trimmedId = newStudentId.trim();
+    const trimmedName = newStudentName.trim();
+    const trimmedEmail = newStudentEmail.trim();
+    if (!trimmedId || (!selectedSuggestion && !trimmedName)) {
+      setAddStudentError('Vui lòng nhập đầy đủ MSSV và Họ tên sinh viên.');
+      return;
+    }
+
+    const alreadyEnrolledLocal = (currentClass.students || []).some(
+      (s) =>
+        (selectedSuggestion?.user_id && s.userId === selectedSuggestion.user_id) ||
+        s.id.toUpperCase() === trimmedId.toUpperCase()
+    );
+    if (alreadyEnrolledLocal) {
+      setAddStudentError('Sinh viên này đã có trong danh sách lớp.');
+      return;
+    }
 
     setAddStudentError(null);
     setIsSubmittingStudent(true);
@@ -380,18 +466,28 @@ export default function InstructorClassManagerView() {
       await fetchWithAuth(`/api/v1/classes/${encodeURIComponent(currentClass.id)}/students`, {
         method: 'POST',
         body: JSON.stringify({
-          student_user_id: newStudentId.trim(),
-          student_name: newStudentName.trim(),
-          email: newStudentEmail.trim() || undefined,
-          status: 'dang_hoc',
+          student_user_id: selectedSuggestion?.user_id || trimmedId,
+          student_name: trimmedName || selectedSuggestion?.full_name,
+          email: trimmedEmail || undefined,
+          status: enrollStatus,
         }),
       });
 
+      const statusLabel: StudentRow['status'] =
+        enrollStatus === 'hoc_ghep'
+          ? 'Học ghép'
+          : enrollStatus === 'hoc_lai'
+          ? 'Học lại'
+          : enrollStatus === 'hoc_vuot'
+          ? 'Học vượt'
+          : 'Đang học';
+
       const newStudent: StudentRow = {
-        id: newStudentId.trim().toUpperCase(),
-        name: newStudentName.trim(),
-        email: newStudentEmail.trim(),
-        status: 'Đang học',
+        userId: typeof selectedSuggestion?.user_id === 'number' ? selectedSuggestion.user_id : undefined,
+        id: (selectedSuggestion?.student_id || trimmedId).toUpperCase(),
+        name: trimmedName || selectedSuggestion?.full_name || trimmedId,
+        email: trimmedEmail || selectedSuggestion?.email || '',
+        status: statusLabel,
       };
 
       setClasses((prev) =>
@@ -406,18 +502,12 @@ export default function InstructorClassManagerView() {
         })
       );
 
-      loadClassDetails(currentClass.id);
+      await loadClassDetails(currentClass.id);
       showToast(`Đã thêm sinh viên ${newStudent.name} (${newStudent.id}) vào lớp!`);
-      setNewStudentId('');
-      setNewStudentName('');
-      setNewStudentEmail('');
-      setAddStudentError(null);
-      setSystemStudentSuggestions([]);
-      setIsAddStudentOpen(false);
+      closeAddStudentModal();
     } catch (err: any) {
       const msg = err.message || 'Không thể thêm sinh viên vào lớp';
       setAddStudentError(msg);
-      showToast(msg);
     } finally {
       setIsSubmittingStudent(false);
     }
@@ -458,7 +548,7 @@ export default function InstructorClassManagerView() {
 
     try {
       await fetchWithAuth(
-        `/api/v1/classes/${encodeURIComponent(currentClass.id)}/students/${encodeURIComponent(targetStudent.id)}`,
+        `/api/v1/classes/${encodeURIComponent(currentClass.id)}/students/${encodeURIComponent(targetStudent.userId || targetStudent.id)}`,
         {
           method: 'DELETE',
         }
@@ -790,7 +880,7 @@ export default function InstructorClassManagerView() {
 
                       <button
                         type="button"
-                        onClick={() => setIsAddStudentOpen(true)}
+                        onClick={openAddStudentModal}
                         className="system-primary-action inline-flex h-9 items-center gap-2 rounded-md bg-slate-900 px-4 text-xs font-bold text-white shadow-2xs transition hover:bg-slate-800 cursor-pointer"
                       >
                         <UserPlus className="h-3.5 w-3.5" />
@@ -835,7 +925,16 @@ export default function InstructorClassManagerView() {
                             <tr key={st.id} className="hover:bg-slate-50/50 dark:hover:bg-white/[0.02] transition">
                               <td className="px-4 py-3 text-center font-mono font-medium tabular-nums text-slate-500">{idx + 1}</td>
                               <td className="px-4 py-3 font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">{st.id}</td>
-                              <td className="px-4 py-3 font-bold text-slate-900 dark:text-slate-100">{st.name}</td>
+                              <td className="px-4 py-3 font-bold text-slate-900 dark:text-slate-100">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span>{st.name}</span>
+                                  {st.status && st.status !== 'Đang học' && (
+                                    <span className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-white/10">
+                                      {st.status}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
                               <td className="px-4 py-3 font-mono text-[11px] text-slate-500">{st.email}</td>
                               <td className="px-4 py-3 text-right">
                                 <button
@@ -1075,8 +1174,13 @@ export default function InstructorClassManagerView() {
 
       {/* ── 3. MODAL THÊM SINH VIÊN VÀO LỚP ── */}
       {isAddStudentOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-900 p-5 sm:p-6 shadow-2xl space-y-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeAddStudentModal();
+          }}
+        >
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-900 p-5 sm:p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-300 dark:border-white/10 pb-3">
               <div className="flex items-center gap-2">
                 <UserPlus className="h-5 w-5 text-slate-900 dark:text-white" />
@@ -1084,26 +1188,44 @@ export default function InstructorClassManagerView() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setIsAddStudentOpen(false);
-                  setSystemStudentSuggestions([]);
-                }}
+                onClick={closeAddStudentModal}
+                aria-label="Đóng cửa sổ"
                 className="text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
+            {selectedSuggestion && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-sky-200 bg-sky-50/70 px-3 py-2 text-[11px] text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
+                <span className="truncate">
+                  Đã chọn SV có sẵn: <strong>{selectedSuggestion.full_name}</strong> ({selectedSuggestion.student_id || selectedSuggestion.username})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedSuggestion(null);
+                    setNewStudentId('');
+                    setNewStudentName('');
+                    setNewStudentEmail('');
+                  }}
+                  className="shrink-0 font-bold underline cursor-pointer"
+                >
+                  Đổi SV khác
+                </button>
+              </div>
+            )}
+
             <form onSubmit={handleAddStudent} className="space-y-3.5 text-xs">
               <div className="relative">
                 <label className="font-mono text-[11px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
-                  Mã số sinh viên (MSSV) *
+                  Mã số sinh viên (MSSV) hoặc Tìm nhanh *
                 </label>
                 <div className="relative">
                   <input
                     type="text"
                     required
-                    placeholder="VD: 29211200333 hoặc SV2026001"
+                    placeholder="VD: 29211200333, tên hoặc email SV..."
                     value={newStudentId}
                     onChange={(e) => handleStudentIdChange(e.target.value)}
                     className="h-9 w-full rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-950 px-3 pr-8 text-xs font-mono tabular-nums text-slate-800 dark:text-slate-200 outline-none transition focus:border-slate-600"
@@ -1115,30 +1237,38 @@ export default function InstructorClassManagerView() {
 
                 {/* Gợi ý sinh viên từ CSDL hệ thống */}
                 {systemStudentSuggestions.length > 0 && (
-                  <div className="absolute left-0 right-0 top-full mt-1 z-20 rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-900 shadow-xl overflow-hidden divide-y divide-slate-300 dark:divide-white/10">
+                  <div className="absolute left-0 right-0 top-full mt-1 z-20 max-h-52 overflow-y-auto rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-900 shadow-xl divide-y divide-slate-300 dark:divide-white/10">
                     <div className="p-2 font-mono text-[10px] uppercase font-bold text-slate-500 bg-slate-50 dark:bg-white/[0.02]">
                       Sinh viên tìm thấy trong hệ thống:
                     </div>
-                    {systemStudentSuggestions.map((st) => (
-                      <button
-                        key={st.user_id}
-                        type="button"
-                        onClick={() => handleSelectSuggestion(st)}
-                        className="w-full text-left p-2.5 hover:bg-slate-50 dark:hover:bg-white/10 flex items-center justify-between text-xs transition cursor-pointer"
-                      >
-                        <div>
-                          <div className="font-bold text-slate-900 dark:text-white">
-                            {st.full_name} <span className="font-mono text-slate-900 dark:text-white">({st.student_id || st.username})</span>
+                    {systemStudentSuggestions.map((st) => {
+                      const alreadyEnrolled = isSuggestionEnrolled(st);
+                      return (
+                        <button
+                          key={st.user_id}
+                          type="button"
+                          disabled={alreadyEnrolled}
+                          onClick={() => handleSelectSuggestion(st)}
+                          className={`w-full text-left p-2.5 flex items-center justify-between text-xs transition ${
+                            alreadyEnrolled
+                              ? 'bg-slate-50 dark:bg-white/[0.02] opacity-60 cursor-not-allowed'
+                              : 'hover:bg-slate-50 dark:hover:bg-white/10 cursor-pointer'
+                          }`}
+                        >
+                          <div className="min-w-0 pr-2">
+                            <div className="font-bold text-slate-900 dark:text-white truncate">
+                              {st.full_name} <span className="font-mono text-slate-700 dark:text-slate-300">({st.student_id || st.username})</span>
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 truncate">{st.email}</div>
                           </div>
-                          <div className="font-mono text-[10px] text-slate-500">{st.email}</div>
-                        </div>
-                        {st.is_enrolled ? (
-                          <span className="text-[10px] text-slate-500 font-bold">Đã có trong lớp</span>
-                        ) : (
-                          <span className="text-[10px] text-slate-900 dark:text-white font-bold">Chọn</span>
-                        )}
-                      </button>
-                    ))}
+                          {alreadyEnrolled ? (
+                            <span className="shrink-0 text-[10px] text-slate-500 font-bold">Đã có trong lớp</span>
+                          ) : (
+                            <span className="shrink-0 text-[10px] text-slate-900 dark:text-white font-bold">Chọn</span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1150,16 +1280,16 @@ export default function InstructorClassManagerView() {
                 <input
                   type="text"
                   required
-                  placeholder="VD: Hoàng Đình Khôi"
+                  placeholder="VD: Nguyễn Văn An"
                   value={newStudentName}
-                  onChange={(e) => setNewStudentName(e.target.value)}
+                  onChange={(e) => handleStudentNameChange(e.target.value)}
                   className="h-9 w-full rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-950 px-3 text-xs text-slate-800 dark:text-slate-200 outline-none transition focus:border-slate-600"
                 />
               </div>
 
               <div>
                 <label className="font-mono text-[11px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
-                  Email sinh viên (Bắt buộc nếu là SV mới)
+                  Email sinh viên (Bắt buộc nếu chưa có tài khoản)
                 </label>
                 <input
                   type="email"
@@ -1171,6 +1301,24 @@ export default function InstructorClassManagerView() {
                   }}
                   className="h-9 w-full rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-950 px-3 text-xs text-slate-800 dark:text-slate-200 outline-none transition focus:border-slate-600"
                 />
+              </div>
+
+              <div>
+                <label className="font-mono text-[11px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
+                  Trạng thái ghi danh
+                </label>
+                <select
+                  value={enrollStatus}
+                  onChange={(e) =>
+                    setEnrollStatus(e.target.value as 'dang_hoc' | 'hoc_ghep' | 'hoc_lai' | 'hoc_vuot')
+                  }
+                  className="h-9 w-full rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-950 px-3 text-xs font-medium text-slate-800 dark:text-slate-200 outline-none transition focus:border-slate-600 cursor-pointer"
+                >
+                  <option value="dang_hoc">Đang học (Chính thức)</option>
+                  <option value="hoc_ghep">Học ghép</option>
+                  <option value="hoc_lai">Học lại</option>
+                  <option value="hoc_vuot">Học vượt</option>
+                </select>
               </div>
 
               {addStudentError && (
@@ -1185,11 +1333,7 @@ export default function InstructorClassManagerView() {
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-300 dark:border-white/10">
                 <button
                   type="button"
-                  onClick={() => {
-                    setIsAddStudentOpen(false);
-                    setAddStudentError(null);
-                    setSystemStudentSuggestions([]);
-                  }}
+                  onClick={closeAddStudentModal}
                   className="inline-flex h-9 items-center rounded-md border border-slate-300 dark:border-white/10 bg-white dark:bg-white/[0.04] px-4 text-xs font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/[0.06] cursor-pointer"
                 >
                   Hủy

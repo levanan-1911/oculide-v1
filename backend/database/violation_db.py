@@ -11,7 +11,7 @@ SEVERITY_RISK_WEIGHTS: Dict[str, int] = {
     "high": 4,
     "critical": 6,
 }
-LOCK_RISK_THRESHOLD = 10
+LOCK_RISK_THRESHOLD = 20
 
 
 def compute_risk_score_from_items(items: List[Dict[str, Any]]) -> int:
@@ -116,10 +116,33 @@ def create_violation(
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        # Lấy room_id từ session
-        cursor.execute("SELECT room_id FROM ExamSessions WHERE session_id = ?", (session_id,))
+        # Lấy room_id, room_type và proctoring_config từ session/room
+        cursor.execute("""
+            SELECT s.room_id, r.room_type, r.proctoring_config
+            FROM ExamSessions s
+            LEFT JOIN Rooms r ON s.room_id = r.room_id
+            WHERE s.session_id = ?
+        """, (session_id,))
         sess_row = cursor.fetchone()
         room_id = sess_row[0] if sess_row else 1
+        room_type = str(sess_row[1] or "").lower() if sess_row and len(sess_row) > 1 else ""
+        raw_cfg = sess_row[2] if sess_row and len(sess_row) > 2 else None
+        allow_auto_lock = True
+        try:
+            import json
+            cfg = json.loads(raw_cfg) if isinstance(raw_cfg, str) else (raw_cfg if isinstance(raw_cfg, dict) else {})
+        except Exception:
+            cfg = {}
+        if cfg.get("autoLock") is False:
+            allow_auto_lock = False
+        elif room_type in ("lab", "classroom") and cfg.get("autoLock") is not True:
+            allow_auto_lock = False
+        elif cfg.get("maxTabSwitches") is not None:
+            try:
+                if int(cfg.get("maxTabSwitches")) >= 999:
+                    allow_auto_lock = False
+            except (TypeError, ValueError):
+                pass
 
         now_vn = get_current_vn_time()
         cursor.execute("""
@@ -150,8 +173,8 @@ def create_violation(
         """, (session_id,))
         risk_row = cursor.fetchone()
         risk_score = int(risk_row[0]) if risk_row and risk_row[0] is not None else 0
-        if risk_score >= LOCK_RISK_THRESHOLD:
-            # Khóa phiên thi ở mức CSDL khi điểm rủi ro đạt ngưỡng >= 10
+        if allow_auto_lock and risk_score >= LOCK_RISK_THRESHOLD:
+            # Chỉ tự động khóa phiên thi khi cấu hình phòng cho phép autoLock và đạt ngưỡng rủi ro cao
             cursor.execute(
                 "UPDATE ExamSessions SET status = 'locked' WHERE session_id = ? AND status NOT IN ('completed', 'da_nop', 'submitted')",
                 (session_id,)

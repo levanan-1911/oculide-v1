@@ -465,13 +465,13 @@ export default function InstructorCreateRoomView() {
   const [requireCamera, setRequireCamera] = useState(queryType === 'exam');
   const [aiFaceDetection, setAiFaceDetection] = useState(queryType === 'exam');
   const [aiPhoneDetection, setAiPhoneDetection] = useState(queryType === 'exam');
-  const lockdownFullscreen = true; // Ép chia sẻ màn hình & toàn màn hình luôn bắt buộc trong IDE
+  const [lockdownFullscreen, setLockdownFullscreen] = useState(queryType === 'exam');
   const [blockTabSwitch, setBlockTabSwitch] = useState(queryType === 'exam');
   const [autoPublishResults, setAutoPublishResults] = useState(queryType !== 'exam');
   const [webAccessPolicy, setWebAccessPolicy] = useState<'strict' | 'whitelist' | 'open'>(
     queryType === 'exam' ? 'strict' : 'open'
   );
-  const [maxTabSwitches, setMaxTabSwitches] = useState<number>(queryType === 'exam' ? 0 : 999);
+  const [maxTabSwitches, setMaxTabSwitches] = useState<number>(queryType === 'exam' ? 5 : 999);
 
   // Cập nhật cấu hình ràng buộc mặc định khi đổi loại phòng (Lab vs Midterm)
   const handleApplyPreset = (type: 'lab' | 'midterm') => {
@@ -488,6 +488,7 @@ export default function InstructorCreateRoomView() {
       setRequireCamera(false);
       setAiFaceDetection(false);
       setAiPhoneDetection(false);
+      setLockdownFullscreen(false);
       setBlockTabSwitch(false);
       setAutoPublishResults(true);
       setWebAccessPolicy('open');
@@ -497,14 +498,15 @@ export default function InstructorCreateRoomView() {
       setDurationMinutes(60);
       setEndTime(calculateEndTime(startTime, 60));
       setSelectedTemplateId('none');
-      // Ràng buộc cho Giữa kỳ: Nghiêm ngặt
+      // Ràng buộc cho Giữa kỳ: Nghiêm ngặt nhưng tránh khóa oan quá sớm
       setRequireCamera(true);
       setAiFaceDetection(true);
       setAiPhoneDetection(true);
+      setLockdownFullscreen(true);
       setBlockTabSwitch(true);
       setAutoPublishResults(false);
       setWebAccessPolicy('strict');
-      setMaxTabSwitches(2);
+      setMaxTabSwitches(5);
     }
   };
 
@@ -631,7 +633,8 @@ export default function InstructorCreateRoomView() {
           aiFaceDetection,
           aiObjectDetection: aiPhoneDetection,
           allowTabSwitch: !blockTabSwitch,
-          maxTabSwitches: blockTabSwitch ? (maxTabSwitches || 2) : 999,
+          maxTabSwitches: blockTabSwitch ? (maxTabSwitches || 5) : 999,
+          autoLock: roomType !== 'lab' && blockTabSwitch,
           requireCamera,
           autoPublishResults,
           results_published: autoPublishResults,
@@ -1297,17 +1300,27 @@ export default function InstructorCreateRoomView() {
               </span>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="flex items-start gap-2.5 rounded-md border border-slate-300 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/[0.03]">
-                  <Maximize className="mt-0.5 h-4 w-4 shrink-0 text-slate-700 dark:text-slate-300" />
+                <label className={`flex items-start gap-2.5 rounded-md border p-3 cursor-pointer transition ${
+                  lockdownFullscreen
+                    ? 'border-slate-900 bg-slate-100 dark:border-white dark:bg-white/10 shadow-2xs'
+                    : 'border-slate-300 dark:border-white/10 bg-white dark:bg-neutral-900 hover:bg-slate-50 dark:hover:bg-white/[0.04]'
+                }`}>
+                  <input
+                    type="checkbox"
+                    checked={lockdownFullscreen}
+                    onChange={(e) => setLockdownFullscreen(e.target.checked)}
+                    className="mt-0.5 rounded text-slate-900 focus:ring-slate-900 cursor-pointer"
+                  />
                   <div>
                     <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                      Chia sẻ &amp; Khóa Toàn Màn Hình (Bắt buộc)
+                      <Maximize className="h-3.5 w-3.5 text-slate-700 dark:text-slate-300" />
+                      Khóa Toàn Màn Hình (Fullscreen)
                     </span>
                     <p className="text-[10.5px] text-slate-500 mt-0.5 leading-normal">
-                      Mặc định luôn bật khi sinh viên làm bài trong IDE và tự động tắt khi nộp bài.
+                      Mặc định bật cho bài thi giữa kỳ/cuối kỳ và tắt ở buổi thực hành Lab tự do.
                     </p>
                   </div>
-                </div>
+                </label>
 
                 <label className={`flex items-start gap-2.5 rounded-md border p-3 cursor-pointer transition ${
                   blockTabSwitch

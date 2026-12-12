@@ -1,9 +1,10 @@
 export type ClassStatus = 'Chưa mở' | 'Hoạt động' | 'Đã kết thúc';
-export type StudentStatus = 'Đang học' | 'Tạm dừng';
+export type StudentStatus = 'Đang học' | 'Tạm dừng' | 'Học ghép' | 'Học lại' | 'Học vượt';
 export type LabStatus = 'Đang mở' | 'Đã đóng' | 'Đã kết thúc';
 export type ExamStatus = 'Sắp diễn ra' | 'Đang diễn ra' | 'Đã kết thúc';
 
 export interface StudentRow {
+  userId?: number;
   id: string;
   name: string;
   email: string;

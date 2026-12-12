@@ -360,7 +360,7 @@ const DEFAULT_SETTINGS: SystemSettings = {
 
   // 3. Bảo mật & Vận hành
   maxLoginAttempts: 5,
-  jwtTokenExpiryMinutes: 60,
+  jwtTokenExpiryMinutes: 45,
   maintenanceMode: false,
   maintenanceMessage: 'Hệ thống Oculide đang được bảo trì định kỳ bởi Trung tâm CNTT. Vui lòng quay lại sau ít phút.',
   maintenanceDurationMinutes: 30,
@@ -382,7 +382,7 @@ const INITIAL_BACKUPS: BackupItem[] = [];
 function cleanMojibake(text?: string | null): string {
   if (!text) return '';
   return text
-    .replace(/Giáº£ng ViÃªn HÆ°á»›ng Dáº«n/g, 'TS. Nguyễn Văn Nam')
+    .replace(/Giáº£ng ViÃªn HÆ°á»›ng Dáº«n/g, 'Giảng viên hướng dẫn')
     .replace(/Quáº£n Trá»‹ ViÃªn/g, 'Quản trị viên')
     .replace(/â€“/g, '–')
     .replace(/â€”/g, '—')
@@ -610,7 +610,7 @@ export default function AdminSystemView() {
           auditLogRetentionDays: data.audit_log_retention_days ?? 90,
           allowedEmailDomain: data.allowed_email_domain ?? '',
           maxLoginAttempts: data.max_login_attempts ?? 5,
-          jwtTokenExpiryMinutes: data.jwt_token_expiry_minutes ?? 60,
+          jwtTokenExpiryMinutes: data.jwt_token_expiry_minutes ?? 45,
           maintenanceMode: Boolean(data.maintenance_mode),
           maintenanceMessage: data.maintenance_message ?? '',
           maintenanceDurationMinutes: data.maintenance_duration_minutes ?? 30,
@@ -2260,15 +2260,18 @@ export default function AdminSystemView() {
                     <input
                       type="number"
                       min={15}
-                      max={180}
-                      step={15}
+                      max={1440}
+                      step={1}
                       value={settings.jwtTokenExpiryMinutes}
-                      onChange={(e) =>
-                        setSettings({
-                          ...settings,
-                          jwtTokenExpiryMinutes: parseInt(e.target.value, 10),
-                        })
-                      }
+                      onChange={(e) => {
+                        const raw = parseInt(e.target.value, 10);
+                        if (!Number.isNaN(raw)) {
+                          setSettings({
+                            ...settings,
+                            jwtTokenExpiryMinutes: Math.max(15, Math.min(1440, raw)),
+                          });
+                        }
+                      }}
                       className="w-full rounded-md border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 px-3 py-2 text-xs text-slate-800 dark:text-white outline-none focus:border-slate-900 dark:border-white"
                     />
                     <span className="text-xs text-slate-500 whitespace-nowrap">phút</span>

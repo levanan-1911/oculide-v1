@@ -10,7 +10,7 @@ interface AuthGuardProps {
 }
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 phút tự động đăng xuất khi không thao tác
-const TOKEN_COOKIE_MAX_AGE = 1800; // Cookie 30 phút
+const REFRESH_AHEAD_SECONDS = 5 * 60; // Chủ động làm mới Access Token trước khi hết hạn 5 phút
 
 function parseJwtPayload(token: string): any | null {
   try {
@@ -27,10 +27,16 @@ function parseJwtPayload(token: string): any | null {
   }
 }
 
-function isTokenExpired(token: string): boolean {
+function isTokenExpired(token: string, bufferSeconds = 0): boolean {
   const payload = parseJwtPayload(token);
   if (!payload || !payload.exp) return false;
-  return Date.now() >= payload.exp * 1000;
+  return Date.now() >= payload.exp * 1000 - bufferSeconds * 1000;
+}
+
+function isProctoredLiveRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const p = window.location.pathname || '';
+  return p.startsWith('/student/exam-room') || p.startsWith('/instructor/monitoring');
 }
 
 function clearSessionAndRedirect(reason?: string) {
@@ -77,15 +83,17 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
       .some((c) => c.trim().startsWith('oculide_token='));
     const token = localStorage.getItem('oculide_token');
     const rawUser = localStorage.getItem('oculide_user');
+    const hasRefreshToken = Boolean(localStorage.getItem('oculide_refresh_token'));
+    const tokenNeedsRefresh = !hasSessionCookie || !token || isTokenExpired(token);
 
-    if (!hasSessionCookie || !token || !rawUser || isTokenExpired(token)) {
+    if (!rawUser || (tokenNeedsRefresh && !hasRefreshToken)) {
       clearSessionAndRedirect();
       return;
     }
 
-    // Kiểm tra thời gian treo máy không hoạt động (idle timeout 30 phút)
+    // Kiểm tra thời gian treo máy không hoạt động (idle timeout 30 phút, trừ phòng thi/giám sát trực tiếp)
     const lastActivity = Number(localStorage.getItem('oculide_last_activity') || Date.now());
-    if (Date.now() - lastActivity > IDLE_TIMEOUT_MS) {
+    if (!isProctoredLiveRoute() && Date.now() - lastActivity > IDLE_TIMEOUT_MS) {
       clearSessionAndRedirect('idle_timeout');
       return;
     }
@@ -106,26 +114,51 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
       try {
         const localUser = JSON.parse(rawUser);
         let effectiveRole = (localUser.role || '').toLowerCase();
+        let activeToken = token || '';
 
         const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
-        // Mở khóa giao diện ngay nếu localStorage đã có role hợp lệ (tránh spinner chặn mỗi lần chuyển trang),
+        // Mở khóa giao diện ngay nếu token còn hạn và localStorage đã có role hợp lệ (tránh spinner chặn mỗi lần chuyển trang),
         // sau đó vẫn đối chiếu /auth/me chạy nền để thu hồi/chuyển hướng nếu phiên hoặc quyền thay đổi.
-        if (effectiveRole && allowedRoles.includes(effectiveRole as any)) {
-          document.cookie = `oculide_token=${token}; path=/; SameSite=Lax${secureAttr}`;
+        if (!tokenNeedsRefresh && activeToken && effectiveRole && allowedRoles.includes(effectiveRole as any)) {
+          document.cookie = `oculide_token=${activeToken}; path=/; SameSite=Lax${secureAttr}`;
           document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax${secureAttr}`;
           localStorage.setItem('oculide_last_activity', Date.now().toString());
           setIsAuthorized(true);
         }
 
         try {
-          const meRes = await fetch('/api/v1/auth/me', {
-            headers: { Authorization: `Bearer ${token}` },
+          activeToken = localStorage.getItem('oculide_token') || activeToken;
+          if (!hasSessionCookie || !activeToken || isTokenExpired(activeToken)) {
+            const refreshed = await refreshAccessToken();
+            if (cancelled) return;
+            if (!refreshed) {
+              clearSessionAndRedirect('token_expired');
+              return;
+            }
+            activeToken = refreshed;
+          }
+
+          let meRes = await fetch('/api/v1/auth/me', {
+            headers: { Authorization: `Bearer ${activeToken}` },
             cache: 'no-store',
           });
           if (cancelled) return;
 
+          if (meRes.status === 401 && localStorage.getItem('oculide_refresh_token')) {
+            const refreshed = await refreshAccessToken();
+            if (cancelled) return;
+            if (refreshed) {
+              activeToken = refreshed;
+              meRes = await fetch('/api/v1/auth/me', {
+                headers: { Authorization: `Bearer ${refreshed}` },
+                cache: 'no-store',
+              });
+              if (cancelled) return;
+            }
+          }
+
           if (meRes.status === 401) {
-            clearSessionAndRedirect();
+            clearSessionAndRedirect('token_expired');
             return;
           }
 
@@ -154,8 +187,8 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
           return;
         }
 
-        // Đảm bảo session cookie luôn đồng bộ với localStorage (tự xóa khi đóng trình duyệt)
-        document.cookie = `oculide_token=${token}; path=/; SameSite=Lax${syncSecureAttr}`;
+        // Đảm bảo session cookie luôn đồng bộ với Access Token mới nhất trong localStorage
+        document.cookie = `oculide_token=${activeToken}; path=/; SameSite=Lax${syncSecureAttr}`;
         document.cookie = `oculide_role=${effectiveRole}; path=/; SameSite=Lax${syncSecureAttr}`;
 
         // Cập nhật timestamp hoạt động ban đầu
@@ -208,7 +241,7 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
     // Định kỳ 20 giây gửi heartbeat duy trì phiên, kiểm tra treo máy, token hết hạn và bảo trì
     const checkInterval = setInterval(async () => {
       const lastActivity = Number(localStorage.getItem('oculide_last_activity') || Date.now());
-      if (Date.now() - lastActivity > IDLE_TIMEOUT_MS) {
+      if (!isProctoredLiveRoute() && Date.now() - lastActivity > IDLE_TIMEOUT_MS) {
         clearSessionAndRedirect('idle_timeout');
         return;
       }
@@ -219,9 +252,9 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
         return;
       }
 
-      if (isTokenExpired(token)) {
+      if (isTokenExpired(token, REFRESH_AHEAD_SECONDS)) {
         const refreshed = await refreshAccessToken();
-        if (!refreshed) {
+        if (!refreshed && isTokenExpired(token)) {
           clearSessionAndRedirect('token_expired');
           return;
         }
@@ -238,6 +271,16 @@ export default function AuthGuard({ children, allowedRoles }: AuthGuardProps) {
             const hbBody = await hbRes.json().catch(() => ({}));
             if (hbBody?.detail?.code === 'SESSION_REVOKED') {
               clearSessionAndRedirect('session_revoked');
+              return;
+            }
+            if (localStorage.getItem('oculide_refresh_token')) {
+              const refreshed = await refreshAccessToken();
+              if (!refreshed && isTokenExpired(activeToken)) {
+                clearSessionAndRedirect('token_expired');
+                return;
+              }
+            } else if (isTokenExpired(activeToken)) {
+              clearSessionAndRedirect('token_expired');
               return;
             }
           }

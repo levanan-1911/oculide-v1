@@ -225,8 +225,9 @@ def test_ut_ai_dhash_risk_weights_redis_outage_and_independent_cooldowns(monkeyp
     assert ai_proctoring_tasks._dhash_hamming_distance("zzzz", "0000") == 64
     assert ai_proctoring_tasks._dhash_hamming_distance("0f0f", "0f0f") == 0
 
-    assert SEVERITY_RISK_WEIGHTS["critical"] + SEVERITY_RISK_WEIGHTS["high"] == LOCK_RISK_THRESHOLD
-    assert SEVERITY_RISK_WEIGHTS["medium"] * 5 == LOCK_RISK_THRESHOLD
+    assert LOCK_RISK_THRESHOLD >= 20
+    assert SEVERITY_RISK_WEIGHTS["critical"] * 2 + SEVERITY_RISK_WEIGHTS["high"] * 2 == LOCK_RISK_THRESHOLD
+    assert SEVERITY_RISK_WEIGHTS["medium"] * 10 == LOCK_RISK_THRESHOLD
     assert SEVERITY_RISK_WEIGHTS["high"] * 2 + SEVERITY_RISK_WEIGHTS["low"] < LOCK_RISK_THRESHOLD
 
     # Redis outage fallback uses _LOCAL_SESSION_STATE

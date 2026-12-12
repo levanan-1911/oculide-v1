@@ -203,7 +203,9 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
               time_exceeded: 'Vượt quá thời gian làm bài',
               inactive_30s: 'Không hoạt động quá 30 giây',
             };
-            const mapped: ViolationAlert[] = roomViolations.map((v: any) => ({
+            const mapped: ViolationAlert[] = roomViolations
+              .filter((v: any) => String(v.severity || '').toLowerCase() !== 'low')
+              .map((v: any) => ({
               id: String(v.violation_id),
               studentId: String(v.student_code || v.student_id),
               studentName: v.student_name || `Sinh viên #${v.student_id}`,

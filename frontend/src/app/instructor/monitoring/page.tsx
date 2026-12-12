@@ -46,7 +46,7 @@ import StudentDetailModal, { StudentDetailInfo } from '@/components/instructor/m
 import InstructorRoomChat from '@/components/instructor/monitoring/InstructorRoomChat';
 import RoomAttendanceModal from '@/components/instructor/monitoring/RoomAttendanceModal';
 import LiveRoomConfigModal, { LiveProctoringConfigState } from '@/components/instructor/monitoring/LiveRoomConfigModal';
-import { fetchWithAuth, getAuthToken } from '@/services/apiClient';
+import { ensureValidAccessToken, fetchWithAuth } from '@/services/apiClient';
 import { buildRoomWebSocketUrl } from '@/utils/websocket';
 import { useLiveKitRoom } from '@/hooks/useLiveKitRoom';
 import LiveKitVideoFeed from '@/components/livekit/LiveKitVideoFeed';
@@ -200,7 +200,7 @@ function InstructorMonitoringContent() {
           isAbsent: a.status === 'absent',
           violationsCount: 0,
           entryTime: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : 'Chưa vào phòng',
-          fps: (a.status === 'waiting' || a.status === 'late' || a.status === 'locked') ? 30 : 0,
+          fps: 0,
           deviceInfo: 'Thiết bị thí sinh',
           trustScore: 100,
           activeApp: 'Oculide Exam IDE',
@@ -512,20 +512,36 @@ function InstructorMonitoringContent() {
           }
         }
 
-        // 3. Tổng hợp vi phạm thực tế và ghép vào timeline từng sinh viên
+        // 3. Tổng hợp vi phạm thực tế (bỏ qua mức low & rejected khỏi bộ đếm cảnh báo) và ghép timeline
         const countsByStudent = new Map<number, number>();
         const latestLabelByStudent = new Map<number, string>();
         if (Array.isArray(vioRows)) {
-          const mapped: ViolationAlert[] = vioRows.map((v) => {
+          const mapped: ViolationAlert[] = [];
+          for (const v of vioRows) {
             const label = violationNameMap[v.violation_type] || v.violation_type;
+            const isLowSeverity = String(v.severity || '').toLowerCase() === 'low';
+            const ts = v.detected_at ? Date.parse(v.detected_at) || 0 : 0;
+            const timeStr = v.detected_at ? new Date(v.detected_at).toLocaleTimeString('vi-VN') : '--:--';
+
+            if (isLowSeverity) {
+              if (v.snapshot_url) {
+                pushTimelineEvt(
+                  v.student_id,
+                  ts,
+                  timeStr,
+                  `[Bằng chứng] ${v.description || label}`,
+                  'info'
+                );
+              }
+              continue;
+            }
+
             if (v.review_status !== 'rejected') {
               countsByStudent.set(v.student_id, (countsByStudent.get(v.student_id) || 0) + 1);
               if (!latestLabelByStudent.has(v.student_id)) {
                 latestLabelByStudent.set(v.student_id, label);
               }
             }
-            const ts = v.detected_at ? Date.parse(v.detected_at) || 0 : 0;
-            const timeStr = v.detected_at ? new Date(v.detected_at).toLocaleTimeString('vi-VN') : '--:--';
             const reviewTag =
               v.review_status === 'confirmed'
                 ? ' [Đã lập BB]'
@@ -539,7 +555,7 @@ function InstructorMonitoringContent() {
               `${label}${reviewTag}: ${v.description || label}`,
               v.severity === 'critical' || v.severity === 'high' ? 'critical' : 'warning'
             );
-            return {
+            mapped.push({
               id: String(v.violation_id),
               studentId: v.student_code || String(v.student_id),
               studentName: v.student_name || `Sinh viên #${v.student_id}`,
@@ -551,8 +567,8 @@ function InstructorMonitoringContent() {
               description: v.description || label,
               status: v.review_status === 'confirmed' ? 'recorded' : v.review_status === 'rejected' ? 'dismissed' : 'pending',
               snapshotUrl: v.snapshot_url || null,
-            };
-          });
+            });
+          }
           setRealViolations(mapped);
         }
 
@@ -595,11 +611,13 @@ function InstructorMonitoringContent() {
                   ? 'submitted'
                   : cnt > 0
                   ? 'warning'
-                  : s.status;
+                  : 'normal';
                 const nextStatusText = hasOpenUnlock
                   ? 'Yêu cầu mở khóa'
-                  : s.status === 'normal' && latestLbl
+                  : cnt > 0 && latestLbl
                   ? `Cảnh báo: ${latestLbl}`
+                  : cnt === 0 && s.statusText?.startsWith('Cảnh báo:')
+                  ? (s.isAbsent ? 'Vắng mặt' : 'Đang làm bài')
                   : s.statusText;
 
                 return {
@@ -629,12 +647,14 @@ function InstructorMonitoringContent() {
 
       try {
         const me = await fetchWithAuth<{ user_id: number }>('/api/v1/auth/me');
-        const token = getAuthToken();
-        if (cancelled || !me?.user_id || !token || typeof window === 'undefined') return;
+        const initialToken = await ensureValidAccessToken(60_000);
+        if (cancelled || !me?.user_id || !initialToken || typeof window === 'undefined') return;
 
-        const connectInstructorWs = () => {
+        const connectInstructorWs = async () => {
           if (cancelled) return;
-          const wsUrl = buildRoomWebSocketUrl(realRoomId, `proctor_${me.user_id}`, token);
+          const freshToken = (await ensureValidAccessToken(60_000)) || initialToken;
+          if (cancelled || !freshToken) return;
+          const wsUrl = buildRoomWebSocketUrl(realRoomId, `proctor_${me.user_id}`, freshToken);
           ws = new WebSocket(wsUrl);
           wsRef.current = ws;
           // Không đăng ký wsSenderRef để tránh gửi trùng 2 lần (handleSendNotice đã gửi trực tiếp qua wsRef.current)
@@ -651,7 +671,9 @@ function InstructorMonitoringContent() {
           ws.onclose = () => {
             if (pingTimer) clearInterval(pingTimer);
             if (!cancelled) {
-              reconnectTimer = window.setTimeout(connectInstructorWs, 3000);
+              reconnectTimer = window.setTimeout(() => {
+                void connectInstructorWs();
+              }, 3000);
             }
           };
           ws.onmessage = (event) => {
@@ -684,6 +706,10 @@ function InstructorMonitoringContent() {
                 );
               } else if (msg.type === 'violation_alert') {
                 const v = msg.violation || msg;
+                const rawSeverity = String(v.severity || msg.severity || 'medium').toLowerCase();
+                if (rawSeverity === 'low') {
+                  return;
+                }
                 const vType = v.violation_type || msg.violation_type || 'ai_alert';
                 const vStudentId = Number(v.student_id ?? msg.student_id);
                 const vLabel = violationNameMap[vType] || vType;
@@ -697,7 +723,7 @@ function InstructorMonitoringContent() {
                   classCode: activeRoomSession?.classId || '',
                   roomCode: chatRoomCode,
                   type: vLabel,
-                  severity: ((v.severity || msg.severity) === 'critical' ? 'critical' : (v.severity || msg.severity) === 'high' ? 'high' : 'medium'),
+                  severity: (rawSeverity === 'critical' ? 'critical' : rawSeverity === 'high' ? 'high' : 'medium'),
                   timestamp: timeStr,
                   description: descStr,
                   status: 'pending',
@@ -1811,23 +1837,6 @@ function InstructorMonitoringContent() {
                       </div>
                     )}
 
-                    {/* Giả lập khung nhận diện khuôn mặt */}
-                    {session.isAiActive && camTrack && !isSubmitted && (
-                      <div
-                        className={`absolute inset-4 rounded-md border pointer-events-none ${
-                          hasAlert ? 'border-slate-300 bg-slate-900/10' : 'border-slate-500/40'
-                        }`}
-                      >
-                        <span
-                          className={`absolute -top-2.5 left-2 rounded px-1.5 py-0.5 text-[8px] font-mono font-bold text-white uppercase ${
-                            hasAlert ? 'bg-slate-800' : 'bg-slate-700'
-                          }`}
-                        >
-                          {hasAlert ? 'AI Alert' : 'Face Track'}
-                        </span>
-                      </div>
-                    )}
-
                     {/* Tag FPS / LiveKit góc trên trái */}
                     <div className="absolute top-2 left-2 flex items-center gap-1.5 rounded bg-black/80 px-2 py-0.5 text-[9px] text-white font-mono z-10">
                       <span
@@ -1850,7 +1859,9 @@ function InstructorMonitoringContent() {
                           ? 'LIVE • Màn hình'
                           : camTrack
                           ? 'LIVE • Camera'
-                          : `${student.fps} FPS`}
+                          : student.fps > 0
+                          ? `${student.fps} FPS`
+                          : 'Chờ luồng Video'}
                       </span>
                     </div>
 
@@ -1877,25 +1888,26 @@ function InstructorMonitoringContent() {
 
                   {/* Trạng thái & Tác vụ nhanh */}
                   <div className="mt-2.5 space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-stone-400 dark:text-stone-500 text-[10px]">Tiến độ / Trạng thái:</span>
-                      <div className="flex items-center gap-1.5 truncate max-w-[190px]">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                      <span className="shrink-0 whitespace-nowrap text-stone-400 dark:text-stone-500 text-[10px]">Tiến độ / Trạng thái:</span>
+                      <div className="flex items-center gap-1.5 min-w-0 max-w-full">
                         {(student.isLate || student.statusText.includes('muộn')) && (
-                          <span className="inline-flex items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/50">
+                          <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/50">
                             Muộn
                           </span>
                         )}
                         {isStudentCamExempt && (
-                          <span className="inline-flex items-center gap-1 rounded bg-sky-100 dark:bg-sky-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-800 dark:text-sky-300 border border-sky-300 dark:border-sky-700/50">
+                          <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded bg-sky-100 dark:bg-sky-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-800 dark:text-sky-300 border border-sky-300 dark:border-sky-700/50">
                             Miễn cam
                           </span>
                         )}
                         <span
-                          className={`text-[10px] font-semibold truncate font-mono ${
+                          className={`min-w-0 truncate text-[10px] font-semibold font-mono ${
                             student.statusText.includes('muộn')
                               ? 'text-amber-700 dark:text-amber-400 font-bold'
                               : 'text-slate-700 dark:text-slate-300'
                           }`}
+                          title={student.statusText}
                         >
                           {student.statusText}
                         </span>
@@ -1903,22 +1915,22 @@ function InstructorMonitoringContent() {
                     </div>
 
                     {/* Nút hành động */}
-                    <div className="flex items-center justify-between gap-1 pt-2 border-t border-slate-300 dark:border-white/10">
+                    <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-300 dark:border-white/10">
                       <button
                         type="button"
                         onClick={() => setFocusedStudent(student)}
-                        className="inline-flex items-center gap-1 rounded-md bg-stone-100 dark:bg-stone-800 px-2 py-1 text-[11px] font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-200 dark:hover:bg-stone-700 transition cursor-pointer"
+                        className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md bg-stone-100 dark:bg-stone-800 px-2 py-1 text-[11px] font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-200 dark:hover:bg-stone-700 transition cursor-pointer"
                         title="Phóng to màn hình và webcam"
                       >
-                        <Maximize2 className="h-3 w-3" />
-                        Phóng to
+                        <Maximize2 className="h-3 w-3 shrink-0" />
+                        <span>Phóng to</span>
                       </button>
 
                       {realRoomId && student.userId && (
                         <button
                           type="button"
                           onClick={() => handleUnlockStudent(student)}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                          className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
                             student.isLocked
                               ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-700 shadow-xs'
                               : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-white/5 dark:text-slate-200'
@@ -1929,8 +1941,8 @@ function InstructorMonitoringContent() {
                               : 'Mở khóa bài thi từ xa cho sinh viên'
                           }
                         >
-                          <Unlock className="h-3 w-3" />
-                          {student.isLocked ? 'Đã bị khóa' : 'Mở khóa'}
+                          <Unlock className="h-3 w-3 shrink-0" />
+                          <span>{student.isLocked ? 'Đã bị khóa' : 'Mở khóa'}</span>
                         </button>
                       )}
 
@@ -1944,7 +1956,7 @@ function InstructorMonitoringContent() {
                               student.name
                             )
                           }
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                          className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition cursor-pointer ${
                             isStudentCamExempt
                               ? 'border-sky-400 bg-sky-50 text-sky-800 hover:bg-sky-100 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-200'
                               : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-white/5 dark:text-slate-200'
@@ -1955,19 +1967,19 @@ function InstructorMonitoringContent() {
                               : 'Sinh viên bị hư camera? Bấm để cho phép tắt cam riêng cho SV này'
                           }
                         >
-                          {isStudentCamExempt ? <Camera className="h-3 w-3" /> : <CameraOff className="h-3 w-3" />}
-                          {isStudentCamExempt ? 'Bật cam' : 'Miễn cam'}
+                          {isStudentCamExempt ? <Camera className="h-3 w-3 shrink-0" /> : <CameraOff className="h-3 w-3 shrink-0" />}
+                          <span>{isStudentCamExempt ? 'Bật cam' : 'Miễn cam'}</span>
                         </button>
                       )}
 
                       <button
                         type="button"
                         onClick={() => handleOpenIndividualNotice(student.id, student.name)}
-                        className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-white/10 border border-slate-300 dark:border-white/10 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 transition cursor-pointer"
+                        className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md bg-slate-100 dark:bg-white/10 border border-slate-300 dark:border-white/10 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 transition cursor-pointer"
                         title="Nhắn tin riêng cho SV này"
                       >
-                        <MessageSquare className="h-3 w-3" />
-                        Nhắn riêng
+                        <MessageSquare className="h-3 w-3 shrink-0" />
+                        <span>Nhắn riêng</span>
                       </button>
 
                       {hasAlert ? (
@@ -1991,13 +2003,13 @@ function InstructorMonitoringContent() {
                             }
                             reviewViolation(student.id, 'record');
                           }}
-                          className="rounded-md border border-slate-300 bg-slate-100 px-2 py-1 text-[10px] font-bold text-slate-800 dark:border-white/10 dark:bg-white/10 dark:text-slate-200 hover:bg-slate-200 transition cursor-pointer"
+                          className="inline-flex shrink-0 whitespace-nowrap items-center rounded-md border border-slate-300 bg-slate-100 px-2 py-1 text-[10px] font-bold text-slate-800 dark:border-white/10 dark:bg-white/10 dark:text-slate-200 hover:bg-slate-200 transition cursor-pointer"
                         >
                           Biên bản
                         </button>
                       ) : (
-                        <span className="inline-flex items-center gap-1 text-[10px] font-medium text-stone-500 dark:text-stone-400">
-                          <ShieldCheck className="h-3 w-3 text-slate-500 dark:text-slate-400" />
+                        <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 text-[10px] font-medium text-stone-500 dark:text-stone-400">
+                          <ShieldCheck className="h-3 w-3 shrink-0 text-slate-500 dark:text-slate-400" />
                           Hợp lệ
                         </span>
                       )}
@@ -2433,18 +2445,31 @@ function InstructorMonitoringContent() {
         const liveFpsStudent = liveFocusedStudent
           ? (() => {
               const { camTrack, screenTrack } = resolveStudentTracks(liveFocusedStudent);
+              const detectedFps = Math.round(
+                Number(
+                  camTrack?.mediaStreamTrack?.getSettings?.().frameRate ||
+                    screenTrack?.mediaStreamTrack?.getSettings?.().frameRate ||
+                    0
+                )
+              );
               return {
                 ...liveFocusedStudent,
-                fps: camTrack || screenTrack ? 30 : 0,
+                fps: Number.isFinite(detectedFps) && detectedFps > 0 ? detectedFps : 0,
               };
             })()
           : null;
         const procCfg = (activeRoomSession?.proctoringConfig as any) || {};
         const envLabel =
-          procCfg.lockdownFullscreen === false && procCfg.allowTabSwitch === true
-            ? 'Thực hành tự do (Cho phép chuyển tab)'
+          session.type === 'LAB'
+            ? procCfg.lockdownFullscreen === true && procCfg.allowTabSwitch === false
+              ? 'Khóa toàn màn hình (Chặn chuyển tab)'
+              : procCfg.allowTabSwitch === false
+              ? 'Thực hành giám sát (Chặn chuyển tab)'
+              : 'Thực hành tự do (Cho phép chuyển tab)'
             : procCfg.allowTabSwitch === true
             ? 'Toàn màn hình (Cho phép tra cứu)'
+            : procCfg.lockdownFullscreen === false
+            ? 'Kiểm tra mở (Không khóa toàn màn hình)'
             : 'Khóa toàn màn hình (Chặn chuyển tab)';
 
         return (
@@ -2461,6 +2486,28 @@ function InstructorMonitoringContent() {
             )}
             videoTrack={resolveStudentTracks(liveFpsStudent).camTrack}
             screenTrack={resolveStudentTracks(liveFpsStudent).screenTrack}
+            onCaptureSnapshot={async (stu, snapshotBase64) => {
+              if (!realRoomId || !stu.userId) return false;
+              try {
+                await fetchWithAuth('/api/v1/violations/ai-event', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    room_id: realRoomId,
+                    student_id: stu.userId,
+                    violation_type: 'suspicious_object',
+                    severity: 'low',
+                    description: 'Giảng viên chụp ảnh bằng chứng trực tiếp khi giám sát.',
+                    snapshot_url: snapshotBase64,
+                  }),
+                });
+                setUnlockNotice(`Đã chụp và lưu ảnh bằng chứng cho ${stu.name}.`);
+                setTimeout(() => setUnlockNotice(null), 3500);
+                await syncTriggerRef.current?.();
+                return true;
+              } catch {
+                return false;
+              }
+            }}
             onSendNotice={(studentId, studentName) => {
               handleOpenIndividualNotice(studentId, studentName);
             }}

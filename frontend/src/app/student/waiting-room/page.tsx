@@ -24,9 +24,10 @@ import {
   UserCheck,
   Volume2,
 } from "lucide-react";
-import { fetchWithAuth } from "@/services/apiClient";
+import { fetchWithAuth, getAuthToken } from "@/services/apiClient";
 import { useLiveKitRoom } from "@/hooks/useLiveKitRoom";
 import LiveKitVideoFeed from "@/components/livekit/LiveKitVideoFeed";
+import { buildRoomWebSocketUrl } from "@/utils/websocket";
 
 interface PendingExamSession {
   roomId?: number;
@@ -106,6 +107,11 @@ export default function StudentWaitingRoomPage() {
     enabled: Boolean(session?.roomId),
     initialCameraEnabled: isCameraExplicitlyRequired,
   });
+
+  const currentUserIdRef = useRef<number | null>(null);
+  currentUserIdRef.current = currentUserId;
+  const toggleCameraRef = useRef(toggleCamera);
+  toggleCameraRef.current = toggleCamera;
 
   const handleToggleWaitingCam = async () => {
     if (!isCameraOffAllowed) return;
@@ -435,7 +441,70 @@ export default function StudentWaitingRoomPage() {
     };
   }, [session?.roomCode, session?.roomId, isLateEntry]);
 
-  // Polling cấu hình miễn Camera khi đang ở phòng chờ chưa xác thực khuôn mặt
+  // Kết nối WebSocket tức thời ở phòng chờ để nhận duyệt/hủy miễn Camera ngay lập tức
+  useEffect(() => {
+    const rId = session?.roomId;
+    const token = getAuthToken();
+    if (!rId || !token || typeof window === "undefined") return;
+
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(buildRoomWebSocketUrl(rId, token, "student"));
+      ws.onmessage = (event) => {
+        if (cancelled) return;
+        try {
+          const msg = JSON.parse(event.data);
+          const uid = currentUserIdRef.current;
+
+          const applyLiveCfg = (liveCfg: any) => {
+            if (!liveCfg || typeof liveCfg !== "object") return;
+            setSession((prev) => (prev ? { ...prev, proctoringConfig: liveCfg } : prev));
+            try {
+              const curSaved = sessionStorage.getItem("oculide_student_pending_exam");
+              if (curSaved) {
+                const curParsed = JSON.parse(curSaved);
+                sessionStorage.setItem(
+                  "oculide_student_pending_exam",
+                  JSON.stringify({ ...curParsed, proctoringConfig: liveCfg })
+                );
+              }
+            } catch {}
+          };
+
+          if (msg.type === "student_config_update") {
+            if (msg.student_id && uid && Number(msg.student_id) !== Number(uid)) return;
+            if (msg.proctoringConfig) applyLiveCfg(msg.proctoringConfig);
+            if (msg.cameraExempt === true) {
+              setCamExemptReqStatus("idle");
+              setCamExemptFeedback("Giảng viên đã duyệt miễn Camera cho bạn!");
+              toggleCameraRef.current(false).catch(() => {});
+            } else if (msg.cameraExempt === false) {
+              setCamExemptReqStatus("idle");
+              setCamExemptFeedback("Giảng viên đã bật lại yêu cầu Camera cho bạn.");
+              toggleCameraRef.current(true).catch(() => {});
+            }
+          } else if (msg.type === "room_config_update" && msg.proctoringConfig) {
+            applyLiveCfg(msg.proctoringConfig);
+            if (uid && msg.proctoringConfig?.studentOverrides?.[String(uid)]?.cameraExempt === true) {
+              setCamExemptReqStatus("idle");
+              setCamExemptFeedback("Giảng viên đã duyệt miễn Camera cho bạn!");
+              toggleCameraRef.current(false).catch(() => {});
+            }
+          }
+        } catch {}
+      };
+    } catch {}
+
+    return () => {
+      cancelled = true;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
+    };
+  }, [session?.roomId]);
+
+  // Polling dự phòng cấu hình miễn Camera khi đang ở phòng chờ chưa xác thực khuôn mặt
   useEffect(() => {
     const rId = session?.roomId;
     if (!rId || !isCameraExplicitlyRequired || isCameraExemptForMe || faceVerified) return;
@@ -999,7 +1068,7 @@ export default function StudentWaitingRoomPage() {
                   </button>
                 </div>
 
-                {!isCameraExemptForMe && (!localVideoTrack || livekitError || !faceVerified) && session?.roomId && (
+                {isCameraExplicitlyRequired && !isCameraExemptForMe && (!localVideoTrack || livekitError || !faceVerified) && session?.roomId && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 dark:border-amber-500/30 dark:bg-amber-500/10">
                     <span className="text-[11px] text-amber-900 dark:text-amber-200">
                       Không có hoặc hư camera?

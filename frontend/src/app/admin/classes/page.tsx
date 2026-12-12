@@ -54,7 +54,7 @@ import {
 } from './types';
 import { exportStyledExcel } from '@/utils/excelExporter';
 
-const SEMESTERS = ['HK1 2026–2027', 'HK2 2026–2027', 'HKT 2026-27', 'HKT 2025-26'];
+const SEMESTERS: string[] = [];
 
 function cleanMojibake(text?: string | null): string {
   if (!text) return '';
@@ -281,7 +281,7 @@ function ClassManagerContent() {
               name: apiCls.class_name,
               courseCode: apiCls.course_code || undefined,
               sectionCode: apiCls.section_code || undefined,
-              semester: apiCls.semester || 'HK1 2026–2027',
+              semester: apiCls.semester || 'Chưa xác định',
               status: apiCls.status === 'da_dong' ? 'Đã kết thúc' : 'Hoạt động',
               lecturer: apiCls.instructor_name || 'Chưa phân công',
               instructor_id: apiCls.instructor_id ?? null,

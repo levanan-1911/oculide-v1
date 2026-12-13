@@ -19,3 +19,7 @@ class SessionResponse(BaseModel):
     user_agent: Optional[str] = None
     browser_fingerprint: Optional[str] = None
     status: str
+    face_verified: Optional[bool] = False
+    baseline_face_url: Optional[str] = None
+    tab_warned: Optional[bool] = False
+    last_unlocked_at: Optional[datetime] = None

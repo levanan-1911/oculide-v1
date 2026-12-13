@@ -12,7 +12,8 @@ from core.permissions import (
 )
 from database.session_db import (
     create_session, get_session_by_id, get_sessions_by_room,
-    get_sessions_by_student, update_session_status, end_session
+    get_sessions_by_student, update_session_status, end_session,
+    get_session_face_baseline, mark_session_tab_warned, record_session_unlock,
 )
 from database.room_db import get_room_by_id
 from api.auth import extract_client_ip
@@ -20,6 +21,26 @@ from api.auth import extract_client_ip
 router = APIRouter()
 
 from datetime import datetime
+
+def _enrich_session_biometric_state(session_obj: Dict[str, Any], room_id: int, student_id: int) -> Dict[str, Any]:
+    """Gắn mẫu khuôn mặt đang chờ vào phiên và bổ sung cờ face_verified / tab_warned."""
+    out = dict(session_obj)
+    sid = out.get("session_id")
+    if not sid:
+        return out
+    try:
+        from services.face_baseline_service import attach_pending_baseline_to_session
+        baseline = attach_pending_baseline_to_session(int(student_id), int(room_id), int(sid))
+        meta = baseline or get_session_face_baseline(int(sid))
+        if meta:
+            out["face_verified"] = bool(meta.get("face_verified_at") or meta.get("embedding"))
+            out["baseline_face_url"] = meta.get("baseline_face_url")
+            out["tab_warned"] = bool(meta.get("tab_warned", False))
+            out["last_unlocked_at"] = meta.get("last_unlocked_at")
+    except Exception:
+        pass
+    return out
+
 
 @router.post("", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
 async def start_session(
@@ -39,7 +60,7 @@ async def start_session(
     for s in existing_sessions:
         s_status = str(s.get("status") or "").lower()
         if s_status in ("active", "dang_lam", "late", "pending_late", "rejected_late", "locked", "bi_khoa", "disqualified", "kicked"):
-            return s
+            return _enrich_session_biometric_state(s, session_data.room_id, current_user["user_id"])
 
     # Kiểm tra sinh viên đã ghi danh vào lớp/phòng (và đã vào phòng qua /join nếu có passcode)
     if current_user.get("role") == "student":
@@ -76,6 +97,7 @@ async def start_session(
         browser_fingerprint=session_data.browser_fingerprint,
         status=initial_status
     )
+    created = _enrich_session_biometric_state(created, session_data.room_id, current_user["user_id"])
 
     if is_late_room:
         try:
@@ -173,6 +195,21 @@ async def change_session_status(
     update_session_status(session_id, status_update.status)
     return {"message": f"Đã cập nhật trạng thái phiên thành '{status_update.status}'"}
 
+@router.post("/{session_id}/tab-warned")
+async def mark_tab_warned_endpoint(
+    session_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Lưu trạng thái đã nhắc nhở thoát tab lần đầu để F5 không đặt lại lượt nhắc."""
+    sess = get_session_by_id(session_id)
+    if not sess:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phiên thi")
+    if current_user.get("role") == "student" and sess["student_id"] != current_user["user_id"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền cập nhật phiên thi này")
+    mark_session_tab_warned(session_id)
+    return {"success": True, "session_id": session_id, "tab_warned": True}
+
+
 @router.post("/{session_id}/end")
 async def finish_session(
     session_id: int,
@@ -204,6 +241,19 @@ async def unlock_student_exam(
         for s in student_sessions:
             if str(s.get("status") or "").lower() in ("locked", "bi_khoa"):
                 update_session_status(s["session_id"], "active")
+                try:
+                    record_session_unlock(int(s["session_id"]))
+                except Exception:
+                    pass
+                try:
+                    from services.face_baseline_service import _get_sync_redis
+                    rc = _get_sync_redis()
+                    if rc is not None:
+                        rc.set(f"face_unlock_grace:{int(s['session_id'])}", "1", ex=8)
+                        rc.delete(f"proctor:state:{int(s['session_id'])}")
+                        rc.close()
+                except Exception:
+                    pass
                 unlocked_session_ids.append(int(s["session_id"]))
     except Exception:
         pass

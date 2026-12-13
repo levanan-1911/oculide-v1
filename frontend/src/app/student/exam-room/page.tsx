@@ -14,6 +14,7 @@ import { buildRoomWebSocketUrl } from "@/utils/websocket";
 import {
   captureScreenSnapshotFromSources,
   captureVideoSnapshot,
+  countFullscreenExitViolations,
   getViolationStorageKeys,
   resolveAutoLockPolicy,
   summarizeCountedViolations,
@@ -169,6 +170,7 @@ export default function ExamWorkspacePage() {
   const [examData, setExamData] = useState<ExamData>(initialEmptyExam);
   const [isLoadingExam, setIsLoadingExam] = useState<boolean>(true);
   const [examErrorMessage, setExamErrorMessage] = useState<string | null>(null);
+  const [examErrorCode, setExamErrorCode] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [customRunOutput, setCustomRunOutput] = useState<{
@@ -301,6 +303,7 @@ export default function ExamWorkspacePage() {
     async function loadExamContent() {
       setIsLoadingExam(true);
       setExamErrorMessage(null);
+      setExamErrorCode(null);
       try {
         const data = await fetchWithAuth<any>(`/api/v1/rooms/${activeRoomId}/exam-content`);
         if (cancelled || !data) return;
@@ -405,6 +408,14 @@ export default function ExamWorkspacePage() {
         }
         if (errCode === 'SESSION_LOCKED') {
           setIsLocked(true);
+          return;
+        }
+        if (errCode === 'FACE_VERIFICATION_REQUIRED') {
+          setExamErrorCode('FACE_VERIFICATION_REQUIRED');
+          setExamErrorMessage(
+            err?.detail?.message ||
+              "Phòng thi yêu cầu hoàn tất xác thực khuôn mặt AI trước khi vào làm bài (trừ trường hợp đã được Giảng viên miễn camera)."
+          );
           return;
         }
         const errMsg = String(err?.message || err?.detail || "");
@@ -737,12 +748,12 @@ export default function ExamWorkspacePage() {
   const [pasteCount, setPasteCount] = useState<number>(0);
   const [tabSwitchCount, setTabSwitchCount] = useState<number>(0);
   const [aiViolationCount, setAiViolationCount] = useState<number>(0);
+  const [fullscreenExitCount, setFullscreenExitCount] = useState<number>(0);
   const [unlockViolationBaseline, setUnlockViolationBaseline] = useState<number>(0);
   const activeSessionIdRef = useRef<number | null>(null);
   const totalLockViolationsRef = useRef<number>(0);
   const lastTabSwitchTsRef = useRef<number>(0);
-  const lastTabViolationTsRef = useRef<number>(0);
-  const tabLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isOutsideExamTabRef = useRef<boolean>(false);
   const tabWarnedRef = useRef<boolean>(false);
   const lastPasteTsRef = useRef<number>(0);
   const lastPasteViolationTsRef = useRef<number>(0);
@@ -758,25 +769,23 @@ export default function ExamWorkspacePage() {
   localScreenTrackRef.current = localScreenTrack;
   const localScreenStreamRef = useRef(localScreenStream);
   localScreenStreamRef.current = localScreenStream;
-  const [warningToast, setWarningToast] = useState<string | null>(null);
-  const [instructorNotices, setInstructorNotices] = useState<Array<{
+
+  // Hệ thống Notification Dock hợp nhất (Reminder / Violation / Announcement / Info — tuyệt đối không chồng lấn)
+  const [examNotifications, setExamNotifications] = useState<Array<{
     id: string;
+    kind: "reminder" | "violation" | "announcement" | "info";
     title: string;
     message: string;
-    noticeType: "info" | "warning" | "time" | "urgent" | "report";
+    sender?: string;
     timestamp: string;
+    pinned?: boolean;
   }>>([]);
+  const lastNotificationDedupeRef = useRef<Record<string, number>>({});
   const [showFullscreenWarningModal, setShowFullscreenWarningModal] = useState(false);
-  const [incomingAnnouncement, setIncomingAnnouncement] = useState<{
-    id: number;
-    message: string;
-    noticeType: string;
-    sender: string;
-    time: string;
-  } | null>(null);
 
   // Trạng thái Khóa / Treo Máy do vi phạm (Chỉ Giảng viên mới được mở khóa từ xa)
   const [isLocked, setIsLocked] = useState<boolean>(false);
+  const [lockReason, setLockReason] = useState<string | null>(null);
   const [helpRequested, setHelpRequested] = useState(false);
   const isExamActive = examState === "doing" && !isLocked && lateApprovalState === "none";
   const needsScreenShareOverlay =
@@ -790,8 +799,55 @@ export default function ExamWorkspacePage() {
   const examProblemCountRef = useRef<number>(0);
   examProblemCountRef.current = examData.problems.length;
 
+  const notifyStudent = useCallback((opts: {
+    kind: "reminder" | "violation" | "announcement" | "info";
+    title: string;
+    message: string;
+    sender?: string;
+    timestamp?: string;
+    dedupeKey?: string;
+    pinned?: boolean;
+  }) => {
+    const nowTs = Date.now();
+    const dKey = opts.dedupeKey || `${opts.kind}:${opts.title}:${opts.message}`;
+    const lastTs = lastNotificationDedupeRef.current[dKey] || 0;
+    if (nowTs - lastTs < 1000) return;
+    lastNotificationDedupeRef.current[dKey] = nowTs;
+
+    const id = `${nowTs}-${Math.random().toString(36).slice(2, 7)}`;
+    const timeLabel = opts.timestamp || new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+    const item = {
+      id,
+      kind: opts.kind,
+      title: opts.title,
+      message: opts.message,
+      sender: opts.sender,
+      timestamp: timeLabel,
+      pinned: Boolean(opts.pinned),
+    };
+
+    setExamNotifications((prev) => {
+      const pinnedItems = prev.filter((x) => x.pinned);
+      const transientItems = prev.filter((x) => !x.pinned);
+      if (item.pinned) {
+        return [item, ...pinnedItems, ...transientItems].slice(0, 3);
+      }
+      const nextTransient = [item, ...transientItems];
+      const maxTransient = Math.max(1, 3 - pinnedItems.length);
+      return [...pinnedItems, ...nextTransient.slice(0, maxTransient)];
+    });
+
+    if (!item.pinned) {
+      const ttl = opts.kind === "violation" ? 7000 : opts.kind === "reminder" ? 5000 : 4000;
+      window.setTimeout(() => {
+        setExamNotifications((prev) => prev.filter((x) => x.id !== id));
+      }, ttl);
+    }
+  }, []);
+
   const applyRemoteUnlock = useCallback(() => {
     setIsLocked(false);
+    setLockReason(null);
     setHelpRequested(false);
     const nextBaseline = totalLockViolationsRef.current;
     setUnlockViolationBaseline(nextBaseline);
@@ -806,8 +862,13 @@ export default function ExamWorkspacePage() {
     if (examProblemCountRef.current === 0) {
       setExamContentReloadKey((k) => k + 1);
     }
-    showToast("ĐÃ MỞ KHÓA: Giảng viên đã phê duyệt mở khóa từ xa!");
-  }, [activeSessionId]);
+    notifyStudent({
+      kind: "info",
+      title: "Đã mở khóa bài thi",
+      message: "Giảng viên đã phê duyệt mở khóa bài thi từ xa. Bạn có thể tiếp tục làm bài.",
+      dedupeKey: "remote_unlock",
+    });
+  }, [activeSessionId, notifyStudent]);
 
   const applyRemoteUnlockRef = useRef(applyRemoteUnlock);
   applyRemoteUnlockRef.current = applyRemoteUnlock;
@@ -937,7 +998,7 @@ export default function ExamWorkspacePage() {
     isAutoLockEnabled,
     maxViolationsAllowed,
   } = resolveAutoLockPolicy(examRoomType, proctoringConfig);
-  const totalLockViolations = pasteCount + (isTabSwitchBlocked ? tabSwitchCount : 0);
+  const totalLockViolations = pasteCount + (isTabSwitchBlocked ? tabSwitchCount : 0) + aiViolationCount + fullscreenExitCount;
   totalLockViolationsRef.current = totalLockViolations;
   const effectiveViolations = Math.max(0, totalLockViolations - unlockViolationBaseline);
 
@@ -949,6 +1010,7 @@ export default function ExamWorkspacePage() {
 
     if (effectiveViolations >= maxViolationsAllowed && !isLocked && examState === "doing") {
       setIsLocked(true);
+      setLockReason((prev) => prev || `Vượt quá ${maxViolationsAllowed} lần vi phạm quy chế trong ca thi.`);
       setHelpRequested(false);
       const sessId = activeSessionIdRef.current || activeSessionId;
       if (sessId && typeof window !== "undefined") {
@@ -963,9 +1025,14 @@ export default function ExamWorkspacePage() {
           body: JSON.stringify({ status: "locked" }),
         }).catch(() => {});
       }
-      showToast(`BÀI THI BỊ KHÓA: Bạn đã ghi nhận ${effectiveViolations}/${maxViolationsAllowed} lần vi phạm quy chế! Đang chờ Giảng viên phê duyệt mở khóa.`);
+      notifyStudent({
+        kind: "violation",
+        title: "Bài thi đã bị tạm khóa",
+        message: `Đã ghi nhận ${effectiveViolations}/${maxViolationsAllowed} lần vi phạm quy chế. Vui lòng chờ Giảng viên phê duyệt mở khóa.`,
+        dedupeKey: "session_auto_locked",
+      });
     }
-  }, [isAutoLockEnabled, effectiveViolations, maxViolationsAllowed, isLocked, examState, activeSessionId]);
+  }, [isAutoLockEnabled, effectiveViolations, maxViolationsAllowed, isLocked, examState, activeSessionId, notifyStudent]);
 
   // Polling dự phòng kiểm tra mở khóa khi sinh viên đang bị khóa (tránh rớt WebSocket)
   useEffect(() => {
@@ -1034,10 +1101,12 @@ export default function ExamWorkspacePage() {
           setShowFullscreenWarningModal(true);
           if (!fullscreenWarnedRef.current) {
             fullscreenWarnedRef.current = true;
-            const warnMsg =
-              "Bạn vừa thoát chế độ toàn màn hình. Đây là nhắc nhở lần đầu — vui lòng bật lại toàn màn hình, lần tiếp theo sẽ bị ghi nhận vi phạm.";
-            pushInstructorNotice("Nhắc nhở toàn màn hình", warnMsg, "warning");
-            showToast(`NHẮC NHỞ: ${warnMsg}`);
+            notifyStudent({
+              kind: "reminder",
+              title: "Nhắc nhở toàn màn hình",
+              message: "Bạn vừa thoát chế độ toàn màn hình. Đây là nhắc nhở lần đầu — lần tiếp theo sẽ bị ghi nhận vi phạm.",
+              dedupeKey: "fs_warn_1",
+            });
             return;
           }
 
@@ -1045,7 +1114,13 @@ export default function ExamWorkspacePage() {
           if (now - lastFullscreenViolationTsRef.current < 10000) return;
           lastFullscreenViolationTsRef.current = now;
 
-          showToast("CẢNH BÁO QUY CHẾ: Bạn vừa thoát chế độ toàn màn hình!");
+          setFullscreenExitCount((prev) => prev + 1);
+          notifyStudent({
+            kind: "violation",
+            title: "Vi phạm thoát toàn màn hình",
+            message: "Hệ thống đã ghi nhận hành vi thoát khỏi chế độ làm bài toàn màn hình.",
+            dedupeKey: "fs_vio",
+          });
           void reportViolationToBackendRef.current?.(
             "fullscreen_exit",
             "medium",
@@ -1099,6 +1174,8 @@ export default function ExamWorkspacePage() {
           is_locked?: boolean;
           started_at?: string;
           start_time?: string;
+          tab_warned?: boolean;
+          last_unlocked_at?: string | null;
         }>("/api/v1/sessions", {
           method: "POST",
           body: JSON.stringify({ room_id: activeRoomId }),
@@ -1120,8 +1197,10 @@ export default function ExamWorkspacePage() {
               wasLockedLocally = localStorage.getItem(keys.locked) === "true";
               savedBaseline = Number(localStorage.getItem(keys.baseline)) || 0;
               pasteWarnedRef.current = localStorage.getItem(keys.pasteWarned) === "true";
-              tabWarnedRef.current = localStorage.getItem(keys.tabWarned) === "true";
+              tabWarnedRef.current = Boolean(sess.tab_warned) || localStorage.getItem(keys.tabWarned) === "true";
             } catch {}
+          } else {
+            tabWarnedRef.current = Boolean(sess.tab_warned);
           }
           if (isSessionLocked) {
             setIsLocked(true);
@@ -1146,16 +1225,28 @@ export default function ExamWorkspacePage() {
               violation_type: string;
               severity?: string;
               review_status?: string;
+              detected_at?: string;
             }>>(`/api/v1/violations/session/${sess.session_id}`);
             if (Array.isArray(serverViolations)) {
               const summary = summarizeCountedViolations(serverViolations);
+              const fsCount = countFullscreenExitViolations(serverViolations);
               setTabSwitchCount(summary.tabSwitchCount);
               setPasteCount(summary.pasteCount);
               setAiViolationCount(summary.aiViolationCount);
+              setFullscreenExitCount(fsCount);
               if (summary.pasteCount > 0) pasteWarnedRef.current = true;
               if (summary.tabSwitchCount > 0) tabWarnedRef.current = true;
-              if (wasLockedLocally && !isSessionLocked) {
-                savedBaseline = Math.max(savedBaseline, summary.pasteCount + summary.tabSwitchCount);
+              const unlockMs = sess.last_unlocked_at ? Date.parse(sess.last_unlocked_at) : Number.NaN;
+              if (Number.isFinite(unlockMs)) {
+                const preUnlockRows = serverViolations.filter((v) => {
+                  const dt = v.detected_at ? Date.parse(v.detected_at) : Number.NaN;
+                  return Number.isFinite(dt) && dt <= unlockMs;
+                });
+                const preSum = summarizeCountedViolations(preUnlockRows);
+                const preFs = countFullscreenExitViolations(preUnlockRows);
+                savedBaseline = preSum.pasteCount + preSum.tabSwitchCount + preSum.aiViolationCount + preFs;
+              } else if (wasLockedLocally && !isSessionLocked) {
+                savedBaseline = Math.max(savedBaseline, summary.pasteCount + summary.tabSwitchCount + summary.aiViolationCount + fsCount);
               }
               setUnlockViolationBaseline(savedBaseline);
               if (typeof window !== "undefined") {
@@ -1263,12 +1354,14 @@ export default function ExamWorkspacePage() {
                 myIds.some((id) => id.toLowerCase() === targetStr.toLowerCase());
 
               if (isTargetMe && msg.message) {
-                setIncomingAnnouncement({
-                  id: Date.now(),
-                  message: msg.message,
-                  noticeType: msg.notice_type || "info",
+                notifyStudent({
+                  kind: msg.notice_type === "urgent" ? "violation" : "announcement",
+                  title: msg.notice_type === "urgent" ? "Cảnh báo khẩn từ Giảng viên" : "Thông báo từ Giảng viên",
+                  message: String(msg.message),
                   sender: msg.instructor_name || "Giảng viên",
-                  time: msg.timestamp || new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
+                  timestamp: msg.timestamp,
+                  pinned: msg.notice_type !== "urgent",
+                  dedupeKey: `announce:${msg.message}`,
                 });
               }
             } else if (msg.type === "chat_message") {
@@ -1287,22 +1380,24 @@ export default function ExamWorkspacePage() {
                 myIds.some((id) => id.toLowerCase() === recipientStr.toLowerCase());
 
               if (isForMe && msg.message) {
-                setIncomingAnnouncement({
-                  id: Date.now(),
-                  message: msg.message,
-                  noticeType: "info",
+                notifyStudent({
+                  kind: "announcement",
+                  title: "Tin nhắn từ Giảng viên",
+                  message: String(msg.message),
                   sender: msg.sender_name || "Giảng viên",
-                  time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
+                  pinned: true,
+                  dedupeKey: `chat:${msg.message}`,
                 });
               }
             } else if (msg.type === "instructor_hint") {
               if (msg.message) {
-                setIncomingAnnouncement({
-                  id: Date.now(),
-                  message: `[Gợi ý] ${msg.message}`,
-                  noticeType: "info",
+                notifyStudent({
+                  kind: "announcement",
+                  title: "Gợi ý từ Giảng viên",
+                  message: String(msg.message),
                   sender: "Giảng viên",
-                  time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
+                  pinned: true,
+                  dedupeKey: `hint:${msg.message}`,
                 });
               }
             } else if (msg.type === "late_entry_approved") {
@@ -1378,39 +1473,43 @@ export default function ExamWorkspacePage() {
                   });
                 }
               }
-            } else if (msg.type === "announcement") {
-              const targetType = msg.target_type || "all";
-              const isForMe =
-                targetType === "all" ||
-                targetType === "group" ||
-                String(msg.target_user_id || "") === String(me.user_id) ||
-                String(msg.target_id || "") === String(me.user_id) ||
-                ((me as any).identifier_code && String(msg.target_id || "") === String((me as any).identifier_code)) ||
-                ((me as any).username && String(msg.target_id || "") === String((me as any).username));
-              if (isForMe && msg.message) {
-                pushInstructorNotice(
-                  msg.notice_type === "urgent" ? "Cảnh báo khẩn từ Giảng viên" : "Thông báo từ Giảng viên",
-                  String(msg.message),
-                  msg.notice_type || "info",
-                  msg.timestamp
-                );
+            } else if (msg.type === "session_locked") {
+              if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
+                const reasonText =
+                  String(msg.reason || "").trim() ||
+                  "Bài thi đã bị tạm khóa tự động do phát hiện vi phạm nghiêm trọng.";
+                setIsLocked(true);
+                setLockReason(reasonText);
+                const sessId = activeSessionIdRef.current;
+                if (sessId && typeof window !== "undefined") {
+                  try {
+                    localStorage.setItem(getViolationStorageKeys(sessId).locked, "true");
+                  } catch {}
+                }
+                notifyStudent({
+                  kind: "violation",
+                  title: "Bài thi đã bị tạm khóa",
+                  message: reasonText,
+                  dedupeKey: `ws_locked:${msg.violation_type || "lock"}`,
+                });
               }
             } else if (msg.type === "proctor_reminder") {
               if ((!msg.student_id || String(msg.student_id) === String(me.user_id)) && msg.message) {
-                pushInstructorNotice(
-                  "Nhắc nhở tập trung",
-                  String(msg.message),
-                  "warning"
-                );
-                showToast(`NHẮC NHỞ: ${String(msg.message)}`);
+                notifyStudent({
+                  kind: "reminder",
+                  title: "Nhắc nhở từ AI Giám sát",
+                  message: String(msg.message),
+                  dedupeKey: `proctor_rem:${msg.message}`,
+                });
               }
             } else if (msg.type === "violation_report_created") {
               if (String(msg.student_id || "") === String(me.user_id) && msg.review_status === "confirmed") {
-                pushInstructorNotice(
-                  "Biên bản vi phạm đã được lập",
-                  msg.description || `Giảng viên đã xác nhận lập biên bản vi phạm (${msg.violation_type || "quy chế thi"}).`,
-                  "report"
-                );
+                notifyStudent({
+                  kind: "violation",
+                  title: "Biên bản vi phạm đã được lập",
+                  message: msg.description || `Giảng viên đã xác nhận lập biên bản vi phạm (${msg.violation_type || "quy chế thi"}).`,
+                  dedupeKey: `report:${msg.violation_id || msg.violation_type}`,
+                });
               }
             } else if (msg.type === "violation_alert") {
               if (!msg.student_id || String(msg.student_id) === String(me.user_id)) {
@@ -1444,11 +1543,27 @@ export default function ExamWorkspacePage() {
                   camera_blocked: "Camera bị che hoặc tắt",
                   no_face_detected: "Không phát hiện khuôn mặt",
                   multiple_faces: "Phát hiện nhiều khuôn mặt",
+                  face_mismatch: "Khuôn mặt không khớp với người đã xác thực",
                   suspicious_object: "Phát hiện vật thể khả nghi",
                 };
                 const vTitle = vNameMap[vType] || vType || "Vi phạm quy chế";
                 const vDesc = msg.description || msg.violation?.description || vTitle;
-                showToast(`CẢNH BÁO VI PHẠM (${vTitle}): ${vDesc}`);
+                if (msg.session_locked || vType === "face_mismatch") {
+                  setIsLocked(true);
+                  setLockReason(vDesc);
+                  const sessId = activeSessionIdRef.current;
+                  if (sessId && typeof window !== "undefined") {
+                    try {
+                      localStorage.setItem(getViolationStorageKeys(sessId).locked, "true");
+                    } catch {}
+                  }
+                }
+                notifyStudent({
+                  kind: "violation",
+                  title: vTitle,
+                  message: vDesc,
+                  dedupeKey: `ai_vio:${vType}`,
+                });
               }
             }
           } catch {
@@ -1541,8 +1656,12 @@ export default function ExamWorkspacePage() {
       const warnMsg = lineCount
         ? `Chỉ được phép dán tối đa ${MAX_ALLOWED_PASTE_LINES} dòng/lần (bạn vừa dán ${lineCount} dòng). Đây là nhắc nhở lần đầu; lần tiếp theo sẽ bị ghi nhận vi phạm.`
         : "Hệ thống hạn chế dán nội dung từ ngoài vào phòng làm bài. Đây là nhắc nhở lần đầu; lần tiếp theo sẽ bị ghi nhận vi phạm.";
-      pushInstructorNotice("Nhắc nhở quy chế dán code", warnMsg, "warning");
-      showToast(`NHẮC NHỞ: ${warnMsg}`);
+      notifyStudent({
+        kind: "reminder",
+        title: "Nhắc nhở quy chế dán code",
+        message: warnMsg,
+        dedupeKey: "paste_warn_1",
+      });
       return;
     }
 
@@ -1596,17 +1715,16 @@ export default function ExamWorkspacePage() {
     return () => document.removeEventListener("paste", handleGlobalPaste, true);
   }, [isExamActive, recordPasteAttempt]);
 
-  // Giám sát chuyển tab & rời cửa sổ với thời gian ân hạn 4s và nhắc nhở lần đầu trước khi ghi vi phạm
+  // Giám sát chuyển tab & rời cửa sổ: Lần 1 nhắc nhở tức thì, từ lần 2 trở đi báo vi phạm ngay lập tức
   useEffect(() => {
     const isTabSwitchAllowed =
       proctoringConfig?.allowTabSwitch === true ||
       (examRoomType === "lab" && proctoringConfig?.allowTabSwitch !== false);
     const shouldPenalize = shouldBlockTabSwitch && !isTabSwitchAllowed;
 
-    const cancelPendingTabLeave = () => {
-      if (tabLeaveTimerRef.current) {
-        clearTimeout(tabLeaveTimerRef.current);
-        tabLeaveTimerRef.current = null;
+    const markReturnedToExamTab = () => {
+      if (!document.hidden) {
+        isOutsideExamTabRef.current = false;
       }
     };
 
@@ -1617,72 +1735,73 @@ export default function ExamWorkspacePage() {
       // Phòng thực hành hoặc phòng cho phép chuyển tab: không nhắc nhở và không ghi nhận vi phạm
       if (!shouldPenalize) return;
 
+      // Chống bắn trùng cho cùng 1 lượt rời tab (vd visibilitychange + window.blur bắn cùng lúc)
       const now = Date.now();
-      if (now - lastTabSwitchTsRef.current < 800) return;
+      if (isOutsideExamTabRef.current || now - lastTabSwitchTsRef.current < 400) return;
+      isOutsideExamTabRef.current = true;
       lastTabSwitchTsRef.current = now;
 
-      if (tabLeaveTimerRef.current) return;
+      const sessId = activeSessionIdRef.current || activeSessionId;
 
-      tabLeaveTimerRef.current = setTimeout(() => {
-        tabLeaveTimerRef.current = null;
-        if (!isExamActive) return;
-
-        const firedAt = Date.now();
-        const sessId = activeSessionIdRef.current || activeSessionId;
-
-        if (!tabWarnedRef.current) {
-          tabWarnedRef.current = true;
-          if (sessId && typeof window !== "undefined") {
-            try {
-              localStorage.setItem(getViolationStorageKeys(sessId).tabWarned, "true");
-            } catch {}
-          }
-          const warnMsg =
-            "Bạn vừa rời khỏi cửa sổ làm bài hơn 4 giây. Vui lòng quay lại màn hình thi — lần tiếp theo sẽ bị ghi nhận vi phạm.";
-          pushInstructorNotice("Nhắc nhở rời màn hình thi", warnMsg, "warning");
-          showToast(`NHẮC NHỞ: ${warnMsg}`);
-          return;
+      if (!tabWarnedRef.current) {
+        tabWarnedRef.current = true;
+        if (sessId && typeof window !== "undefined") {
+          try {
+            localStorage.setItem(getViolationStorageKeys(sessId).tabWarned, "true");
+          } catch {}
         }
-
-        if (firedAt - lastTabViolationTsRef.current < 10000) return;
-        lastTabViolationTsRef.current = firedAt;
-
-        setTabSwitchCount((prev) => {
-          const next = prev + 1;
-          if (sessId && typeof window !== "undefined") {
-            try {
-              localStorage.setItem(getViolationStorageKeys(sessId).tab, String(next));
-            } catch {}
-          }
-          return next;
+        if (sessId) {
+          fetchWithAuth(`/api/v1/sessions/${sessId}/tab-warned`, { method: "POST" }).catch(() => {});
+        }
+        notifyStudent({
+          kind: "reminder",
+          title: "Nhắc nhở rời màn hình thi (Lần 1)",
+          message:
+            "Bạn vừa rời khỏi cửa sổ làm bài. Đây là nhắc nhở lần đầu — từ lần thoát tab thứ 2 trở đi hệ thống sẽ lập tức ghi nhận vi phạm!",
+          dedupeKey: "tab_warn_1",
         });
+        return;
+      }
 
-        showToast("CẢNH BÁO QUY CHẾ: Rời khỏi cửa sổ bài thi quá thời gian cho phép!");
-        void reportViolationToBackend("tab_switch", "medium", reason);
-      }, 4000);
+      setTabSwitchCount((prev) => {
+        const next = prev + 1;
+        if (sessId && typeof window !== "undefined") {
+          try {
+            localStorage.setItem(getViolationStorageKeys(sessId).tab, String(next));
+          } catch {}
+        }
+        return next;
+      });
+
+      notifyStudent({
+        kind: "violation",
+        title: "Vi phạm chuyển tab / rời màn hình",
+        message: "Hệ thống đã lập tức ghi nhận vi phạm rời cửa sổ làm bài (từ lần thứ 2 trở đi).",
+        dedupeKey: `tab_vio_${now}`,
+      });
+      void reportViolationToBackend("tab_switch", "high", reason);
     };
 
     function handleVisibilityChange() {
       if (document.hidden) {
-        recordTabOrWindowLeave("Sinh viên chuyển tab hoặc ẩn cửa sổ làm bài hơn 4 giây.");
+        recordTabOrWindowLeave("Sinh viên chuyển tab hoặc ẩn cửa sổ làm bài trong ca thi.");
       } else {
-        cancelPendingTabLeave();
+        markReturnedToExamTab();
       }
     }
 
     function handleWindowBlur() {
-      recordTabOrWindowLeave("Sinh viên chuyển tiêu điểm rời khỏi cửa sổ làm bài hơn 4 giây.");
+      recordTabOrWindowLeave("Sinh viên chuyển tiêu điểm rời khỏi cửa sổ làm bài trong ca thi.");
     }
 
     function handleWindowFocus() {
-      cancelPendingTabLeave();
+      markReturnedToExamTab();
     }
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("focus", handleWindowFocus);
     return () => {
-      cancelPendingTabLeave();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("focus", handleWindowFocus);
@@ -1697,6 +1816,7 @@ export default function ExamWorkspacePage() {
     isScreenShareRequired,
     isScreenSharing,
     reportViolationToBackend,
+    notifyStudent,
   ]);
 
   // Giám sát khi sinh viên DỪNG chia sẻ màn hình giữa chừng khi đang làm bài
@@ -1907,8 +2027,14 @@ export default function ExamWorkspacePage() {
   }
 
   function showToast(msg: string) {
-    setWarningToast(msg);
-    setTimeout(() => setWarningToast(null), 4000);
+    const upper = msg.toUpperCase();
+    const isViolation = upper.includes("KHÓA") || upper.includes("VI PHẠM") || upper.includes("CẢNH BÁO");
+    const isReminder = upper.includes("NHẮC NHỞ");
+    notifyStudent({
+      kind: isViolation ? "violation" : isReminder ? "reminder" : "info",
+      title: isViolation ? "Cảnh báo quy chế" : isReminder ? "Nhắc nhở" : "Thông báo",
+      message: msg.replace(/^(NHẮC NHỞ|CẢNH BÁO VI PHẠM|CẢNH BÁO QUY CHẾ):\s*/i, ""),
+    });
   }
 
   function pushInstructorNotice(
@@ -1917,12 +2043,13 @@ export default function ExamWorkspacePage() {
     noticeType: "info" | "warning" | "time" | "urgent" | "report" = "info",
     timestamp?: string
   ) {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const timeLabel = timestamp || new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
-    setInstructorNotices((prev) => [{ id, title, message, noticeType, timestamp: timeLabel }, ...prev].slice(0, 4));
-    setTimeout(() => {
-      setInstructorNotices((prev) => prev.filter((item) => item.id !== id));
-    }, 10000);
+    notifyStudent({
+      kind: noticeType === "urgent" || noticeType === "report" ? "violation" : noticeType === "warning" || noticeType === "time" ? "reminder" : "announcement",
+      title,
+      message,
+      timestamp,
+      pinned: noticeType === "info",
+    });
   }
 
   const formatTime = (seconds: number) => {
@@ -2253,57 +2380,68 @@ export default function ExamWorkspacePage() {
   return (
     <div className={`${examState === "doing" ? "h-screen overflow-hidden" : "min-h-screen overflow-x-hidden"} bg-slate-50 text-slate-800 dark:bg-neutral-950 dark:text-slate-300 font-sans flex flex-col select-none relative transition-colors duration-200`}>
       
-      {/* Toast Cảnh báo Nổi ở góc dưới phải màn hình */}
-      {warningToast && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-3 rounded-md border border-rose-500/50 bg-rose-900 text-white px-4 py-3 text-xs font-semibold shadow-lg backdrop-blur-md">
-          <ShieldAlert size={18} className="shrink-0 text-rose-300" />
-          <span>{warningToast}</span>
-        </div>
-      )}
-
-      {/* Thông báo từ Giảng viên / Biên bản vi phạm ở góc dưới phải màn hình */}
-      {instructorNotices.length > 0 && (
-        <div className="fixed bottom-6 right-6 z-50 flex flex-col gap-2.5 max-w-sm w-full pointer-events-none">
-          {instructorNotices.map((notice) => {
-            const isUrgentOrReport = notice.noticeType === "urgent" || notice.noticeType === "report";
+      {/* Unified Notification Dock (Top-Center bên dưới Header — không chồng lấn & không che Editor/PIP Camera/Console) */}
+      {examNotifications.length > 0 && (
+        <div
+          aria-live="polite"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[440px] max-w-[calc(100vw-2rem)] flex flex-col gap-2 pointer-events-none"
+        >
+          {examNotifications.map((item) => {
+            const isViolation = item.kind === "violation";
+            const isReminder = item.kind === "reminder";
+            const isAnnouncement = item.kind === "announcement";
+            const cardCls = isViolation
+              ? "border-rose-500 bg-rose-950/95 text-white"
+              : isReminder
+              ? "border-amber-400 bg-amber-950/95 text-amber-50"
+              : isAnnouncement
+              ? "border-indigo-400 bg-slate-900/95 text-white"
+              : "border-emerald-500/70 bg-slate-900/95 text-emerald-50";
             return (
               <div
-                key={notice.id}
-                className={`pointer-events-auto rounded-lg border px-4 py-3 shadow-2xl backdrop-blur-md transition-all animate-in slide-in-from-right-4 duration-200 ${
-                  isUrgentOrReport
-                    ? "border-rose-500 bg-rose-950/95 text-white"
-                    : notice.noticeType === "warning" || notice.noticeType === "time"
-                    ? "border-amber-400 bg-amber-950/95 text-amber-50"
-                    : "border-slate-700 bg-slate-900/95 text-white"
-                }`}
+                key={item.id}
+                className={`pointer-events-auto rounded-lg border px-4 py-3 shadow-2xl backdrop-blur-md transition-all animate-in fade-in slide-in-from-top-2 duration-200 ${cardCls}`}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <ShieldAlert
-                      size={16}
-                      className={
-                        isUrgentOrReport
-                          ? "text-rose-400 shrink-0"
-                          : notice.noticeType === "warning" || notice.noticeType === "time"
-                          ? "text-amber-300 shrink-0"
-                          : "text-sky-300 shrink-0"
-                      }
-                    />
-                    <span className="text-xs font-bold">{notice.title}</span>
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isAnnouncement ? (
+                      <BellRing size={16} className="shrink-0 text-indigo-300 animate-pulse" />
+                    ) : (
+                      <ShieldAlert
+                        size={16}
+                        className={`shrink-0 ${
+                          isViolation ? "text-rose-400" : isReminder ? "text-amber-300" : "text-emerald-400"
+                        }`}
+                      />
+                    )}
+                    <span className="text-xs font-bold truncate">
+                      {item.sender ? `${item.sender} • ${item.title}` : item.title}
+                    </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono text-[10px] opacity-70">{notice.timestamp}</span>
+                    <span className="font-mono text-[10px] opacity-70">{item.timestamp}</span>
                     <button
                       type="button"
-                      onClick={() => setInstructorNotices((prev) => prev.filter((item) => item.id !== notice.id))}
-                      className="text-xs opacity-70 hover:opacity-100 cursor-pointer"
+                      onClick={() => setExamNotifications((prev) => prev.filter((x) => x.id !== item.id))}
+                      className="rounded px-1 text-xs opacity-75 hover:opacity-100 hover:bg-white/10 cursor-pointer"
                       aria-label="Đóng thông báo"
                     >
                       ✕
                     </button>
                   </div>
                 </div>
-                <p className="mt-1.5 text-xs leading-relaxed opacity-95">{notice.message}</p>
+                <p className="mt-1 text-xs leading-relaxed opacity-95 break-words">{item.message}</p>
+                {item.pinned && (
+                  <div className="mt-2 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setExamNotifications((prev) => prev.filter((x) => x.id !== item.id))}
+                      className="rounded bg-indigo-500 hover:bg-indigo-400 px-3 py-1 text-[11px] font-bold text-white transition cursor-pointer"
+                    >
+                      Đã hiểu
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}
@@ -2336,44 +2474,6 @@ export default function ExamWorkspacePage() {
               <Maximize2 size={15} />
               Quay lại chế độ toàn màn hình ngay
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* Thông Báo từ Giảng viên Nổi ở Góc Màn Hình (Bottom-Right) */}
-      {incomingAnnouncement && (
-        <div className="fixed bottom-6 right-6 z-50 flex max-w-md w-full animate-in slide-in-from-bottom-5 duration-300">
-          <div className="flex w-full items-start gap-3.5 rounded-lg border-2 border-amber-500 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur-md">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-amber-400">
-              <BellRing className="h-5 w-5 animate-pulse" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-xs font-bold uppercase tracking-wider text-amber-400">
-                  {incomingAnnouncement.sender} • {incomingAnnouncement.time}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setIncomingAnnouncement(null)}
-                  className="rounded p-1 text-slate-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
-                  title="Đóng thông báo"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <p className="mt-1 text-sm font-medium text-slate-100 leading-relaxed break-words">
-                {incomingAnnouncement.message}
-              </p>
-              <div className="mt-2.5 flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setIncomingAnnouncement(null)}
-                  className="rounded bg-amber-500 hover:bg-amber-600 px-3.5 py-1 text-xs font-bold text-slate-950 transition cursor-pointer shadow-sm"
-                >
-                  Đã hiểu
-                </button>
-              </div>
-            </div>
           </div>
         </div>
       )}
@@ -2521,15 +2621,27 @@ export default function ExamWorkspacePage() {
                   {examErrorMessage || "Phòng thi hiện chưa có câu hỏi nào"}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Vui lòng liên hệ Giám thị hoặc Giảng viên phụ trách để cập nhật bộ đề thi cho phòng này.
+                  {examErrorCode === "FACE_VERIFICATION_REQUIRED"
+                    ? "Vui lòng quay về Phòng chờ để hoàn tất xác thực khuôn mặt AI (hoặc gửi yêu cầu miễn Camera nếu bị hư webcam)."
+                    : "Vui lòng liên hệ Giám thị hoặc Giảng viên phụ trách để cập nhật bộ đề thi cho phòng này."}
                 </p>
-                <Link
-                  href="/student/exams"
-                  className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 dark:bg-white dark:text-slate-900 cursor-pointer"
-                >
-                  <ArrowLeft size={14} />
-                  <span>Quay về danh sách phòng thi</span>
-                </Link>
+                {examErrorCode === "FACE_VERIFICATION_REQUIRED" && activeRoomId ? (
+                  <Link
+                    href={`/student/waiting-room?roomId=${activeRoomId}`}
+                    className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 dark:bg-white dark:text-slate-900 cursor-pointer"
+                  >
+                    <ArrowLeft size={14} />
+                    <span>Quay lại Phòng chờ để xác thực AI</span>
+                  </Link>
+                ) : (
+                  <Link
+                    href="/student/exams"
+                    className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 dark:bg-white dark:text-slate-900 cursor-pointer"
+                  >
+                    <ArrowLeft size={14} />
+                    <span>Quay về danh sách phòng thi</span>
+                  </Link>
+                )}
               </div>
             )}
           </div>
@@ -3367,8 +3479,9 @@ export default function ExamWorkspacePage() {
                   (Tổng vi phạm quy chế tích lũy: {totalLockViolations})
                 </p>
               )}
-              <p className="text-xs text-slate-500 dark:text-[#a59fa3] leading-relaxed">
-                Hệ thống đã tạm dừng làm bài do vượt quá số lần cảnh báo quy chế. Vui lòng liên hệ Giảng viên phụ trách để thẩm định và mở khóa.
+              <p className="text-xs text-slate-600 dark:text-[#a59fa3] leading-relaxed">
+                {lockReason ||
+                  "Hệ thống đã tạm dừng làm bài do vượt quá số lần cảnh báo quy chế. Vui lòng liên hệ Giảng viên phụ trách để thẩm định và mở khóa."}
               </p>
             </div>
 
@@ -3384,7 +3497,11 @@ export default function ExamWorkspacePage() {
                 <span className="font-bold font-mono text-amber-600 dark:text-amber-400">{pasteCount} lần</span>
               </div>
               <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
-                <span>• Cảnh báo AI Vision:</span>
+                <span>• Thoát toàn màn hình:</span>
+                <span className="font-bold font-mono text-amber-600 dark:text-amber-400">{fullscreenExitCount} lần</span>
+              </div>
+              <div className="flex justify-between text-[#5a565e] dark:text-[#b0a7aa]">
+                <span>• Cảnh báo AI Vision / Khuôn mặt:</span>
                 <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{aiViolationCount} lần</span>
               </div>
             </div>

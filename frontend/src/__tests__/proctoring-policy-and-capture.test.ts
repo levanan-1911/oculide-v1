@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   captureScreenSnapshotFromSources,
+  countFullscreenExitViolations,
   getViolationStorageKeys,
   resolveAutoLockPolicy,
   summarizeCountedViolations,
@@ -38,7 +39,12 @@ describe("Proctoring Violation Policy & Screen Snapshot Capture", () => {
     });
     expect(examDefaultPolicy.isTabSwitchBlocked).toBe(true);
     expect(examDefaultPolicy.isAutoLockEnabled).toBe(true);
-    expect(examDefaultPolicy.maxViolationsAllowed).toBe(5);
+    expect(examDefaultPolicy.maxViolationsAllowed).toBe(3);
+
+    const examCustomPolicy = resolveAutoLockPolicy("exam", {
+      maxViolationsAllowed: 5,
+    });
+    expect(examCustomPolicy.maxViolationsAllowed).toBe(5);
 
     const examUnlimitedPolicy = resolveAutoLockPolicy("exam", {
       autoLock: true,
@@ -70,6 +76,14 @@ describe("Proctoring Violation Policy & Screen Snapshot Capture", () => {
       pasteCount: 1,
       aiViolationCount: 1,
     });
+
+    expect(
+      countFullscreenExitViolations([
+        { violation_type: "fullscreen_exit", severity: "low", review_status: "pending" },
+        { violation_type: "fullscreen_exit", severity: "medium", review_status: "rejected" },
+        { violation_type: "fullscreen_exit", severity: "medium", review_status: "pending" },
+      ])
+    ).toBe(1);
   });
 
   it("captures shared screen frame from attached video element and scales width down cleanly", async () => {

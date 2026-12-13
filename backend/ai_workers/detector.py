@@ -1,11 +1,13 @@
 import os
 import base64
 import logging
+import threading
 from typing import Dict, Any, List, Optional, Tuple, Union
 import cv2
 import numpy as np
 
 logger = logging.getLogger("AIProctorDetector")
+FACE_SIMILARITY_THRESHOLD = 0.36
 
 # Kiểm tra khả năng nạp mô hình Ultralytics YOLOv8 (Object Detection)
 try:
@@ -32,17 +34,27 @@ class AIProctorDetector:
     3. Phát hiện thiết bị cấm qua YOLOv8 (Điện thoại, tài liệu, thiết bị lạ).
     4. Kiến trúc đa tầng (Tiered Architecture) tự động fallback an toàn giữa MediaPipe và OpenCV.
     """
-    def __init__(self, yolo_model_name: str = "yolov8n.pt", enable_yolo: bool = True):
+    def __init__(
+        self,
+        yolo_model_name: str = "yolov8n.pt",
+        enable_yolo: bool = True,
+        custom_yolo_model_name: str = "best.pt",
+    ):
         self.yolo_model = None
+        self.custom_yolo_model = None
         self.face_mesh = None
         self.face_cascade = None
+        self.yunet_detector = None
+        self.sface_recognizer = None
+        self._face_rec_lock = threading.Lock()
+        models_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
         
         # 1. Khởi tạo mô hình YOLOv8 nếu khả dụng
         if HAS_YOLO and enable_yolo:
             try:
                 resolved_model = yolo_model_name
                 if yolo_model_name == "yolov8n.pt":
-                    bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "yolov8n.pt")
+                    bundled = os.path.join(models_dir, "yolov8n.pt")
                     if os.path.exists(bundled):
                         resolved_model = bundled
                 # Tải hoặc nạp trọng số mô hình YOLO nano (nhẹ, tốc độ inference cao)
@@ -52,7 +64,40 @@ class AIProctorDetector:
                 logger.warning(f"Không thể khởi tạo YOLOv8 ({e}), vô hiệu hóa nhận diện vật thể cấm")
                 self.yolo_model = None
 
-        # 2. Khởi tạo MediaPipe FaceMesh nếu khả dụng
+            try:
+                custom_path = (
+                    custom_yolo_model_name
+                    if os.path.isabs(custom_yolo_model_name)
+                    else os.path.join(models_dir, custom_yolo_model_name)
+                )
+                if os.path.exists(custom_path):
+                    self.custom_yolo_model = YOLO(custom_path)
+                    logger.info(f"Đã nạp mô hình vật thể cấm chuyên dụng Oculide: {custom_path}")
+            except Exception as e:
+                logger.warning(f"Không thể nạp trọng số chuyên dụng ({e}), dùng mô hình COCO mặc định")
+                self.custom_yolo_model = None
+
+        # 2. Khởi tạo OpenCV YuNet & SFace cho nhận diện & đối chiếu sinh trắc học 1:1
+        yunet_path = os.path.join(models_dir, "face_detection_yunet_2023mar.onnx")
+        sface_path = os.path.join(models_dir, "face_recognition_sface_2021dec.onnx")
+        if hasattr(cv2, "FaceDetectorYN") and os.path.exists(yunet_path):
+            try:
+                self.yunet_detector = cv2.FaceDetectorYN.create(
+                    yunet_path, "", (320, 320), 0.72, 0.3, 10
+                )
+                logger.info(f"Đã nạp thành công YuNet Face Detector: {yunet_path}")
+            except Exception as e:
+                logger.warning(f"Không thể khởi tạo YuNet FaceDetectorYN: {e}")
+                self.yunet_detector = None
+        if hasattr(cv2, "FaceRecognizerSF") and os.path.exists(sface_path):
+            try:
+                self.sface_recognizer = cv2.FaceRecognizerSF.create(sface_path, "")
+                logger.info(f"Đã nạp thành công SFace Face Recognizer: {sface_path}")
+            except Exception as e:
+                logger.warning(f"Không thể khởi tạo SFace FaceRecognizerSF: {e}")
+                self.sface_recognizer = None
+
+        # 3. Khởi tạo MediaPipe FaceMesh nếu khả dụng
         if HAS_MP_FACEMESH:
             try:
                 self.face_mesh = mp.solutions.face_mesh.FaceMesh(
@@ -68,11 +113,10 @@ class AIProctorDetector:
         else:
             logger.warning(
                 "MediaPipe FaceMesh (mp.solutions.face_mesh) không khả dụng; "
-                "hệ thống sẽ fallback sang OpenCV Haar Cascade (mất Head Pose/Gaze/Liveness). "
-                "Vui lòng cài đặt mediapipe==0.10.18."
+                "hệ thống ưu tiên YuNet trước khi fallback sang OpenCV Haar Cascade."
             )
 
-        # 3. Nạp OpenCV Haar Cascade như một lớp Fallback toàn năng
+        # 4. Nạp OpenCV Haar Cascade như lớp Fallback cuối cùng
         try:
             cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
             self.face_cascade = cv2.CascadeClassifier(cascade_path)
@@ -348,16 +392,180 @@ class AIProctorDetector:
             "lighting_ok": (not is_too_dark and not is_overexposed and not is_camera_off and not is_camera_covered)
         }
 
+    def detect_faces_yunet(self, frame: np.ndarray, min_score: float = 0.72, min_size: int = 32) -> List[np.ndarray]:
+        """Phát hiện khuôn mặt + 5 điểm mốc bằng OpenCV YuNet (thread-safe)."""
+        if self.yunet_detector is None or frame is None or frame.size == 0:
+            return []
+        h, w = frame.shape[:2]
+        if h < 20 or w < 20:
+            return []
+        try:
+            with self._face_rec_lock:
+                self.yunet_detector.setInputSize((w, h))
+                _, faces = self.yunet_detector.detect(frame)
+            if faces is None or len(faces) == 0:
+                return []
+            valid: List[np.ndarray] = []
+            for f in faces:
+                bw = float(f[2])
+                bh = float(f[3])
+                score = float(f[-1])
+                if bw >= min_size and bh >= min_size and score >= min_score:
+                    valid.append(f)
+            valid.sort(key=lambda f: float(f[2]) * float(f[3]), reverse=True)
+            return valid
+        except Exception as e:
+            logger.warning(f"Lỗi YuNet detect_faces_yunet: {e}")
+            return []
+
+    @staticmethod
+    def _is_yunet_face_frontal(face: np.ndarray) -> Tuple[bool, float]:
+        """Kiểm tra nhanh tư thế chính diện dựa trên vị trí tương đối giữa mũi và hai mắt trong YuNet."""
+        try:
+            re_x, re_y = float(face[4]), float(face[5])
+            le_x, le_y = float(face[6]), float(face[7])
+            nose_x = float(face[8])
+            inter_eye = float(np.hypot(le_x - re_x, le_y - re_y))
+            if inter_eye < 12.0:
+                return False, 1.0
+            eye_mid_x = 0.5 * (re_x + le_x)
+            asym_ratio = abs(nose_x - eye_mid_x) / inter_eye
+            return asym_ratio <= 0.50, round(asym_ratio, 3)
+        except Exception:
+            return True, 0.0
+
+    def extract_face_embedding(
+        self,
+        frame: np.ndarray,
+        min_face_size: int = 40,
+        min_score: float = 0.75,
+    ) -> Dict[str, Any]:
+        """Căn chỉnh khuôn mặt bằng YuNet và trích vector sinh trắc học 128-D chuẩn hóa bằng SFace."""
+        if self.yunet_detector is None or self.sface_recognizer is None:
+            return {
+                "ok": False,
+                "available": False,
+                "face_count": 0,
+                "embedding": None,
+                "reason": "model_unavailable",
+                "message": "Mô hình nhận diện sinh trắc học khuôn mặt chưa sẵn sàng.",
+            }
+
+        faces = self.detect_faces_yunet(frame, min_score=min_score, min_size=min_face_size)
+        if len(faces) == 0:
+            # Kiểm tra thêm ngưỡng mềm hơn để phân biệt không có mặt với mặt quá nhỏ/nghiêng
+            loose_faces = self.detect_faces_yunet(frame, min_score=0.55, min_size=24)
+            if len(loose_faces) > 1:
+                return {
+                    "ok": False,
+                    "available": True,
+                    "face_count": len(loose_faces),
+                    "embedding": None,
+                    "reason": "multiple_faces",
+                    "message": f"Phát hiện {len(loose_faces)} khuôn mặt trong khung hình. Vui lòng chỉ có 1 thí sinh.",
+                }
+            if len(loose_faces) == 1:
+                return {
+                    "ok": False,
+                    "available": True,
+                    "face_count": 1,
+                    "embedding": None,
+                    "reason": "low_quality",
+                    "is_frontal": False,
+                    "message": "Khuôn mặt quá nhỏ, mờ hoặc chưa nhìn thẳng vào camera. Vui lòng ngồi gần và chính diện hơn.",
+                }
+            return {
+                "ok": False,
+                "available": True,
+                "face_count": 0,
+                "embedding": None,
+                "reason": "no_face",
+                "message": "Không phát hiện rõ khuôn mặt trong khung hình. Vui lòng ngồi vào giữa camera.",
+            }
+
+        if len(faces) > 1:
+            return {
+                "ok": False,
+                "available": True,
+                "face_count": len(faces),
+                "embedding": None,
+                "reason": "multiple_faces",
+                "message": f"Phát hiện {len(faces)} khuôn mặt trong khung hình. Vui lòng chỉ có 1 thí sinh.",
+            }
+
+        primary = faces[0]
+        score = float(primary[-1])
+        is_frontal, asym_ratio = self._is_yunet_face_frontal(primary)
+        try:
+            with self._face_rec_lock:
+                aligned = self.sface_recognizer.alignCrop(frame, primary)
+                feat = self.sface_recognizer.feature(aligned)
+            vec = np.asarray(feat, dtype=np.float32).flatten()
+            norm = float(np.linalg.norm(vec))
+            if norm <= 1e-6 or vec.size == 0:
+                return {
+                    "ok": False,
+                    "available": True,
+                    "face_count": 1,
+                    "embedding": None,
+                    "reason": "extraction_failed",
+                    "is_frontal": is_frontal,
+                    "message": "Không trích xuất được đặc trưng khuôn mặt rõ ràng. Vui lòng thử lại.",
+                }
+            normalized = (vec / norm).astype(float).tolist()
+            return {
+                "ok": True,
+                "available": True,
+                "face_count": 1,
+                "embedding": normalized,
+                "score": round(score, 4),
+                "is_frontal": is_frontal,
+                "asym_ratio": asym_ratio,
+                "bbox": [round(float(primary[i]), 1) for i in range(4)],
+            }
+        except Exception as e:
+            logger.error(f"Lỗi trích xuất SFace embedding: {e}")
+            return {
+                "ok": False,
+                "available": True,
+                "face_count": 1,
+                "embedding": None,
+                "reason": "extraction_error",
+                "is_frontal": is_frontal,
+                "message": "Lỗi xử lý đặc trưng khuôn mặt. Vui lòng thử lại.",
+            }
+
+    @staticmethod
+    def compare_face_embeddings(
+        emb_a: Optional[List[float]],
+        emb_b: Optional[List[float]],
+    ) -> Optional[float]:
+        """Tính Cosine Similarity giữa 2 vector khuôn mặt SFace (cao >= 0.36 là cùng người)."""
+        if not emb_a or not emb_b or len(emb_a) != len(emb_b):
+            return None
+        try:
+            va = np.asarray(emb_a, dtype=np.float32).flatten()
+            vb = np.asarray(emb_b, dtype=np.float32).flatten()
+            na = float(np.linalg.norm(va))
+            nb = float(np.linalg.norm(vb))
+            if na <= 1e-6 or nb <= 1e-6:
+                return None
+            sim = float(np.dot(va / na, vb / nb))
+            return round(max(-1.0, min(1.0, sim)), 4)
+        except Exception:
+            return None
+
     def detect_faces(self, frame: np.ndarray) -> Dict[str, Any]:
         """Phát hiện khuôn mặt, đếm số lượng, phân tích hướng đầu và ánh mắt"""
         h, w = frame.shape[:2]
+        yunet_faces = self.detect_faces_yunet(frame, min_score=0.72, min_size=32)
         
         # 1. Thử nghiệm qua MediaPipe FaceMesh nếu khả dụng
         if self.face_mesh is not None:
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             results = self.face_mesh.process(rgb_frame)
             if results.multi_face_landmarks:
-                face_count = len(results.multi_face_landmarks)
+                face_count = max(len(results.multi_face_landmarks), len(yunet_faces))
                 primary_face = results.multi_face_landmarks[0]
                 pitch, yaw, roll = self.estimate_head_pose(primary_face.landmark, (h, w))
                 gaze = self.estimate_iris_gaze(primary_face.landmark, (h, w))
@@ -385,8 +593,23 @@ class AIProctorDetector:
                     "method": "mediapipe_facemesh"
                 }
 
-        # 2. Lớp Fallback toàn năng qua OpenCV Haar Cascade
-        if self.face_cascade is not None and not self.face_cascade.empty():
+        # 2. Lớp YuNet DNN (chính xác cao hơn Haar Cascade khi MediaPipe vắng mặt)
+        if len(yunet_faces) > 0:
+            is_frontal, asym = self._is_yunet_face_frontal(yunet_faces[0])
+            approx_yaw = round(asym * 45.0, 2)
+            return {
+                "face_detected": True,
+                "face_count": len(yunet_faces),
+                "looking_at_screen": is_frontal,
+                "head_on_screen": is_frontal,
+                "gaze": {"gaze_direction": "center" if is_frontal else "deviated", "horizontal_ratio": 0.5, "is_deviated": not is_frontal},
+                "liveness": {"ear": None, "eyes_closed": False},
+                "head_pose": {"pitch": 0.0, "yaw": approx_yaw, "roll": 0.0},
+                "method": "opencv_yunet"
+            }
+
+        # 3. Lớp Fallback cuối cùng qua OpenCV Haar Cascade (chỉ khi không có YuNet)
+        if self.yunet_detector is None and self.face_cascade is not None and not self.face_cascade.empty():
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             faces = self.face_cascade.detectMultiScale(
                 gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40)
@@ -418,41 +641,65 @@ class AIProctorDetector:
         }
 
     def detect_prohibited_objects(self, frame: np.ndarray) -> List[Dict[str, Any]]:
-        """Phát hiện các thiết bị cấm thông qua mô hình YOLOv8"""
-        if self.yolo_model is None:
+        """Phát hiện các thiết bị cấm thông qua mô hình YOLOv8 (ưu tiên best.pt chuyên dụng nếu có)."""
+        active_model = self.custom_yolo_model or self.yolo_model
+        if active_model is None:
             return []
 
+        use_custom = self.custom_yolo_model is not None
         # Ngưỡng confidence riêng theo loại vật thể để tránh báo oan mức high cho tv/laptop ở 25-30%
-        class_min_conf = {
+        coco_min_conf = {
             67: 0.30,  # cell phone
             65: 0.35,  # remote
             73: 0.40,  # book
             63: 0.50,  # laptop
             62: 0.50,  # tv/monitor
         }
+        custom_min_conf = {
+            "cell_phone": 0.30,
+            "cell phone": 0.30,
+            "phone": 0.30,
+            "earphone": 0.35,
+            "earphones": 0.35,
+            "headphone": 0.35,
+            "headphones": 0.35,
+            "smartwatch": 0.35,
+            "watch": 0.35,
+            "book": 0.40,
+            "laptop": 0.50,
+            "tv": 0.50,
+            "monitor": 0.50,
+        }
         frame_h, frame_w = frame.shape[:2]
         frame_area = float(max(1, frame_h * frame_w))
 
         detected_objects = []
         try:
-            results = self.yolo_model.predict(
-                frame,
-                conf=0.30,
-                verbose=False,
-                classes=[67, 65, 73, 63, 62]  # 67: cell phone, 65: remote, 73: book, 63: laptop, 62: tv/monitor
-            )
+            predict_kwargs: Dict[str, Any] = {
+                "conf": 0.30,
+                "verbose": False,
+            }
+            if not use_custom:
+                predict_kwargs["classes"] = [67, 65, 73, 63, 62]  # 67: cell phone, 65: remote, 73: book, 63: laptop, 62: tv/monitor
+
+            results = active_model.predict(frame, **predict_kwargs)
             for r in results:
                 for box in r.boxes:
                     cls_id = int(box.cls[0].item())
                     conf = float(box.conf[0].item())
-                    if conf < class_min_conf.get(cls_id, 0.35):
+                    cls_name = str(active_model.names.get(cls_id, str(cls_id)))
+                    norm_name = cls_name.strip().lower()
+                    # Lớp 0 'person' là con người (do detect_people xử lý riêng), không phải vật thể cấm
+                    if use_custom and norm_name in {"person", "human", "people"}:
+                        continue
+                    min_conf = custom_min_conf.get(norm_name, 0.35) if use_custom else coco_min_conf.get(cls_id, 0.35)
+                    if conf < min_conf:
                         continue
                     x1, y1, x2, y2 = [float(coord) for coord in box.xyxy[0].tolist()]
                     box_area_ratio = max(0.0, (x2 - x1) * (y2 - y1)) / frame_area
                     # Bỏ qua nhận nhầm nền phòng/khung hình thành laptop chiếm >85% khung ảnh
-                    if cls_id == 63 and box_area_ratio > 0.85:
+                    if ("laptop" in norm_name or (not use_custom and cls_id == 63)) and box_area_ratio > 0.85:
                         continue
-                    cls_name = self.yolo_model.names.get(cls_id, str(cls_id))
                     
                     detected_objects.append({
                         "class_id": cls_id,
@@ -466,9 +713,27 @@ class AIProctorDetector:
         return detected_objects
 
     def detect_people(self, frame: np.ndarray) -> List[Dict[str, Any]]:
-        """Phát hiện người trong khung hình thông qua YOLOv8 (class 0: person) và trả về tọa độ %."""
-        if self.yolo_model is None or frame is None:
+        """Phát hiện người trong khung hình thông qua YOLOv8 (ưu tiên custom best.pt nếu có lớp person, fallback COCO class 0)."""
+        if frame is None:
             return []
+
+        active_model = None
+        person_classes: List[int] = [0]
+        if self.custom_yolo_model is not None:
+            names_map = getattr(self.custom_yolo_model, "names", None) or {}
+            custom_person_ids = [
+                int(cid) for cid, nm in names_map.items()
+                if str(nm).strip().lower() == "person"
+            ]
+            if custom_person_ids:
+                active_model = self.custom_yolo_model
+                person_classes = custom_person_ids
+
+        if active_model is None:
+            if self.yolo_model is None:
+                return []
+            active_model = self.yolo_model
+            person_classes = [0]  # 0: person trong COCO
 
         h, w = frame.shape[:2]
         if h <= 0 or w <= 0:
@@ -476,12 +741,12 @@ class AIProctorDetector:
 
         people: List[Dict[str, Any]] = []
         try:
-            results = self.yolo_model.predict(
+            results = active_model.predict(
                 frame,
                 conf=0.35,
                 imgsz=320,
                 verbose=False,
-                classes=[0],  # 0: person trong COCO
+                classes=person_classes,
             )
             for r in results:
                 for box in r.boxes:
@@ -534,15 +799,27 @@ class AIProctorDetector:
 
         face_res = self.detect_faces(frame)
         person_boxes = self.detect_people(frame)
+        emb_res = self.extract_face_embedding(frame, min_face_size=44, min_score=0.72)
+        detected_face_count = max(int(face_res.get("face_count", 0)), int(emb_res.get("face_count", 0)))
+        if detected_face_count == 1 and emb_res.get("available") and not emb_res.get("ok"):
+            face_quality_ok = False
+        else:
+            face_quality_ok = bool(detected_face_count == 1 and (not emb_res.get("available") or (emb_res.get("ok") and emb_res.get("is_frontal", True))))
+
         return {
             "success": True,
-            "face_count": int(face_res.get("face_count", 0)),
-            "face_detected": bool(face_res.get("face_detected", False)),
+            "face_count": detected_face_count,
+            "face_detected": detected_face_count > 0,
             "person_count": len(person_boxes),
             "person_boxes": person_boxes,
             "is_camera_off": False,
             "is_camera_covered": False,
             "lighting_ok": bool(lighting.get("lighting_ok", True)),
+            "face_embedding": emb_res.get("embedding"),
+            "face_quality_ok": face_quality_ok,
+            "face_quality_reason": emb_res.get("reason") or (None if emb_res.get("is_frontal", True) else "not_frontal"),
+            "face_quality_message": emb_res.get("message") or (None if emb_res.get("is_frontal", True) else "Vui lòng nhìn thẳng chính diện vào camera để hệ thống lưu mẫu khuôn mặt."),
+            "face_score": emb_res.get("score"),
         }
 
     def process_frame(self, image_input: Union[str, bytes, np.ndarray]) -> Dict[str, Any]:
@@ -581,9 +858,15 @@ class AIProctorDetector:
                 "method": "none"
             }
             objects = []
+            emb_res: Dict[str, Any] = {}
         else:
             face_res = self.detect_faces(frame)
             objects = self.detect_prohibited_objects(frame)
+            emb_res = (
+                self.extract_face_embedding(frame, min_face_size=40, min_score=0.75)
+                if face_res.get("face_count") == 1
+                else {}
+            )
 
         violations = []
         # 1. Kiểm tra vi phạm camera bị tắt hoặc bị che khuất (Ưu tiên số 1)
@@ -641,11 +924,23 @@ class AIProctorDetector:
         # 6. Kiểm tra các thiết bị cấm phát hiện qua YOLO
         for obj in objects:
             c_name = obj["class_name"].lower()
-            if "phone" in c_name:
+            if "phone" in c_name and "earphone" not in c_name and "headphone" not in c_name:
                 violations.append({
                     "type": "phone_detected",
                     "severity": "critical",
                     "description": f"Phát hiện điện thoại di động trong khung hình (Độ tin cậy: {obj['confidence']*100:.1f}%)"
+                })
+            elif "earphone" in c_name or "headphone" in c_name:
+                violations.append({
+                    "type": "suspicious_object",
+                    "severity": "high",
+                    "description": f"Phát hiện tai nghe / thiết bị âm thanh đáng ngờ ({c_name}) (Độ tin cậy: {obj['confidence']*100:.1f}%)"
+                })
+            elif "smartwatch" in c_name or "watch" in c_name:
+                violations.append({
+                    "type": "suspicious_object",
+                    "severity": "high",
+                    "description": f"Phát hiện đồng hồ thông minh / thiết bị đeo tay ({c_name}) (Độ tin cậy: {obj['confidence']*100:.1f}%)"
                 })
             elif "book" in c_name:
                 violations.append({
@@ -653,7 +948,7 @@ class AIProctorDetector:
                     "severity": "medium",
                     "description": f"Phát hiện tài liệu/sách vở đáng ngờ (Độ tin cậy: {obj['confidence']*100:.1f}%)"
                 })
-            elif "laptop" in c_name or "tv" in c_name:
+            elif "laptop" in c_name or "tv" in c_name or "monitor" in c_name:
                 violations.append({
                     "type": "suspicious_object",
                     "severity": "high",
@@ -682,7 +977,10 @@ class AIProctorDetector:
             "confidence_score": confidence_score,
             "method": face_res.get("method", "none"),
             "degraded_fallback": (face_res.get("method") == "opencv_cascade"),
-            "dhash": frame_dhash
+            "dhash": frame_dhash,
+            "face_embedding": emb_res.get("embedding"),
+            "face_is_frontal": emb_res.get("is_frontal", True),
+            "face_score": emb_res.get("score"),
         }
 
 # Lazy singleton (tránh khởi tạo TFLite/PyTorch trước khi Celery fork gây deadlock mutex)

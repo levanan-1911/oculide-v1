@@ -169,37 +169,16 @@ const getRemainingMinutes = (session: InstructorSession, now: Date) => {
   return 0;
 };
 
-const getLateStudents = (session: InstructorSession) => {
-  if (session.status === 'Đang diễn ra') {
-    return Math.min(3, session.attendedStudents);
+const buildReportHref = (session: InstructorSession) => {
+  const params = new URLSearchParams();
+  if (session.classCode && session.classCode !== 'Lớp HP' && session.classCode !== 'unassigned') {
+    params.set('class_code', session.classCode);
   }
-
-  if (session.status === 'Đã kết thúc') {
-    return Math.min(4, session.attendedStudents);
+  if (session.roomCode) {
+    params.set('room', session.roomCode);
   }
-
-  return 0;
-};
-
-const getAttendanceSummary = (session: InstructorSession) => {
-  const late = getLateStudents(session);
-  const onTime = Math.max(0, session.attendedStudents - late);
-
-  if (session.status === 'Sắp diễn ra') {
-    return {
-      onTime: 0,
-      late: 0,
-      absent: 0,
-      notArrived: Math.max(0, session.enrolledStudents - session.attendedStudents),
-    };
-  }
-
-  return {
-    onTime,
-    late,
-    absent: Math.max(0, session.enrolledStudents - session.attendedStudents),
-    notArrived: 0,
-  };
+  const qs = params.toString();
+  return qs ? `/instructor/reports?${qs}` : '/instructor/reports';
 };
 
 function mapBackendRoomToScheduleSession(room: any): InstructorSession {
@@ -227,11 +206,23 @@ function mapBackendRoomToScheduleSession(room: any): InstructorSession {
   else if (dateKey === yesterdayKey) dateLabel = 'Hôm qua';
 
   let status: InstructorSession['status'] = 'Sắp diễn ra';
-  const rawStatus = (room.status || '').toLowerCase();
+  const rawStatus = (room.status || '').toLowerCase().trim();
+  const isInactive =
+    room.is_active === false || room.is_active === 0 || room.is_active === '0' || room.is_active === 'false';
   const now = new Date();
-  if (rawStatus === 'da_dong' || rawStatus === 'ended' || rawStatus === 'completed' || rawStatus === 'da_huy') {
+  if (
+    rawStatus === 'da_dong' ||
+    rawStatus === 'ended' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'da_ket_thuc' ||
+    rawStatus === 'closed' ||
+    rawStatus === 'da_huy' ||
+    rawStatus === 'cancelled'
+  ) {
     status = 'Đã kết thúc';
   } else if (endD && endD < now) {
+    status = 'Đã kết thúc';
+  } else if ((rawStatus === 'dang_dien_ra' || rawStatus === 'in_progress') && isInactive) {
     status = 'Đã kết thúc';
   } else if (rawStatus === 'dang_dien_ra' || rawStatus === 'in_progress') {
     status = 'Đang diễn ra';
@@ -291,12 +282,63 @@ function SessionDetailModal({
   onExtend: () => void;
   onDelete?: (session: InstructorSession) => void;
 }) {
+  const [liveAttendance, setLiveAttendance] = useState<{
+    enrolled: number;
+    onTime: number;
+    late: number;
+    absent: number;
+    notArrived: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!session?.roomCode) {
+      setLiveAttendance(null);
+      return;
+    }
+    let cancelled = false;
+    fetchWithAuth<{
+      attendees?: Array<{ status?: string }>;
+    }>(`/api/v1/rooms/lobby/${encodeURIComponent(session.roomCode)}`)
+      .then((res) => {
+        if (cancelled || !res || !Array.isArray(res.attendees)) return;
+        const rows = res.attendees;
+        let onTime = 0;
+        let late = 0;
+        let absent = 0;
+        for (const r of rows) {
+          const st = String(r.status || '').toLowerCase();
+          if (st === 'late' || st === 'pending_late') late += 1;
+          else if (st === 'absent') absent += 1;
+          else onTime += 1;
+        }
+        setLiveAttendance({
+          enrolled: Math.max(rows.length, session.enrolledStudents),
+          onTime,
+          late,
+          absent: session.status === 'Sắp diễn ra' ? 0 : absent,
+          notArrived: session.status === 'Sắp diễn ra' ? absent : 0,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setLiveAttendance(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.roomCode, session?.status, session?.enrolledStudents]);
+
   if (!session) return null;
 
   const now = new Date();
   const progress = getSessionProgress(session, now);
   const remainingMinutes = getRemainingMinutes(session, now);
-  const attendance = getAttendanceSummary(session);
+  const attendance = liveAttendance ?? {
+    enrolled: session.enrolledStudents,
+    onTime: session.status === 'Sắp diễn ra' ? 0 : session.attendedStudents,
+    late: 0,
+    absent: session.status === 'Sắp diễn ra' ? 0 : Math.max(0, session.enrolledStudents - session.attendedStudents),
+    notArrived: session.status === 'Sắp diễn ra' ? Math.max(0, session.enrolledStudents - session.attendedStudents) : 0,
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
@@ -351,10 +393,11 @@ function SessionDetailModal({
           {session.status === 'Đã kết thúc' ? (
             <div className="rounded-md border border-slate-300 bg-slate-50/60 p-4 dark:border-white/10 dark:bg-white/[0.02]">
               <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Thông tin phòng
+                Thông tin phòng (Lịch sử)
               </p>
-              <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
-                Mã phòng và mật khẩu đã được ẩn sau khi kết thúc giám sát.
+              <p className="mt-2 font-mono text-sm font-bold text-slate-900 dark:text-white">{session.roomCode}</p>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                {session.language} • Mật mã phòng đã hết hiệu lực sau khi kết thúc giám sát.
               </p>
             </div>
           ) : (
@@ -480,8 +523,8 @@ function SessionDetailModal({
 
             {session.status === 'Đã kết thúc' && (
               <Link
-                href="/instructor/reports"
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-slate-200"
+                href={buildReportHref(session)}
+                className="system-primary-action inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-2 text-xs font-bold text-white hover:bg-slate-800"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 Xem báo cáo
@@ -518,6 +561,7 @@ export default function InstructorSchedulesPage() {
   const [sessions, setSessions] = useState<InstructorSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [listTab, setListTab] = useState<'current' | 'history'>('current');
+  const hasManualTabChoiceRef = React.useRef(false);
   const [filterType, setFilterType] = useState<'ALL' | 'LAB' | 'EXAM' | 'active' | 'upcoming' | 'completed'>('ALL');
   const [roomKindFilter, setRoomKindFilter] = useState<'ALL' | 'LAB' | 'EXAM'>('ALL');
   const [selectedClassFilter, setSelectedClassFilter] = useState<string>('ALL');
@@ -543,6 +587,13 @@ export default function InstructorSchedulesPage() {
       if (Array.isArray(data)) {
         const mapped = data.map(mapBackendRoomToScheduleSession);
         setSessions(mapped);
+        if (!hasManualTabChoiceRef.current) {
+          const hasCurrent = mapped.some((s) => s.status !== 'Đã kết thúc');
+          const hasHistory = mapped.some((s) => s.status === 'Đã kết thúc');
+          if (!hasCurrent && hasHistory) {
+            setListTab('history');
+          }
+        }
       }
     } catch {
       setSessions([]);
@@ -670,16 +721,18 @@ export default function InstructorSchedulesPage() {
     }
   };
 
-  // Chỉ coi là xung đột nếu CÙNG MỘT LỚP HỌC PHẦN (khác lớp thì được phép trùng giờ bình thường)
+  // Chỉ coi là xung đột nếu CÙNG MỘT LỚP HỌC PHẦN và CẢ HAI CA CHƯA KẾT THÚC
   const conflictIds = useMemo(() => {
     const ids = new Set<string>();
 
     sessions.forEach((current, index) => {
+      if (current.status === 'Đã kết thúc') return;
       const currentDate = getSessionDateKey(current);
       const currentStart = timeToMinutes(current.startTime);
       const currentEnd = timeToMinutes(current.endTime);
 
       sessions.slice(index + 1).forEach((other) => {
+        if (other.status === 'Đã kết thúc') return;
         if (currentDate !== getSessionDateKey(other)) return;
 
         // Quy tắc: 1 giờ có thể có nhiều phòng khác lớp thi cùng lúc. Chỉ xung đột nếu CÙNG LỚP!
@@ -972,11 +1025,12 @@ export default function InstructorSchedulesPage() {
           role="tab"
           aria-selected={listTab === 'current'}
           onClick={() => {
+            hasManualTabChoiceRef.current = true;
             setListTab('current');
             setFilterType('ALL');
             setDateFilter('ALL');
           }}
-          className={`border-b-2 px-4 py-2.5 text-xs font-bold transition ${
+          className={`border-b-2 px-4 py-2.5 text-xs font-bold transition cursor-pointer ${
             listTab === 'current'
               ? 'border-brand-600 text-brand-700 dark:border-brand-300 dark:text-brand-200'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
@@ -989,11 +1043,12 @@ export default function InstructorSchedulesPage() {
           role="tab"
           aria-selected={listTab === 'history'}
           onClick={() => {
+            hasManualTabChoiceRef.current = true;
             setListTab('history');
             setFilterType('ALL');
             setDateFilter('ALL');
           }}
-          className={`border-b-2 px-4 py-2.5 text-xs font-bold transition ${
+          className={`border-b-2 px-4 py-2.5 text-xs font-bold transition cursor-pointer ${
             listTab === 'history'
               ? 'border-brand-600 text-brand-700 dark:border-brand-300 dark:text-brand-200'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'
@@ -1027,7 +1082,6 @@ export default function InstructorSchedulesPage() {
                 <option value="ALL">Tất cả trạng thái ({stats.active + stats.upcoming})</option>
                 <option value="active">Đang diễn ra ({stats.active})</option>
                 <option value="upcoming">Sắp diễn ra ({stats.upcoming})</option>
-                <option value="completed">Đã diễn ra ({stats.completed})</option>
               </select>
             )}
 
@@ -1128,24 +1182,64 @@ export default function InstructorSchedulesPage() {
           <p className="mt-3 font-serif text-sm font-bold text-slate-700 dark:text-slate-200">
             {listTab === 'history' && stats.completed === 0
               ? 'Chưa có phòng trong lịch sử'
+              : listTab === 'current' &&
+                stats.active + stats.upcoming === 0 &&
+                stats.completed > 0 &&
+                !search.trim() &&
+                filterType === 'ALL' &&
+                roomKindFilter === 'ALL' &&
+                selectedClassFilter === 'ALL' &&
+                dateFilter === 'ALL'
+              ? 'Hiện không còn ca nào đang diễn ra hoặc sắp tới'
               : 'Không tìm thấy phiên phù hợp'}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Hãy thử xóa bộ lọc ngày, đổi trạng thái hoặc dùng từ khóa khác.
+            {listTab === 'current' &&
+            stats.active + stats.upcoming === 0 &&
+            stats.completed > 0 &&
+            !search.trim() &&
+            filterType === 'ALL' &&
+            roomKindFilter === 'ALL' &&
+            selectedClassFilter === 'ALL' &&
+            dateFilter === 'ALL'
+              ? `Có ${stats.completed} phòng vừa kết thúc hoặc đã hoàn tất đang được lưu trong mục Lịch sử.`
+              : 'Hãy thử xóa bộ lọc ngày, đổi trạng thái hoặc dùng từ khóa khác.'}
           </p>
-          <button
-            type="button"
-            onClick={() => {
-              setSearch('');
-              setFilterType('ALL');
-              setDateFilter('ALL');
-              setCustomStartDate('');
-              setCustomEndDate('');
-            }}
-            className="mt-4 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10 cursor-pointer"
-          >
-            Xóa bộ lọc
-          </button>
+          {listTab === 'current' &&
+          stats.active + stats.upcoming === 0 &&
+          stats.completed > 0 &&
+          !search.trim() &&
+          filterType === 'ALL' &&
+          roomKindFilter === 'ALL' &&
+          selectedClassFilter === 'ALL' &&
+          dateFilter === 'ALL' ? (
+            <button
+              type="button"
+              onClick={() => {
+                hasManualTabChoiceRef.current = true;
+                setListTab('history');
+              }}
+              className="system-primary-action mt-4 rounded-md bg-slate-900 px-4 py-2 text-xs font-bold text-white transition hover:bg-slate-800 cursor-pointer"
+            >
+              Xem Lịch sử phòng ({stats.completed})
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setFilterType('ALL');
+                setRoomKindFilter('ALL');
+                setSelectedClassFilter('ALL');
+                setDateFilter('ALL');
+                setCustomStartDate('');
+                setCustomEndDate('');
+              }}
+              className="mt-4 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10 cursor-pointer"
+            >
+              Xóa bộ lọc
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-8">
@@ -1239,23 +1333,23 @@ export default function InstructorSchedulesPage() {
                           </div>
 
                           <div className="flex flex-wrap items-start gap-2 xl:justify-end">
-                            {!isHistory && (
-                              <div className="rounded-md border border-slate-300 bg-slate-50/60 p-2 text-xs dark:border-white/10 dark:bg-white/[0.02]">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-slate-500">Mã phòng:</span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      copyToClipboard(session.roomCode, `code-${session.id}`)
-                                    }
-                                    className="inline-flex items-center gap-1 font-mono font-bold text-slate-900 hover:underline dark:text-white"
-                                    title="Bấm để sao chép"
-                                  >
-                                    {session.roomCode}
-                                    <Copy className="h-3 w-3" />
-                                  </button>
-                                </div>
+                            <div className="rounded-md border border-slate-300 bg-slate-50/60 p-2 text-xs dark:border-white/10 dark:bg-white/[0.02]">
+                              <div className="flex items-center gap-2">
+                                <span className="text-slate-500">Mã phòng:</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    copyToClipboard(session.roomCode, `code-${session.id}`)
+                                  }
+                                  className="inline-flex items-center gap-1 font-mono font-bold text-slate-900 hover:underline dark:text-white cursor-pointer"
+                                  title="Bấm để sao chép mã phòng"
+                                >
+                                  {session.roomCode}
+                                  <Copy className="h-3 w-3" />
+                                </button>
+                              </div>
 
+                              {!isHistory ? (
                                 <div className="mt-0.5 flex items-center gap-2">
                                   <span className="text-slate-500">Mật mã:</span>
                                   <button
@@ -1263,26 +1357,30 @@ export default function InstructorSchedulesPage() {
                                     onClick={() =>
                                       copyToClipboard(session.passcode, `pass-${session.id}`)
                                     }
-                                    className="inline-flex items-center gap-1 font-mono font-bold text-slate-700 hover:underline dark:text-slate-300"
+                                    className="inline-flex items-center gap-1 font-mono font-bold text-slate-700 hover:underline dark:text-slate-300 cursor-pointer"
                                     title="Bấm để sao chép"
                                   >
                                     {session.passcode}
                                     <Copy className="h-3 w-3" />
                                   </button>
                                 </div>
+                              ) : (
+                                <p className="mt-0.5 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                  Đã lưu lịch sử
+                                </p>
+                              )}
 
-                                {copiedCode?.startsWith(`code-${session.id}`) && (
-                                  <p className="mt-1 text-[9px] font-bold text-slate-600 dark:text-slate-400">
-                                    Đã sao chép
-                                  </p>
-                                )}
-                              </div>
-                            )}
+                              {copiedCode?.startsWith(`code-${session.id}`) && (
+                                <p className="mt-1 text-[9px] font-bold text-slate-600 dark:text-slate-400">
+                                  Đã sao chép
+                                </p>
+                              )}
+                            </div>
 
                             <button
                               type="button"
                               onClick={() => setSelectedSession(session)}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-slate-200 dark:hover:bg-white/10"
+                              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-slate-200 dark:hover:bg-white/10 cursor-pointer"
                             >
                               Chi tiết
                               <ChevronRight className="h-3.5 w-3.5" />
@@ -1290,7 +1388,6 @@ export default function InstructorSchedulesPage() {
                           </div>
                         </div>
 
-                        {!isHistory && (
                         <div className="grid gap-3 lg:grid-cols-[1fr_auto] lg:items-end">
                           <div>
                             <div className="flex items-center justify-between gap-3">
@@ -1299,7 +1396,7 @@ export default function InstructorSchedulesPage() {
                                   ? `Tiến độ • Còn khoảng ${formatDuration(remainingMinutes)}`
                                   : session.status === 'Sắp diễn ra'
                                   ? `Bắt đầu sau khoảng ${formatDuration(remainingMinutes)}`
-                                  : 'Phiên đã kết thúc'}
+                                  : `Phiên đã kết thúc • Thời lượng ${formatDuration(session.durationMinutes)}`}
                               </div>
 
                               <span className="font-mono text-[11px] font-bold tabular-nums text-slate-700 dark:text-slate-300">
@@ -1328,7 +1425,7 @@ export default function InstructorSchedulesPage() {
                                   <button
                                     type="button"
                                     onClick={() => setSessionToExtend(session)}
-                                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-white/5 dark:text-slate-200"
+                                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 cursor-pointer"
                                   >
                                     <Clock className="h-3.5 w-3.5" />
                                     Gia hạn
@@ -1372,8 +1469,8 @@ export default function InstructorSchedulesPage() {
                               </>
                             ) : (
                               <Link
-                                href="/instructor/reports"
-                                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-slate-200"
+                                href={buildReportHref(session)}
+                                className="system-primary-action inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-2 text-xs font-bold text-white shadow-2xs hover:bg-slate-800"
                               >
                                 <ExternalLink className="h-3.5 w-3.5" />
                                 Xem báo cáo
@@ -1394,7 +1491,6 @@ export default function InstructorSchedulesPage() {
                             </button>
                           </div>
                         </div>
-                        )}
                       </div>
                     </div>
                   );

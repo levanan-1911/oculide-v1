@@ -385,6 +385,11 @@ CREATE TABLE ExamSessions (
     status NVARCHAR(20) DEFAULT 'active' NOT NULL,   -- 'active', 'submitted', 'locked', 'completed', 'doing', 'dang_lam', 'da_nop', 'bi_khoa'
     extra_time_minutes INT DEFAULT 0 NOT NULL,
     livekit_identity NVARCHAR(100) NULL,
+    face_embedding NVARCHAR(MAX) NULL,
+    baseline_face_url NVARCHAR(500) NULL,
+    face_verified_at DATETIME2 NULL,
+    last_unlocked_at DATETIME2 NULL,
+    tab_warned BIT DEFAULT 0 NOT NULL,
     start_time DATETIME2 DEFAULT GETDATE() NOT NULL,
     submitted_at DATETIME2 NULL,
     end_time DATETIME2 NULL,

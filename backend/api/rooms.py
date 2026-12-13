@@ -389,6 +389,33 @@ async def join_room_authenticated(
     }
 
 
+def _parse_room_proctoring_config(room: Dict[str, Any]) -> Dict[str, Any]:
+    import json
+    raw_cfg = room.get("proctoring_config")
+    if isinstance(raw_cfg, dict):
+        return dict(raw_cfg)
+    if isinstance(raw_cfg, str) and raw_cfg.strip():
+        try:
+            parsed = json.loads(raw_cfg)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def _is_camera_required_for_student(room: Dict[str, Any], cfg: Dict[str, Any], student_id: int) -> bool:
+    overrides = cfg.get("studentOverrides")
+    if isinstance(overrides, dict):
+        stu_ov = overrides.get(str(student_id))
+        if isinstance(stu_ov, dict) and stu_ov.get("cameraExempt") is True:
+            return False
+    room_type = str(room.get("room_type") or "").lower()
+    if room_type in ("lab", "classroom"):
+        return cfg.get("requireCamera") is True or cfg.get("webcam_required") is True
+    return cfg.get("requireCamera") is not False and cfg.get("webcam_required") is not False
+
+
 @router.post("/{room_id}/device-check")
 async def save_device_check_endpoint(
     room_id: int,
@@ -414,7 +441,7 @@ async def save_device_check_endpoint(
         browser_info=browser_info,
     )
 
-    session_id = None
+    session_id = device_res.get("session_id") if isinstance(device_res, dict) else None
     if current_user.get("role") == "student":
         r_status = str(room.get("status") or "").lower()
         # Sinh viên đi đúng giờ (vào phòng chờ) mới điểm danh tại bước vào phòng chờ;
@@ -427,6 +454,16 @@ async def save_device_check_endpoint(
                 user_agent=request.headers.get("user-agent"),
                 is_late=False,
             )
+        if session_id:
+            try:
+                from services.face_baseline_service import attach_pending_baseline_to_session
+                attach_pending_baseline_to_session(
+                    student_id=int(current_user["user_id"]),
+                    room_id=int(room_id),
+                    session_id=int(session_id),
+                )
+            except Exception:
+                pass
 
     if isinstance(device_res, dict):
         return {**device_res, "session_id": session_id}
@@ -838,9 +875,10 @@ async def get_room_dashboard(
 @router.get("/{room_id}/scoreboard")
 async def get_scoreboard(
     room_id: int,
+    sort_by: str = Query("score", pattern="^(score|violations_desc|violations_asc)$"),
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
-    """Bảng điểm thời gian thực tổng hợp kết quả của sinh viên trong phòng"""
+    """Bảng điểm thời gian thực tổng hợp kết quả và xếp hạng vi phạm của sinh viên trong phòng"""
     room = get_room_by_id(room_id)
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
@@ -861,7 +899,7 @@ async def get_scoreboard(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bảng điểm phòng thi chưa được công bố")
     else:
         verify_room_access(room_id, current_user)
-    return get_room_scoreboard(room_id)
+    return get_room_scoreboard(room_id, sort_by=sort_by)
 
 @router.get("/{room_id}/exam-content")
 async def get_room_exam_content(
@@ -922,6 +960,26 @@ async def get_room_exam_content(
                     "room_code": room.get("room_code"),
                 },
             )
+        if sess and "face_verified_at" in sess:
+            cfg = _parse_room_proctoring_config(room)
+            cam_required = _is_camera_required_for_student(room, cfg, student_id)
+            ai_face_req = cfg.get("aiFaceDetection") is not False
+            if cam_required and ai_face_req and not sess.get("face_verified_at"):
+                attached = None
+                try:
+                    from services.face_baseline_service import attach_pending_baseline_to_session
+                    attached = attach_pending_baseline_to_session(student_id, room_id, int(sess["session_id"]))
+                except Exception:
+                    attached = None
+                if not attached or not (attached.get("embedding") or attached.get("face_verified_at")):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={
+                            "code": "FACE_VERIFICATION_REQUIRED",
+                            "message": "Phòng thi yêu cầu hoàn tất xác thực khuôn mặt AI (trừ thí sinh được miễn camera do hư cam) trước khi mở đề.",
+                            "room_code": room.get("room_code"),
+                        },
+                    )
     else:
         verify_room_access(room_id, current_user)
 
@@ -1050,6 +1108,14 @@ async def patch_room_proctoring_config(
         cfg["aiObjectDetection"] = payload.aiObjectDetection
     if payload.requireScreenShare is not None:
         cfg["requireScreenShare"] = payload.requireScreenShare
+    if payload.autoLock is not None:
+        cfg["autoLock"] = payload.autoLock
+    requested_max = payload.maxViolationsAllowed if payload.maxViolationsAllowed is not None else payload.maxTabSwitches
+    if requested_max is not None:
+        cfg["maxTabSwitches"] = int(requested_max)
+        cfg["maxViolationsAllowed"] = int(requested_max)
+        if int(requested_max) >= 999 and payload.autoLock is None:
+            cfg["autoLock"] = False
 
     if payload.student_id is not None and payload.camera_exempt is not None:
         overrides = cfg.get("studentOverrides")

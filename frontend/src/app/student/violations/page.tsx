@@ -74,6 +74,7 @@ const VIOLATION_TYPE_NAMES: Record<string, string> = {
   no_face_detected: "Không phát hiện khuôn mặt trước camera",
   multiple_faces: "Phát hiện nhiều người trước camera",
   multiple_people: "Phát hiện nhiều người trước camera",
+  face_mismatch: "Khuôn mặt không khớp với người đã xác thực ban đầu",
   phone_detected: "Phát hiện sử dụng điện thoại di động",
   suspicious_object: "Phát hiện tài liệu / vật thể bất thường",
   looking_away: "Quay mặt khỏi màn hình thi",

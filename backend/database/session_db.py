@@ -1,6 +1,179 @@
 from core.config import get_db_connection
 from datetime import datetime
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
+import json
+import time
+from database.room_db import get_current_vn_time
+
+_SESSION_PROCTORING_COLS_ENSURED = False
+_SESSION_COLS_RETRY_AFTER = 0.0
+
+
+def ensure_session_proctoring_columns() -> bool:
+    """Bổ sung cột lưu mẫu khuôn mặt, mốc mở khóa và cờ nhắc nhở thoát tab trên bảng ExamSessions (chỉ thêm cột, không tạo bảng mới)."""
+    global _SESSION_PROCTORING_COLS_ENSURED, _SESSION_COLS_RETRY_AFTER
+    if _SESSION_PROCTORING_COLS_ENSURED:
+        return True
+    now_mono = time.monotonic()
+    if now_mono < _SESSION_COLS_RETRY_AFTER:
+        return False
+    conn = None
+    cursor = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        ddl_statements = [
+            "IF COL_LENGTH('ExamSessions', 'face_embedding') IS NULL ALTER TABLE ExamSessions ADD face_embedding NVARCHAR(MAX) NULL;",
+            "IF COL_LENGTH('ExamSessions', 'baseline_face_url') IS NULL ALTER TABLE ExamSessions ADD baseline_face_url NVARCHAR(500) NULL;",
+            "IF COL_LENGTH('ExamSessions', 'face_verified_at') IS NULL ALTER TABLE ExamSessions ADD face_verified_at DATETIME2 NULL;",
+            "IF COL_LENGTH('ExamSessions', 'last_unlocked_at') IS NULL ALTER TABLE ExamSessions ADD last_unlocked_at DATETIME2 NULL;",
+            "IF COL_LENGTH('ExamSessions', 'tab_warned') IS NULL ALTER TABLE ExamSessions ADD tab_warned BIT DEFAULT 0 NOT NULL;",
+        ]
+        for stmt in ddl_statements:
+            cursor.execute(stmt)
+        conn.commit()
+        _SESSION_PROCTORING_COLS_ENSURED = True
+        return True
+    except Exception:
+        # Cho phép unit test mock DB hoặc môi trường chưa có SQL Server tiếp tục chạy nhanh mà không bị timeout lặp
+        _SESSION_COLS_RETRY_AFTER = time.monotonic() + 60.0
+        return False
+    finally:
+        if cursor:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def save_session_face_baseline(
+    session_id: int,
+    face_embedding: Any,
+    baseline_face_url: Optional[str] = None,
+) -> bool:
+    """Lưu vector đặc trưng khuôn mặt (SFace 128-D) và ảnh xác thực check-in vào ExamSessions."""
+    if not ensure_session_proctoring_columns():
+        return False
+    emb_json = (
+        face_embedding
+        if isinstance(face_embedding, str)
+        else json.dumps(list(face_embedding))
+    )
+    now_vn = get_current_vn_time()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE ExamSessions
+            SET face_embedding = ?,
+                baseline_face_url = COALESCE(?, baseline_face_url),
+                face_verified_at = ?
+            WHERE session_id = ?
+            """,
+            (emb_json, baseline_face_url, now_vn, session_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def get_session_face_baseline(session_id: int) -> Optional[Dict[str, Any]]:
+    """Truy vấn thông tin sinh trắc học & trạng thái nhắc nhở/mở khóa của phiên thi."""
+    if not ensure_session_proctoring_columns():
+        return None
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT session_id, room_id, student_id, status,
+                   face_embedding, baseline_face_url, face_verified_at,
+                   last_unlocked_at, tab_warned
+            FROM ExamSessions
+            WHERE session_id = ?
+            """,
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        emb_raw = row[4]
+        emb_list: Optional[List[float]] = None
+        if isinstance(emb_raw, str) and emb_raw.strip():
+            try:
+                parsed = json.loads(emb_raw)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    emb_list = [float(x) for x in parsed]
+            except Exception:
+                emb_list = None
+        return {
+            "session_id": row[0],
+            "room_id": row[1],
+            "student_id": row[2],
+            "status": row[3],
+            "embedding": emb_list,
+            "baseline_face_url": row[5],
+            "face_verified_at": row[6],
+            "last_unlocked_at": row[7],
+            "tab_warned": bool(row[8]) if row[8] is not None else False,
+        }
+    except Exception:
+        return None
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def mark_session_tab_warned(session_id: int) -> bool:
+    """Đánh dấu sinh viên đã sử dụng lượt nhắc nhở thoát tab lần 1 để F5 không reset lượt nhắc."""
+    if not ensure_session_proctoring_columns():
+        return False
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "UPDATE ExamSessions SET tab_warned = 1 WHERE session_id = ?",
+            (session_id,),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def record_session_unlock(session_id: int) -> bool:
+    """Mở khóa phiên thi và ghi nhận mốc thời gian last_unlocked_at để đếm vi phạm chu kỳ mới."""
+    if not ensure_session_proctoring_columns():
+        return False
+    now_vn = get_current_vn_time()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE ExamSessions
+            SET status = 'active',
+                last_unlocked_at = ?
+            WHERE session_id = ?
+            """,
+            (now_vn, session_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        cursor.close()
+        conn.close()
 
 def get_session_by_id(session_id: int) -> Optional[Dict]:
     conn = get_db_connection()

@@ -189,6 +189,8 @@ export default function InstructorWaitingRoomView({
               : 'absent',
           joinedAt: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : undefined,
           cameraReady: Boolean(a.camera_ready),
+          faceVerified: Boolean(a.face_verified),
+          baselineFaceUrl: a.baseline_face_url || null,
         }));
 
         const sessionType = String(data.session_type || '').toUpperCase();
@@ -1288,7 +1290,20 @@ export default function InstructorWaitingRoomView({
                       <td className="px-4 py-3 font-mono font-bold text-slate-900 dark:text-white">
                         <span className="bg-slate-100 border border-slate-200 px-2 py-0.5 rounded text-xs dark:bg-white/10 dark:border-white/10">{a.studentId}</span>
                       </td>
-                      <td className="px-4 py-3 font-bold text-slate-900 dark:text-white">{a.studentName}</td>
+                      <td className="px-4 py-3 font-bold text-slate-900 dark:text-white">
+                        <div className="flex items-center gap-2">
+                          <span>{a.studentName}</span>
+                          {a.faceVerified && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+                              title="Sinh viên đã hoàn tất xác thực khuôn mặt sinh trắc học AI"
+                            >
+                              <ShieldCheck className="h-3 w-3" />
+                              Face ID
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-4 py-3 font-mono text-[11px] text-slate-500">{a.studentEmail}</td>
                       <td className="px-4 py-3 text-center">
                         {a.status === 'pending_late' ? (

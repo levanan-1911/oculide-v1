@@ -4,6 +4,20 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import StudentDetailModal, { StudentDetailInfo } from '@/components/instructor/monitoring/StudentDetailModal';
 import { MonitoringProvider, useMonitoring } from '@/components/instructor/monitoring/MonitoringContext';
+import InstructorMonitoringPage from '@/app/instructor/monitoring/page';
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  useSearchParams: () => new URLSearchParams('room=ROOM99'),
+}));
+
+vi.mock('@/hooks/useLiveKitRoom', () => ({
+  useLiveKitRoom: () => ({
+    connectionState: 'connected',
+    remoteTracks: {},
+    participantTracks: {},
+  }),
+}));
 
 vi.mock('@/components/livekit/LiveKitVideoFeed', () => ({
   default: ({ className }: { className?: string }) => (
@@ -368,5 +382,153 @@ describe('Instructor Monitoring & Vietnamese Violation Labels', () => {
       expect(onCapture).toHaveBeenCalledWith(sampleStudent, 'data:image/jpeg;base64,evidenceFrame');
       expect(screen.getByText('Đã chụp khung hình thực tế và lưu bằng chứng vào hệ thống!')).toBeInTheDocument();
     });
+  });
+
+  it('StudentDetailModal displays separate sessionStateText and latestAlertText when provided', () => {
+    render(
+      <StudentDetailModal
+        isOpen={true}
+        onClose={vi.fn()}
+        student={{
+          ...sampleStudent,
+          status: 'warning',
+          statusText: 'Cảnh báo: Chuyển tab / Cửa sổ khác',
+          sessionStateText: 'Đang làm bài',
+          latestAlertText: 'Cảnh báo: Chuyển tab / Cửa sổ khác',
+          passedCases: '1/3 câu · 3.3đ (2 lần)',
+        }}
+        sessionType="EXAM"
+        requireCamera={true}
+        onSendNotice={vi.fn()}
+        onRecordViolation={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('1/3 câu · 3.3đ (2 lần)')).toBeInTheDocument();
+    expect(screen.getByText('Đang làm bài')).toBeInTheDocument();
+    expect(screen.getByText('Cảnh báo: Chuyển tab / Cửa sổ khác')).toBeInTheDocument();
+  });
+
+  it('InstructorMonitoringPage shows both progress and session status on grid cards without false absent label on warning', async () => {
+    const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+    const payload = btoa(
+      JSON.stringify({
+        sub: '9',
+        role: 'instructor',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      })
+    );
+    localStorage.setItem('oculide_token', `${header}.${payload}.sig`);
+
+    const nowIso = new Date().toISOString();
+    const endIso = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/rooms/lobby/ROOM99')) {
+        return new Response(
+          JSON.stringify({
+            room_id: 99,
+            room_code: 'ROOM99',
+            room_name: 'Kiểm tra Lập trình',
+            room_type: 'exam',
+            status: 'in_progress',
+            is_active: true,
+            duration_minutes: 60,
+            start_time: nowIso,
+            end_time: endIso,
+            class_code: 'CS224',
+            class_name: 'Lập trình cơ sở',
+            attendees: [
+              {
+                student_id: '29211159451',
+                user_id: 201,
+                student_name: 'Lê Văn An',
+                status: 'waiting',
+                joined_at: nowIso,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/violations/room/99')) {
+        return new Response(
+          JSON.stringify([
+            {
+              violation_id: 901,
+              student_id: 201,
+              student_code: '29211159451',
+              student_name: 'Lê Văn An',
+              violation_type: 'tab_switch',
+              severity: 'high',
+              description: 'Rời cửa sổ làm bài',
+              detected_at: nowIso,
+              review_status: 'pending',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/rooms/99/scoreboard')) {
+        return new Response(
+          JSON.stringify([
+            {
+              student_id: 201,
+              solved_questions: 1,
+              total_questions: 3,
+              total_submissions: 2,
+              score_scale_10: 3.3,
+              last_submission_time: nowIso,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/rooms')) {
+        return new Response(
+          JSON.stringify([
+            {
+              room_id: 99,
+              room_code: 'ROOM99',
+              room_name: 'Kiểm tra Lập trình',
+              room_type: 'exam',
+              status: 'in_progress',
+              is_active: true,
+              duration_minutes: 60,
+              start_time: nowIso,
+              end_time: endIso,
+              class_code: 'CS224',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/me')) {
+        return new Response(JSON.stringify({ user_id: 9, role: 'instructor' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    render(
+      <MonitoringProvider>
+        <InstructorMonitoringPage />
+      </MonitoringProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('1/3 câu · 3.3đ (2 lần)')).toBeInTheDocument();
+      expect(screen.getByText('Đang làm bài')).toBeInTheDocument();
+      expect(screen.getByText('Cảnh báo: Chuyển tab / Cửa sổ khác')).toBeInTheDocument();
+    });
+
+    expect(screen.queryByText('Sinh viên chưa vào phòng')).not.toBeInTheDocument();
+    expect(screen.getByText('Đang chờ tín hiệu Camera / Màn hình...')).toBeInTheDocument();
   });
 });

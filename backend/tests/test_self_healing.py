@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from main import app
 from core.database import ping_database
 from services.docker_sandbox_service import sandbox_service
-from tasks.cleanup_tasks import reap_stuck_submissions, reap_orphaned_sandbox_containers
+from tasks.cleanup_tasks import auto_close_expired_rooms, reap_stuck_submissions, reap_orphaned_sandbox_containers
 
 client = TestClient(app)
 
@@ -136,3 +136,28 @@ def test_reap_stuck_submissions_max_retries_fail():
         assert mock_mark_failed.called
         assert mock_log.called
         assert mock_redis.publish.called  # Bắn event thông báo failed qua ws_updates
+
+
+def test_auto_close_expired_rooms_marks_completed_and_inactive():
+    """auto_close_expired_rooms phải đồng thời đóng is_active = 0 và status = 'completed'."""
+    from contextlib import contextmanager
+
+    fake_cursor = MagicMock()
+    executed_sqls = []
+    fake_cursor.execute.side_effect = lambda sql, *args, **kwargs: executed_sqls.append(sql)
+    fake_cursor.rowcount = 2
+
+    @contextmanager
+    def _fake_cursor(commit=True):
+        yield fake_cursor
+
+    with patch("tasks.cleanup_tasks.get_db_cursor", _fake_cursor):
+        closed = auto_close_expired_rooms()
+
+    assert closed == 2
+    assert len(executed_sqls) == 1
+    assert "is_active = 0" in executed_sqls[0]
+    assert "status = CASE" in executed_sqls[0]
+    assert "'completed'" in executed_sqls[0]
+    assert "end_time < GETDATE()" in executed_sqls[0]
+

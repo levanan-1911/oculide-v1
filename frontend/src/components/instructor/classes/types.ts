@@ -111,6 +111,8 @@ export interface RoomAttendee {
   status: 'waiting' | 'in_exam' | 'absent' | 'late' | 'pending_late';
   joinedAt?: string;
   cameraReady?: boolean;
+  faceVerified?: boolean;
+  baselineFaceUrl?: string | null;
 }
 
 export interface ScheduleSessionItem {

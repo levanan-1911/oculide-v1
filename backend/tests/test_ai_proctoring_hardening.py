@@ -587,3 +587,159 @@ def test_ide_telemetry_warns_first_before_recording_violation():
             assert recorded[0]["severity"] == "medium"
     finally:
         _IDE_BURST_WARNED_SESSIONS.pop(session_id, None)
+
+
+def test_custom_yolo_earphone_and_smartwatch_detection():
+    from types import SimpleNamespace
+
+    det = BackendDetector(enable_yolo=False)
+
+    class _Scalar:
+        def __init__(self, v):
+            self._v = v
+
+        def item(self):
+            return self._v
+
+    class _Xyxy:
+        def __init__(self, coords):
+            self._coords = coords
+
+        def tolist(self):
+            return self._coords
+
+    class _FakeBox:
+        def __init__(self, cls_id, conf, coords):
+            self.cls = [_Scalar(cls_id)]
+            self.conf = [_Scalar(conf)]
+            self.xyxy = [_Xyxy(coords)]
+
+    class _FakeCustomYolo:
+        names = {
+            0: "person",
+            1: "cell_phone",
+            2: "earphone",
+            3: "smartwatch",
+            4: "book",
+            5: "laptop",
+        }
+
+        def predict(self, frame, **kwargs):
+            all_boxes = [
+                _FakeBox(0, 0.91, [120, 40, 420, 460]),   # person -> ignored in prohibited objects, returned by detect_people
+                _FakeBox(2, 0.72, [20, 20, 80, 80]),     # earphone -> suspicious_object (NOT phone_detected)
+                _FakeBox(3, 0.65, [100, 50, 150, 110]),  # smartwatch -> suspicious_object
+                _FakeBox(5, 0.80, [0, 0, 639, 479]),     # full-frame laptop background (>85%) -> ignored
+            ]
+            cls_filter = kwargs.get("classes")
+            if cls_filter is not None:
+                all_boxes = [b for b in all_boxes if b.cls[0].item() in cls_filter]
+            return [SimpleNamespace(boxes=all_boxes)]
+
+    det.custom_yolo_model = _FakeCustomYolo()
+    scene = _make_scene(120, 50, seed=11)
+    with patch.object(det, "detect_faces", return_value={"face_detected": True, "face_count": 1, "looking_at_screen": True, "head_on_screen": True, "head_pose": {"pitch": 0, "yaw": 0, "roll": 0}, "method": "mediapipe_facemesh"}), \
+         patch.object(det, "extract_face_embedding", return_value={}):
+        res = det.process_frame(scene)
+
+    detected_names = [o["class_name"] for o in res["detected_objects"]]
+    assert detected_names == ["earphone", "smartwatch"]
+    vtypes = [v["type"] for v in res["violations"]]
+    assert vtypes == ["suspicious_object", "suspicious_object"]
+    assert all(v["severity"] == "high" for v in res["violations"])
+
+    people = det.detect_people(scene)
+    assert len(people) == 1
+    assert people[0]["confidence"] == 0.91
+
+
+def test_prepare_exam_dataset_helpers_and_notebook_json(tmp_path):
+    prep_path = os.path.abspath(os.path.join(backend_dir, "..", "scripts", "prepare_exam_dataset.py"))
+    spec = importlib.util.spec_from_file_location("prepare_exam_dataset", prep_path)
+    prep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prep)
+
+    assert prep._parse_bbox_to_yolo(
+        {"XMin": "0.2", "XMax": "0.6", "YMin": "0.1", "YMax": "0.5", "IsDepiction": "0", "IsGroupOf": "0", "IsInside": "0"},
+        1,
+    ) == (1, 0.4, 0.3, 0.4, 0.4)
+    assert prep._parse_bbox_to_yolo(
+        {"XMin": "0.2", "XMax": "0.6", "YMin": "0.1", "YMax": "0.5", "IsDepiction": "1", "IsGroupOf": "0", "IsInside": "0"},
+        1,
+    ) is None
+    assert prep._parse_bbox_to_yolo(
+        {"XMin": "0.2", "XMax": "0.201", "YMin": "0.1", "YMax": "0.5", "IsDepiction": "0", "IsGroupOf": "0", "IsInside": "0"},
+        1,
+    ) is None
+
+    yaml_out = prep.create_exam_dataset_yaml(tmp_path / "exam_dataset.yaml", tmp_path / "dataset")
+    yaml_text = yaml_out.read_text(encoding="utf-8")
+    assert "0: person" in yaml_text
+    assert "1: cell_phone" in yaml_text
+    assert "2: earphone" in yaml_text
+    assert "3: smartwatch" in yaml_text
+    assert "4: book" in yaml_text
+    assert "5: laptop" in yaml_text
+    assert "test: images/test" in yaml_text
+
+    nb_path = os.path.abspath(os.path.join(backend_dir, "..", "scripts", "oculide_colab_training.ipynb"))
+    nb_raw = open(nb_path, encoding="utf-8").read()
+    nb_data = json.loads(nb_raw)
+    assert nb_data["nbformat"] == 4 and len(nb_data["cells"]) >= 7
+    assert "evaluate_human_proctoring.py" in nb_raw
+
+
+def test_evaluate_human_proctoring_metrics_and_camera_checks(tmp_path):
+    eval_path = os.path.abspath(os.path.join(backend_dir, "..", "scripts", "evaluate_human_proctoring.py"))
+    spec = importlib.util.spec_from_file_location("evaluate_human_proctoring", eval_path)
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+
+    metrics = ev.compute_binary_verification_metrics(
+        y_true=[1, 1, 0, 0, 1],
+        scores=[0.62, 0.30, 0.41, 0.15, None],
+        threshold=0.36,
+    )
+    assert metrics["total_pairs"] == 5
+    assert metrics["detected_pairs"] == 4
+    assert metrics["failed_pairs"] == 1
+    assert metrics["tp"] == 1 and metrics["fn"] == 1 and metrics["fp"] == 1 and metrics["tn"] == 1
+    assert metrics["accuracy"] == 0.5
+    assert metrics["far"] == 0.5 and metrics["frr"] == 0.5
+
+    cam_report = ev.evaluate_camera_quality()
+    assert cam_report["all_passed"] is True
+    assert cam_report["passed_cases"] == 5
+
+    face_dummy = _make_scene(135, 35, seed=7)
+    assert ev.make_single_face_canvas(face_dummy).shape == (480, 640, 3)
+    assert ev.make_multi_face_composite(face_dummy, face_dummy).shape == (480, 640, 3)
+
+    img_dir = tmp_path / "images" / "test"
+    lbl_dir = tmp_path / "labels" / "test"
+    img_dir.mkdir(parents=True)
+    lbl_dir.mkdir(parents=True)
+    cv2.imwrite(str(img_dir / "one.jpg"), face_dummy)
+    cv2.imwrite(str(img_dir / "two.jpg"), face_dummy)
+    (lbl_dir / "one.txt").write_text("0 0.5 0.5 0.3 0.6\n", encoding="utf-8")
+    (lbl_dir / "two.txt").write_text("0 0.3 0.5 0.2 0.5\n0 0.7 0.5 0.2 0.5\n", encoding="utf-8")
+
+    class _FakeDet:
+        custom_yolo_model = object()
+        yolo_model = None
+
+        def __init__(self):
+            self._calls = 0
+
+        def detect_people(self, frame):
+            self._calls += 1
+            return [{"confidence": 0.9}] if self._calls == 1 else [{"confidence": 0.9}, {"confidence": 0.85}]
+
+        def detect_faces(self, frame):
+            return {"face_detected": True, "face_count": 1}
+
+    split_report = ev.evaluate_person_test_split(_FakeDet(), tmp_path, max_images=10)
+    assert split_report["skipped"] is False
+    assert split_report["images_evaluated"] == 2
+    assert split_report["yolo_person_image_recall"] == 1.0
+    assert split_report["yolo_multi_person_recall"] == 1.0

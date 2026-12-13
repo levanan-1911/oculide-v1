@@ -83,6 +83,22 @@ interface RoomOption {
   durationMinutes?: number;
 }
 
+const pickInitialRoomId = (rooms: RoomOption[]): number | 'all' => {
+  if (rooms.length === 0) return 'all';
+  if (typeof window !== 'undefined') {
+    const paramRoom = new URLSearchParams(window.location.search).get('room');
+    if (paramRoom) {
+      const matched = rooms.find(
+        (r) =>
+          String(r.room_code || '').toLowerCase() === paramRoom.toLowerCase() ||
+          String(r.room_id) === paramRoom
+      );
+      if (matched) return matched.room_id;
+    }
+  }
+  return rooms[0].room_id;
+};
+
 export default function InstructorReportsView() {
   const [classes, setClasses] = useState<ClassItem[]>([]);
   const [selectedClassId, setSelectedClassId] = useState<number | null>(null);
@@ -99,6 +115,8 @@ export default function InstructorReportsView() {
   const [selectedScoreBand, setSelectedScoreBand] = useState('all');
   const [scoreRangeFilter, setScoreRangeFilter] = useState<'all' | '0-4.9' | '5-7.9' | '8-10'>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'needs-review' | 'confirmed' | 'perfect'>('all');
+  const [scoreSortBy, setScoreSortBy] = useState<'score_desc' | 'violations_desc' | 'violations_asc'>('score_desc');
+  const [violationSortBy, setViolationSortBy] = useState<'violations_desc' | 'violations_asc' | 'default'>('violations_desc');
   const [searchQuery, setSearchQuery] = useState('');
   const [reviewingStudent, setReviewingStudent] = useState<StudentReportRecord | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -138,8 +156,14 @@ export default function InstructorReportsView() {
             if (typeof window !== 'undefined') {
               const urlParams = new URLSearchParams(window.location.search);
               const paramClassId = urlParams.get('class_id');
+              const paramClassCode = urlParams.get('class_code');
               if (paramClassId) {
                 const found = clsList.find((c) => c.class_id === Number(paramClassId));
+                if (found) initialClassId = found.class_id;
+              } else if (paramClassCode) {
+                const found = clsList.find(
+                  (c) => String(c.class_code || '').toLowerCase() === paramClassCode.toLowerCase()
+                );
                 if (found) initialClassId = found.class_id;
               }
               const paramTab = urlParams.get('tab');
@@ -199,7 +223,7 @@ export default function InstructorReportsView() {
             }));
           setEnrolledStudents([]);
           setClassRooms(unassignedRooms);
-          setSelectedRoomId(unassignedRooms.length > 0 ? unassignedRooms[0].room_id : 'all');
+          setSelectedRoomId(pickInitialRoomId(unassignedRooms));
           setClassRoomsClassId(selectedClassId);
           return;
         }
@@ -241,11 +265,7 @@ export default function InstructorReportsView() {
             })),
           ].sort((a, b) => b.room_id - a.room_id);
           setClassRooms(mappedRooms);
-          if (mappedRooms.length > 0) {
-            setSelectedRoomId(mappedRooms[0].room_id);
-          } else {
-            setSelectedRoomId('all');
-          }
+          setSelectedRoomId(pickInitialRoomId(mappedRooms));
         } else {
           setClassRooms([]);
           setSelectedRoomId('all');
@@ -451,6 +471,7 @@ export default function InstructorReportsView() {
           no_face_detected: 'Không thấy khuôn mặt',
           multiple_faces: 'Phát hiện nhiều người',
           multiple_people: 'Phát hiện nhiều người',
+          face_mismatch: 'Khuôn mặt không khớp (Nghi vấn thi hộ)',
           phone_detected: 'Phát hiện điện thoại',
           suspicious_object: 'Vật thể đáng ngờ',
           camera_blocked: 'Camera bị che khuất',
@@ -678,11 +699,51 @@ export default function InstructorReportsView() {
     );
   }, [records, selectedScoreBandInfo]);
 
-  // Sắp xếp bảng điểm từ cao xuống thấp
-  const sortedScoreRecords = useMemo(
-    () => [...records].sort((a, b) => b.finalScore - a.finalScore),
-    [records]
-  );
+  // Đếm & xếp hạng theo số lần vi phạm hợp lệ (bỏ qua lỗi đã bị bác bỏ; #1 = vi phạm nhiều nhất)
+  const getEffectiveViolationCount = (rec: StudentReportRecord) =>
+    rec.violations.filter((v) => v.status !== 'rejected').length;
+
+  const violationRankByStudentId = useMemo(() => {
+    const rankMap = new Map<string, number>();
+    const violators = records
+      .filter((r) => getEffectiveViolationCount(r) > 0)
+      .sort((a, b) => {
+        const diff = getEffectiveViolationCount(b) - getEffectiveViolationCount(a);
+        if (diff !== 0) return diff;
+        const confB = b.violations.filter((v) => v.status === 'confirmed').length;
+        const confA = a.violations.filter((v) => v.status === 'confirmed').length;
+        return confB - confA;
+      });
+    let currentRank = 0;
+    let prevCount = -1;
+    violators.forEach((rec, idx) => {
+      const cnt = getEffectiveViolationCount(rec);
+      if (cnt !== prevCount) {
+        currentRank = idx + 1;
+        prevCount = cnt;
+      }
+      rankMap.set(rec.id, currentRank);
+    });
+    return rankMap;
+  }, [records]);
+
+  // Sắp xếp bảng điểm (mặc định: điểm cao nhất -> hỗ trợ chuyển xếp hạng theo số lần vi phạm)
+  const sortedScoreRecords = useMemo(() => {
+    const copy = [...records];
+    if (scoreSortBy === 'violations_desc') {
+      return copy.sort((a, b) => {
+        const diff = getEffectiveViolationCount(b) - getEffectiveViolationCount(a);
+        return diff !== 0 ? diff : b.finalScore - a.finalScore;
+      });
+    }
+    if (scoreSortBy === 'violations_asc') {
+      return copy.sort((a, b) => {
+        const diff = getEffectiveViolationCount(a) - getEffectiveViolationCount(b);
+        return diff !== 0 ? diff : b.finalScore - a.finalScore;
+      });
+    }
+    return copy.sort((a, b) => b.finalScore - a.finalScore);
+  }, [records, scoreSortBy]);
 
   // Thống kê tổng hợp KPI
   const stats = useMemo(() => {
@@ -727,9 +788,9 @@ export default function InstructorReportsView() {
     };
   }, [records]);
 
-  // Lọc bảng điểm
+  // Lọc và xếp hạng danh sách vi phạm
   const filteredRecords = useMemo(() => {
-    return records.filter((r) => {
+    const matched = records.filter((r) => {
       const matchSearch =
         r.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
         r.id.toLowerCase().includes(searchQuery.toLowerCase());
@@ -746,7 +807,20 @@ export default function InstructorReportsView() {
       }
       return true;
     });
-  }, [records, searchQuery, statusFilter]);
+    if (violationSortBy === 'violations_desc') {
+      return [...matched].sort((a, b) => {
+        const diff = getEffectiveViolationCount(b) - getEffectiveViolationCount(a);
+        return diff !== 0 ? diff : a.id.localeCompare(b.id);
+      });
+    }
+    if (violationSortBy === 'violations_asc') {
+      return [...matched].sort((a, b) => {
+        const diff = getEffectiveViolationCount(a) - getEffectiveViolationCount(b);
+        return diff !== 0 ? diff : a.id.localeCompare(b.id);
+      });
+    }
+    return matched;
+  }, [records, searchQuery, statusFilter, violationSortBy]);
 
   // Xử lý thẩm định vi phạm AI (Duyệt từng sự cố)
   const handleResolveViolation = (
@@ -1664,13 +1738,25 @@ export default function InstructorReportsView() {
       {/* Tab Bảng điểm & Phổ điểm (Trái: Bảng điểm SV, Phải: Biểu đồ cột Phổ điểm) */}
       {activeReportTab === 'scores' && (() => {
         const q = searchQuery.trim().toLowerCase();
-        const scoreTableRows = selectedScoreStudents.filter((st) => {
-          if (scoreRangeFilter === '0-4.9' && !(st.finalScore >= 0 && st.finalScore < 5)) return false;
-          if (scoreRangeFilter === '5-7.9' && !(st.finalScore >= 5 && st.finalScore < 8)) return false;
-          if (scoreRangeFilter === '8-10' && !(st.finalScore >= 8 && st.finalScore <= 10)) return false;
-          if (!q) return true;
-          return st.name.toLowerCase().includes(q) || st.id.toLowerCase().includes(q);
-        });
+        const scoreTableRows = selectedScoreStudents
+          .filter((st) => {
+            if (scoreRangeFilter === '0-4.9' && !(st.finalScore >= 0 && st.finalScore < 5)) return false;
+            if (scoreRangeFilter === '5-7.9' && !(st.finalScore >= 5 && st.finalScore < 8)) return false;
+            if (scoreRangeFilter === '8-10' && !(st.finalScore >= 8 && st.finalScore <= 10)) return false;
+            if (!q) return true;
+            return st.name.toLowerCase().includes(q) || st.id.toLowerCase().includes(q);
+          })
+          .sort((a, b) => {
+            if (scoreSortBy === 'violations_desc') {
+              const diff = getEffectiveViolationCount(b) - getEffectiveViolationCount(a);
+              return diff !== 0 ? diff : b.finalScore - a.finalScore;
+            }
+            if (scoreSortBy === 'violations_asc') {
+              const diff = getEffectiveViolationCount(a) - getEffectiveViolationCount(b);
+              return diff !== 0 ? diff : b.finalScore - a.finalScore;
+            }
+            return b.finalScore - a.finalScore;
+          });
         const maxCount = Math.max(...scoreDistribution.map((item) => item.count), 1);
 
         return (
@@ -1720,17 +1806,29 @@ export default function InstructorReportsView() {
                     )}
                   </div>
 
-                  <select
-                    aria-label="Lọc theo khoảng điểm"
-                    value={scoreRangeFilter}
-                    onChange={(e) => setScoreRangeFilter(e.target.value as typeof scoreRangeFilter)}
-                    className="h-9 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 outline-none transition focus:border-slate-900 dark:focus:border-white focus:ring-1 focus:ring-slate-900 dark:focus:ring-white/20 cursor-pointer dark:border-white/10 dark:bg-neutral-950 dark:text-slate-200 sm:ml-auto"
-                  >
-                    <option value="all">Tất cả khoảng điểm ({selectedScoreStudents.length})</option>
-                    <option value="0-4.9">0 – 4.9 điểm</option>
-                    <option value="5-7.9">5.0 – 7.9 điểm</option>
-                    <option value="8-10">8.0 – 10 điểm</option>
-                  </select>
+                  <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                    <select
+                      aria-label="Sắp xếp bảng điểm"
+                      value={scoreSortBy}
+                      onChange={(e) => setScoreSortBy(e.target.value as typeof scoreSortBy)}
+                      className="h-9 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 outline-none transition focus:border-slate-900 dark:focus:border-white focus:ring-1 focus:ring-slate-900 dark:focus:ring-white/20 cursor-pointer dark:border-white/10 dark:bg-neutral-950 dark:text-slate-200"
+                    >
+                      <option value="score_desc">Sắp theo Điểm cao nhất</option>
+                      <option value="violations_desc">Xếp hạng vi phạm (#1 nhiều nhất)</option>
+                      <option value="violations_asc">Ít vi phạm nhất trước</option>
+                    </select>
+                    <select
+                      aria-label="Lọc theo khoảng điểm"
+                      value={scoreRangeFilter}
+                      onChange={(e) => setScoreRangeFilter(e.target.value as typeof scoreRangeFilter)}
+                      className="h-9 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 outline-none transition focus:border-slate-900 dark:focus:border-white focus:ring-1 focus:ring-slate-900 dark:focus:ring-white/20 cursor-pointer dark:border-white/10 dark:bg-neutral-950 dark:text-slate-200"
+                    >
+                      <option value="all">Tất cả khoảng điểm ({selectedScoreStudents.length})</option>
+                      <option value="0-4.9">0 – 4.9 điểm</option>
+                      <option value="5-7.9">5.0 – 7.9 điểm</option>
+                      <option value="8-10">8.0 – 10 điểm</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="rounded-md border border-slate-200 bg-white overflow-hidden shadow-2xs dark:border-white/10 dark:bg-slate-900">
@@ -1741,6 +1839,7 @@ export default function InstructorReportsView() {
                           <th className="px-4 py-3">MSSV</th>
                           <th className="px-4 py-3">Họ và Tên</th>
                           <th className="px-4 py-3 text-center">Điểm</th>
+                          <th className="px-4 py-3 text-center">Vi phạm (Hạng)</th>
                           <th className="px-4 py-3 text-center">Công bố</th>
                           <th className="px-4 py-3 text-right">Thao tác</th>
                         </tr>
@@ -1748,13 +1847,15 @@ export default function InstructorReportsView() {
                       <tbody className="divide-y divide-slate-200 dark:divide-white/5">
                         {scoreTableRows.length === 0 ? (
                           <tr>
-                            <td colSpan={5} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
+                            <td colSpan={6} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
                               Không có sinh viên nào phù hợp.
                             </td>
                           </tr>
                         ) : (
                           scoreTableRows.map((st) => {
                             const hasSub = submissions.some((s) => (s.student_code || `SV-${s.student_id}`) === st.id);
+                            const vCount = getEffectiveViolationCount(st);
+                            const vRank = violationRankByStudentId.get(st.id);
                             return (
                               <tr key={st.id} className="transition hover:bg-slate-50/70 dark:hover:bg-white/[0.03]">
                                 <td className="px-4 py-3 font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">{st.id}</td>
@@ -1765,6 +1866,15 @@ export default function InstructorReportsView() {
                                   <span className="rounded px-2 py-0.5 text-xs font-mono font-bold bg-slate-100 text-slate-800 border border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10">
                                     {st.finalScore.toFixed(1)} / 10
                                   </span>
+                                </td>
+                                <td className="px-4 py-3 text-center whitespace-nowrap">
+                                  {vCount > 0 ? (
+                                    <span className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-mono font-bold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30">
+                                      {vRank ? `#${vRank} • ` : ''}{vCount} lỗi
+                                    </span>
+                                  ) : (
+                                    <span className="font-mono text-[11px] text-slate-400">0 lỗi</span>
+                                  )}
                                 </td>
                                 <td className="px-4 py-3 text-center whitespace-nowrap">
                                   <span
@@ -1911,15 +2021,27 @@ export default function InstructorReportsView() {
               ))}
             </div>
 
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Tìm MSSV hoặc Tên..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="h-9 w-full rounded-md border border-slate-300 bg-slate-50 pl-10 pr-3.5 text-xs text-slate-900 outline-none transition-all focus:border-slate-800 focus:bg-white placeholder:text-slate-400 dark:border-white/10 dark:bg-slate-800 dark:text-white sm:w-64"
-              />
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Sắp xếp xếp hạng vi phạm"
+                value={violationSortBy}
+                onChange={(e) => setViolationSortBy(e.target.value as typeof violationSortBy)}
+                className="h-9 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 outline-none transition focus:border-slate-800 cursor-pointer dark:border-white/10 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <option value="violations_desc">Xếp hạng: Vi phạm nhiều nhất (#1)</option>
+                <option value="violations_asc">Xếp hạng: Ít vi phạm nhất</option>
+                <option value="default">Thứ tự mặc định</option>
+              </select>
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Tìm MSSV hoặc Tên..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="h-9 w-full rounded-md border border-slate-300 bg-slate-50 pl-10 pr-3.5 text-xs text-slate-900 outline-none transition-all focus:border-slate-800 focus:bg-white placeholder:text-slate-400 dark:border-white/10 dark:bg-slate-800 dark:text-white sm:w-56"
+                />
+              </div>
             </div>
           </div>
 
@@ -1929,6 +2051,7 @@ export default function InstructorReportsView() {
               <table className="w-full text-left text-xs text-slate-600 dark:text-slate-300">
                 <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-mono font-bold text-[10px] tracking-wider dark:bg-slate-800/60 dark:border-white/10 dark:text-slate-400">
                   <tr>
+                    {isViolationsTab && <th className="px-4 py-3.5 text-center">Hạng</th>}
                     <th className="px-5 py-3.5">MSSV</th>
                     <th className="px-5 py-3.5">Họ và Tên</th>
                     <th className="px-5 py-3.5 text-center">Nộp bài</th>
@@ -1942,7 +2065,7 @@ export default function InstructorReportsView() {
                 <tbody className="divide-y divide-slate-200 dark:divide-white/5">
                   {filteredRecords.length === 0 ? (
                     <tr>
-                      <td colSpan={isViolationsTab ? 5 : 7} className="py-12 text-center text-slate-400 dark:text-slate-500">
+                      <td colSpan={isViolationsTab ? 6 : 7} className="py-12 text-center text-slate-400 dark:text-slate-500">
                         Không tìm thấy sinh viên nào phù hợp với bộ lọc.
                       </td>
                     </tr>
@@ -1951,6 +2074,8 @@ export default function InstructorReportsView() {
                       const pendingViolations = st.violations.filter((v) => v.status === 'pending');
                       const confirmedViolations = st.violations.filter((v) => v.status === 'confirmed');
                       const rejectedViolations = st.violations.filter((v) => v.status === 'rejected');
+                      const effectiveCount = getEffectiveViolationCount(st);
+                      const violationRank = violationRankByStudentId.get(st.id);
                       const hasPending = pendingViolations.length > 0;
                       const penaltyDeducted = (st.testScore - st.finalScore).toFixed(1);
 
@@ -1959,6 +2084,24 @@ export default function InstructorReportsView() {
                           key={st.id}
                           className="transition hover:bg-slate-50/70 dark:hover:bg-white/[0.03]"
                         >
+                          {/* Cột 0: Hạng vi phạm */}
+                          {isViolationsTab && (
+                            <td className="px-4 py-4 text-center whitespace-nowrap">
+                              {violationRank ? (
+                                <span
+                                  className={`inline-flex items-center justify-center rounded px-2 py-0.5 font-mono text-[11px] font-bold border ${
+                                    violationRank === 1
+                                      ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-300'
+                                      : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300'
+                                  }`}
+                                >
+                                  #{violationRank} ({effectiveCount})
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[11px] text-slate-400">—</span>
+                              )}
+                            </td>
+                          )}
                           {/* Cột 1: MSSV */}
                           <td className="px-5 py-4 font-mono font-bold text-slate-900 dark:text-white">
                             {st.id}

@@ -196,6 +196,7 @@ export function MonitoringProvider({ children }: { children: React.ReactNode }) 
               no_face_detected: 'Không thấy khuôn mặt',
               multiple_faces: 'Nhiều khuôn mặt',
               multiple_people: 'Nhiều người trong khung hình',
+              face_mismatch: 'Khuôn mặt không khớp (Nghi vấn thi hộ)',
               tab_switch: 'Chuyển tab / Cửa sổ khác',
               fullscreen_exit: 'Thoát toàn màn hình',
               copy_paste: 'Dán mã nguồn (Paste)',

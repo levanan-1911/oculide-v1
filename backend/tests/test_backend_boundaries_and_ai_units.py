@@ -271,3 +271,44 @@ def test_ut_ai_dhash_risk_weights_redis_outage_and_independent_cooldowns(monkeyp
         )
         assert res["status"] == "completed"
         assert any(v["violation_type"] == "camera_blocked" for v in created)
+
+
+def test_scoreboard_returns_total_questions_and_scale10():
+    from contextlib import contextmanager
+    from database import scoreboard_db
+
+    fake_cursor = MagicMock()
+    executed_sqls = []
+    fake_cursor.execute.side_effect = lambda sql, *args, **kwargs: executed_sqls.append(sql)
+    fake_cursor.fetchone.return_value = (30.0, 3)
+    fake_cursor.description = [
+        ("student_id",),
+        ("username",),
+        ("student_name",),
+        ("student_code",),
+        ("total_score",),
+        ("solved_questions",),
+        ("total_submissions",),
+        ("last_submission_time",),
+    ]
+    fake_cursor.fetchall.return_value = [
+        (201, "anle", "Lê Văn An", "29211159451", 10.0, 1, 2, "2026-12-12T10:00:00"),
+        (202, "sv2", "Nguyễn Văn B", "29211159452", 0.0, 0, 0, None),
+    ]
+
+    @contextmanager
+    def _fake_cursor(commit=False):
+        yield fake_cursor
+
+    with patch.object(scoreboard_db, "get_db_cursor", _fake_cursor):
+        board = scoreboard_db.get_room_scoreboard(99)
+
+    assert "NULLIF(q_tpl.total_q, 0)" in executed_sqls[0]
+    assert len(board) == 2
+    assert board[0]["total_questions"] == 3
+    assert board[0]["max_room_points"] == 30.0
+    assert board[0]["score_scale_10"] == 3.3
+    assert board[0]["solved_questions"] == 1
+    assert board[1]["total_questions"] == 3
+    assert board[1]["score_scale_10"] == 0.0
+

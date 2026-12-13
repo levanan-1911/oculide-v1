@@ -286,7 +286,7 @@ export default function StudentDeviceCheckPage() {
           person_boxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number }>;
         }>("/api/v1/violations/verify-face", {
           method: "POST",
-          body: JSON.stringify({ snapshot_data: b64 }),
+          body: JSON.stringify({ snapshot_data: b64, enroll: false }),
         });
         if (!cancelled && res) {
           setPersonBoxes(Array.isArray(res.person_boxes) ? res.person_boxes : []);
@@ -333,12 +333,18 @@ export default function StudentDeviceCheckPage() {
         face_count: number;
         person_count?: number;
         person_boxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number }>;
+        baseline_enrolled?: boolean;
+        baseline_face_url?: string | null;
         message: string;
       }>(
         "/api/v1/violations/verify-face",
         {
           method: "POST",
-          body: JSON.stringify({ snapshot_data: b64 }),
+          body: JSON.stringify({
+            snapshot_data: b64,
+            room_id: sessionInfo?.roomId || undefined,
+            enroll: true,
+          }),
         }
       );
 
@@ -357,7 +363,11 @@ export default function StudentDeviceCheckPage() {
             const curParsed = JSON.parse(curSaved);
             sessionStorage.setItem(
               "oculide_student_pending_exam",
-              JSON.stringify({ ...curParsed, faceVerified: true })
+              JSON.stringify({
+                ...curParsed,
+                faceVerified: true,
+                baselineFaceUrl: res.baseline_face_url || curParsed.baselineFaceUrl,
+              })
             );
           }
         } catch {}

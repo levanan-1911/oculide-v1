@@ -10,6 +10,8 @@ export interface LiveProctoringConfigState {
   aiFaceDetection: boolean;
   aiObjectDetection: boolean;
   requireScreenShare: boolean;
+  autoLock?: boolean;
+  maxTabSwitches?: number;
 }
 
 interface ExemptStudentItem {
@@ -40,6 +42,14 @@ export default function LiveRoomConfigModal({
   onSaveConfig,
   onRevokeExempt,
 }: LiveRoomConfigModalProps) {
+  const resolveInitialThreshold = () =>
+    initialConfig.maxTabSwitches && initialConfig.maxTabSwitches < 999
+      ? initialConfig.maxTabSwitches
+      : 3;
+
+  const [thresholdInput, setThresholdInput] = useState<string>(() =>
+    String(resolveInitialThreshold())
+  );
   const [config, setConfig] = useState<LiveProctoringConfigState>({
     requireCamera: Boolean(initialConfig.requireCamera),
     lockdownFullscreen: Boolean(initialConfig.lockdownFullscreen),
@@ -47,12 +57,16 @@ export default function LiveRoomConfigModal({
     aiFaceDetection: Boolean(initialConfig.aiFaceDetection),
     aiObjectDetection: Boolean(initialConfig.aiObjectDetection),
     requireScreenShare: Boolean(initialConfig.requireScreenShare),
+    autoLock: initialConfig.autoLock ?? true,
+    maxTabSwitches: resolveInitialThreshold(),
   });
 
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
+      const nextThreshold = resolveInitialThreshold();
+      setThresholdInput(String(nextThreshold));
       setConfig({
         requireCamera: Boolean(initialConfig.requireCamera),
         lockdownFullscreen: Boolean(initialConfig.lockdownFullscreen),
@@ -60,6 +74,8 @@ export default function LiveRoomConfigModal({
         aiFaceDetection: Boolean(initialConfig.aiFaceDetection),
         aiObjectDetection: Boolean(initialConfig.aiObjectDetection),
         requireScreenShare: Boolean(initialConfig.requireScreenShare),
+        autoLock: initialConfig.autoLock ?? true,
+        maxTabSwitches: nextThreshold,
       });
     }
     wasOpenRef.current = isOpen;
@@ -162,6 +178,53 @@ export default function LiveRoomConfigModal({
                 </label>
               );
             })}
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/60 p-3.5 dark:border-white/10 dark:bg-white/[0.03]">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.autoLock !== false}
+                  onChange={(e) =>
+                    setConfig((prev) => ({ ...prev, autoLock: e.target.checked }))
+                  }
+                  className="mt-0.5 h-4 w-4 accent-brand cursor-pointer"
+                />
+                <div>
+                  <p className="font-semibold text-slate-900 dark:text-white">
+                    Tạm khóa màn hình khi vượt ngưỡng vi phạm
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Mặc định khóa sau 3 lần vi phạm (và khóa ngay nếu phát hiện khuôn mặt xa lạ).
+                  </p>
+                </div>
+              </label>
+              {config.autoLock !== false && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">Ngưỡng:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={thresholdInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setThresholdInput(raw);
+                      if (raw.trim() !== '') {
+                        const parsed = Math.max(1, Math.min(20, Math.round(Number(raw) || 3)));
+                        setConfig((prev) => ({ ...prev, maxTabSwitches: parsed }));
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Math.max(1, Math.min(20, Math.round(Number(thresholdInput) || 3)));
+                      setThresholdInput(String(parsed));
+                      setConfig((prev) => ({ ...prev, maxTabSwitches: parsed }));
+                    }}
+                    className="h-8 w-16 rounded-md border border-slate-300 bg-white px-2 text-center font-mono text-xs font-bold text-slate-900 dark:border-white/10 dark:bg-neutral-900 dark:text-white"
+                  />
+                  <span className="text-[11px] text-slate-500">lần</span>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3.5 dark:border-amber-500/30 dark:bg-amber-500/10 space-y-2.5">

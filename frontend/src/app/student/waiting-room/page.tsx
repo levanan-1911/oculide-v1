@@ -28,6 +28,7 @@ import { fetchWithAuth, getAuthToken } from "@/services/apiClient";
 import { useLiveKitRoom } from "@/hooks/useLiveKitRoom";
 import LiveKitVideoFeed from "@/components/livekit/LiveKitVideoFeed";
 import { buildRoomWebSocketUrl } from "@/utils/websocket";
+import { resolveAutoLockPolicy } from "@/utils/proctoringCapture";
 
 interface PendingExamSession {
   roomId?: number;
@@ -149,10 +150,15 @@ export default function StudentWaitingRoomPage() {
         verified?: boolean;
         person_count?: number;
         person_boxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number }>;
+        baseline_face_url?: string | null;
         message?: string;
       }>("/api/v1/violations/verify-face", {
         method: "POST",
-        body: JSON.stringify({ snapshot_data: b64 }),
+        body: JSON.stringify({
+          snapshot_data: b64,
+          room_id: session?.roomId || undefined,
+          enroll: true,
+        }),
       });
 
       if (res) {
@@ -227,7 +233,7 @@ export default function StudentWaitingRoomPage() {
           person_boxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number }>;
         }>("/api/v1/violations/verify-face", {
           method: "POST",
-          body: JSON.stringify({ snapshot_data: b64 }),
+          body: JSON.stringify({ snapshot_data: b64, enroll: false }),
         });
         if (!cancelled && res) {
           setWaitingPersonBoxes(Array.isArray(res.person_boxes) ? res.person_boxes : []);
@@ -1117,13 +1123,28 @@ export default function StudentWaitingRoomPage() {
 
             <ul className="space-y-2 text-xs text-[#5A5555] dark:text-stone-300 leading-relaxed list-disc pl-4">
               <li>
-                Không được rời khỏi màn hình làm bài thi. Hành vi <strong>Chuyển Tab</strong> sẽ bị AI ghi nhận tự động.
+                Không được rời khỏi màn hình làm bài thi. <strong>Thoát tab lần đầu</strong> sẽ nhận nhắc nhở tức thì; từ <strong>lần thứ 2 trở đi</strong> hệ thống lập tức ghi nhận vi phạm.
               </li>
               <li>
                 Hệ thống <strong>cho phép sao chép và dán tối đa 5 dòng</strong> mỗi lần trong trình soạn code; dán vượt quá 5 dòng sẽ bị chặn và ghi nhận cảnh báo.
               </li>
               <li>
-                Nếu vi phạm quá <strong>3 lần</strong>, bài thi sẽ bị <strong>Treo máy</strong> và bắt buộc phải có Giảng viên phê duyệt mới được làm tiếp.
+                {(() => {
+                  const lockPol = resolveAutoLockPolicy(
+                    session?.roomType === "lab" ? "lab" : "exam",
+                    session?.proctoringConfig
+                  );
+                  if (!lockPol.isAutoLockEnabled) {
+                    return (
+                      <>Phòng đang ở chế độ thực hành không tự khóa theo số lần chuyển tab; tuy nhiên hành vi gian lận vẫn được lưu nhật ký gửi Giảng viên.</>
+                    );
+                  }
+                  return (
+                    <>
+                      Nếu vi phạm quá <strong>{lockPol.maxViolationsAllowed} lần</strong> (hoặc phát hiện <strong>khuôn mặt xa lạ</strong> không khớp người đã xác thực), bài thi sẽ bị <strong>Tạm khóa</strong> và cần Giảng viên mở khóa.
+                    </>
+                  );
+                })()}
               </li>
             </ul>
           </div>

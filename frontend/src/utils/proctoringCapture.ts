@@ -3,6 +3,7 @@ export interface ProctoringPolicyConfig {
   allowTabSwitch?: boolean;
   blockTabSwitch?: boolean;
   maxTabSwitches?: number | string | null;
+  maxViolationsAllowed?: number | string | null;
 }
 
 export interface AutoLockPolicy {
@@ -54,9 +55,13 @@ export function resolveAutoLockPolicy(
       config?.allowTabSwitch === false ||
       (roomType === "exam" && config?.allowTabSwitch !== true),
   );
-  const parsedMax = Number(config?.maxTabSwitches);
+  const rawMax =
+    config?.maxViolationsAllowed !== undefined && config?.maxViolationsAllowed !== null
+      ? config.maxViolationsAllowed
+      : config?.maxTabSwitches;
+  const parsedMax = Number(rawMax);
   const hasFiniteMax = Number.isFinite(parsedMax) && parsedMax > 0 && parsedMax < 999;
-  const maxViolationsAllowed = hasFiniteMax ? parsedMax : 5;
+  const maxViolationsAllowed = hasFiniteMax ? parsedMax : 3;
   const isDisabledByUnlimitedMax = Number.isFinite(parsedMax) && parsedMax >= 999;
   const isAutoLockEnabled =
     roomType !== "lab" &&
@@ -97,6 +102,21 @@ export function summarizeCountedViolations(rows: ViolationRecordLike[]): {
   }
 
   return { tabSwitchCount, pasteCount, aiViolationCount };
+}
+
+/**
+ * Counts non-rejected medium+ fullscreen_exit violations for auto-lock synchronization.
+ */
+export function countFullscreenExitViolations(rows: ViolationRecordLike[]): number {
+  let count = 0;
+  for (const row of rows) {
+    if (row.review_status === "rejected") continue;
+    if (String(row.severity || "").toLowerCase() === "low") continue;
+    if (row.violation_type === "fullscreen_exit") {
+      count++;
+    }
+  }
+  return count;
 }
 
 function drawFrameToJpegDataUrl(

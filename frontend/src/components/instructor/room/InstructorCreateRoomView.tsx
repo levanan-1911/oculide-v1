@@ -471,7 +471,8 @@ export default function InstructorCreateRoomView() {
   const [webAccessPolicy, setWebAccessPolicy] = useState<'strict' | 'whitelist' | 'open'>(
     queryType === 'exam' ? 'strict' : 'open'
   );
-  const [maxTabSwitches, setMaxTabSwitches] = useState<number>(queryType === 'exam' ? 5 : 999);
+  const [maxTabSwitches, setMaxTabSwitches] = useState<number>(queryType === 'exam' ? 3 : 999);
+  const [autoLockOnExceed, setAutoLockOnExceed] = useState<boolean>(queryType === 'exam');
 
   // Cập nhật cấu hình ràng buộc mặc định khi đổi loại phòng (Lab vs Midterm)
   const handleApplyPreset = (type: 'lab' | 'midterm') => {
@@ -493,12 +494,13 @@ export default function InstructorCreateRoomView() {
       setAutoPublishResults(true);
       setWebAccessPolicy('open');
       setMaxTabSwitches(999);
+      setAutoLockOnExceed(false);
     } else if (type === 'midterm') {
       setRoomTitle(`Thi Giữa Kỳ: ${classLabel} - Đánh giá năng lực giữa kỳ`);
       setDurationMinutes(60);
       setEndTime(calculateEndTime(startTime, 60));
       setSelectedTemplateId('none');
-      // Ràng buộc cho Giữa kỳ: Nghiêm ngặt nhưng tránh khóa oan quá sớm
+      // Ràng buộc cho Giữa kỳ: Nghiêm ngặt với ngưỡng mặc định 3 lần vi phạm
       setRequireCamera(true);
       setAiFaceDetection(true);
       setAiPhoneDetection(true);
@@ -506,7 +508,8 @@ export default function InstructorCreateRoomView() {
       setBlockTabSwitch(true);
       setAutoPublishResults(false);
       setWebAccessPolicy('strict');
-      setMaxTabSwitches(5);
+      setMaxTabSwitches(3);
+      setAutoLockOnExceed(true);
     }
   };
 
@@ -633,8 +636,9 @@ export default function InstructorCreateRoomView() {
           aiFaceDetection,
           aiObjectDetection: aiPhoneDetection,
           allowTabSwitch: !blockTabSwitch,
-          maxTabSwitches: blockTabSwitch ? (maxTabSwitches || 5) : 999,
-          autoLock: roomType !== 'lab' && blockTabSwitch,
+          maxTabSwitches: autoLockOnExceed && roomType !== 'lab' ? Math.max(1, Math.min(20, maxTabSwitches || 3)) : 999,
+          maxViolationsAllowed: autoLockOnExceed && roomType !== 'lab' ? Math.max(1, Math.min(20, maxTabSwitches || 3)) : 999,
+          autoLock: roomType !== 'lab' && autoLockOnExceed && blockTabSwitch,
           requireCamera,
           autoPublishResults,
           results_published: autoPublishResults,
@@ -1330,7 +1334,13 @@ export default function InstructorCreateRoomView() {
                   <input
                     type="checkbox"
                     checked={blockTabSwitch}
-                    onChange={(e) => setBlockTabSwitch(e.target.checked)}
+                    onChange={(e) => {
+                      setBlockTabSwitch(e.target.checked);
+                      if (e.target.checked && roomType !== 'lab' && maxTabSwitches >= 999) {
+                        setMaxTabSwitches(3);
+                        setAutoLockOnExceed(true);
+                      }
+                    }}
                     className="mt-0.5 rounded text-slate-900 focus:ring-slate-900 cursor-pointer"
                   />
                   <div>
@@ -1338,9 +1348,59 @@ export default function InstructorCreateRoomView() {
                       <Lock className="h-3.5 w-3.5 text-slate-700 dark:text-slate-300" />
                       Chặn Chuyển Tab Trình Duyệt
                     </span>
-                    <p className="text-[10.5px] text-slate-500 mt-0.5 leading-normal">Cảnh báo vi phạm ngay khi mở tab hoặc ứng dụng khác</p>
+                    <p className="text-[10.5px] text-slate-500 mt-0.5 leading-normal">Lần 1 nhắc nhở tức thì, từ lần 2 trở đi báo vi phạm ngay</p>
                   </div>
                 </label>
+
+                {roomType !== 'lab' && (
+                  <div className="sm:col-span-2 rounded-md border border-slate-300 bg-slate-50/70 p-3 dark:border-white/10 dark:bg-white/[0.03] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoLockOnExceed}
+                        onChange={(e) => setAutoLockOnExceed(e.target.checked)}
+                        className="mt-0.5 rounded text-slate-900 focus:ring-slate-900 cursor-pointer"
+                      />
+                      <div>
+                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 block">
+                          Tự động tạm khóa màn hình khi vượt ngưỡng vi phạm
+                        </span>
+                        <p className="text-[10.5px] text-slate-500 mt-0.5">
+                          Mặc định khóa sau <strong>3 lần</strong> vi phạm (hoặc ngay lập tức nếu AI phát hiện khuôn mặt xa lạ).
+                        </p>
+                      </div>
+                    </label>
+                    {autoLockOnExceed && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          Ngưỡng khóa:
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={20}
+                          value={maxTabSwitches <= 0 || maxTabSwitches >= 999 ? '' : maxTabSwitches}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            if (raw === '') {
+                              setMaxTabSwitches(0);
+                              return;
+                            }
+                            const val = Math.max(1, Math.min(20, Math.round(Number(raw) || 3)));
+                            setMaxTabSwitches(val);
+                          }}
+                          onBlur={() => {
+                            if (!maxTabSwitches || maxTabSwitches < 1 || maxTabSwitches >= 999) {
+                              setMaxTabSwitches(3);
+                            }
+                          }}
+                          className="h-8 w-16 rounded-md border border-slate-300 bg-white px-2 text-center font-mono text-xs font-bold text-slate-900 dark:border-white/10 dark:bg-neutral-900 dark:text-white"
+                        />
+                        <span className="text-[11px] text-slate-500">lần</span>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <label className={`sm:col-span-2 flex items-start gap-2.5 rounded-md border p-3 cursor-pointer transition ${
                   autoPublishResults

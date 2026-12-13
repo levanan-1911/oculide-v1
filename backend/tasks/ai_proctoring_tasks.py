@@ -25,7 +25,8 @@ project_root = os.path.abspath(os.path.join(current_dir, "..", ".."))
 if project_root not in sys.path:
     sys.path.append(project_root)
 
-from ai_workers.detector import proctor_detector
+from ai_workers.detector import FACE_SIMILARITY_THRESHOLD, proctor_detector
+from services.face_baseline_service import load_face_baseline_for_session
 
 
 def _dhash_hamming_distance(hash_a: Optional[str], hash_b: Optional[str]) -> int:
@@ -254,7 +255,10 @@ def analyze_frame(
         detected_objects = result.get("detected_objects", [])
         phone_objs = [
             o for o in detected_objects
-            if "phone" in o.get("class_name", "").lower() or "remote" in o.get("class_name", "").lower()
+            if (
+                ("phone" in o.get("class_name", "").lower() and "earphone" not in o.get("class_name", "").lower() and "headphone" not in o.get("class_name", "").lower())
+                or "remote" in o.get("class_name", "").lower()
+            )
         ]
         phone_history = session_state.get("phone_history", [])
         phone_history.append(1 if phone_objs else 0)
@@ -276,14 +280,15 @@ def analyze_frame(
 
         for obj in detected_objects:
             c_name = obj.get("class_name", "").lower()
-            if "book" in c_name or "laptop" in c_name or "tv" in c_name:
+            if any(k in c_name for k in ("book", "laptop", "tv", "monitor", "earphone", "headphone", "smartwatch", "watch")):
                 obj_key = f"obj_{c_name}_start"
                 if not session_state.get(obj_key):
                     session_state[obj_key] = now
                 elif now - session_state[obj_key] >= 3.0:
+                    sev = "high" if any(k in c_name for k in ("laptop", "tv", "monitor", "earphone", "headphone", "smartwatch", "watch")) else "medium"
                     if _add_violation_with_cooldown(
                         "suspicious_object",
-                        "high" if ("laptop" in c_name or "tv" in c_name) else "medium",
+                        sev,
                         f"Phát hiện vật thể khả nghi ({c_name}) duy trì trong khung hình camera",
                         cooldown_sec=30.0,
                     ):
@@ -470,6 +475,44 @@ def analyze_frame(
     else:
         session_state["no_face_start"] = None
         session_state["no_face_violation_triggered"] = False
+
+    # D1. Đối chiếu sinh trắc học 1:1 (chỉ chạy khi có đúng 1 khuôn mặt rõ, chính diện, không bị miễn cam; >=2 mặt cứ cảnh báo multiple_faces bình thường)
+    if face_count == 1 and not is_cam_off_or_covered and ai_face_enabled and not is_camera_exempt:
+        frame_emb = result.get("face_embedding")
+        is_frontal_face = bool(result.get("face_is_frontal", True))
+        is_pose_clear = abs(raw_yaw) <= 32.0 and -25.0 <= raw_pitch <= 25.0
+        is_lighting_usable = (not lighting.get("is_too_dark")) and (not lighting.get("is_overexposed"))
+        if frame_emb and is_frontal_face and is_pose_clear and is_lighting_usable:
+            unlock_grace_active = False
+            if r is not None:
+                try:
+                    unlock_grace_active = bool(r.get(f"face_unlock_grace:{session_id}"))
+                except Exception:
+                    unlock_grace_active = False
+
+            if not unlock_grace_active:
+                baseline_emb = session_state.get("face_baseline_emb")
+                if not baseline_emb:
+                    baseline_info = load_face_baseline_for_session(
+                        session_id=session_id,
+                        room_id=room_id,
+                        student_id=student_id,
+                    )
+                    if baseline_info and baseline_info.get("embedding"):
+                        baseline_emb = baseline_info["embedding"]
+                        session_state["face_baseline_emb"] = baseline_emb
+
+                if baseline_emb:
+                    sim_score = proctor_detector.compare_face_embeddings(baseline_emb, frame_emb)
+                    threshold = float(getattr(proctor_detector, "FACE_SIMILARITY_THRESHOLD", FACE_SIMILARITY_THRESHOLD))
+                    if sim_score is not None and sim_score < threshold:
+                        if _add_violation_with_cooldown(
+                            "face_mismatch",
+                            "critical",
+                            f"Phát hiện khuôn mặt xa lạ không khớp với thí sinh đã xác thực (Độ tương đồng: {sim_score:.2f} < {threshold:.2f}). Hệ thống đã chụp bằng chứng và tạm khóa bài thi.",
+                            cooldown_sec=10.0,
+                        ):
+                            attention_status = "violation"
 
     # D. Nhiều khuôn mặt trước camera (Dwell >= 3s HOẶC xuất hiện >= 3/5 khung hình gần nhất - chống chập chờn)
     multi_face_history = session_state.get("multi_face_history", [])
@@ -669,6 +712,7 @@ def analyze_frame(
                     "description": v.get("description"),
                     "snapshot_url": snapshot_url,
                     "detected_at": detected_iso,
+                    "session_locked": bool((created_vio or {}).get("session_locked")),
                     "violation": {
                         "violation_id": vio_id,
                         "session_id": session_id,
@@ -681,6 +725,17 @@ def analyze_frame(
                     },
                 }
                 r.publish("ws_updates", json.dumps(alert_event))
+                if (created_vio or {}).get("session_locked"):
+                    r.publish("ws_updates", json.dumps({
+                        "type": "session_locked",
+                        "room_id": room_id,
+                        "student_id": student_id,
+                        "session_id": session_id,
+                        "violation_type": v["type"],
+                        "reason": v.get("description") or "Bài thi đã bị tạm khóa tự động do vi phạm quy chế.",
+                        "snapshot_url": snapshot_url,
+                        "detected_at": detected_iso,
+                    }))
         except Exception as v_err:
             create_system_log(
                 log_level="error",

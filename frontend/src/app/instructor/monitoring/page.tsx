@@ -177,43 +177,48 @@ function InstructorMonitoringContent() {
             uniqueAttendeesMap.set(key, a);
           }
         }
-        const mappedAttendees = Array.from(uniqueAttendeesMap.values()).map((a: any) => ({
-          id: String(a.student_id),
-          userId: a.user_id,
-          name: a.student_name,
-          studentClass: data.class_code || 'Lớp học phần',
-          status: (a.status === 'completed' ? 'submitted' : a.status === 'locked' ? 'critical' : a.status === 'pending_late' ? 'warning' : 'normal') as 'normal' | 'warning' | 'critical' | 'submitted',
-          statusText:
+        const mappedAttendees = Array.from(uniqueAttendeesMap.values()).map((a: any) => {
+          const baseSessionText =
             a.status === 'locked'
               ? 'Đã bị khóa'
               : a.status === 'pending_late'
               ? 'Chờ duyệt vào trễ'
               : a.status === 'late'
-              ? 'Điểm danh muộn (Live)'
+              ? 'Điểm danh muộn'
               : a.status === 'waiting'
-              ? 'Đang làm bài (Live)'
+              ? 'Đang làm bài'
               : a.status === 'completed'
               ? 'Đã nộp bài'
-              : 'Vắng mặt',
-          isLate: a.status === 'late' || a.status === 'pending_late',
-          isLocked: a.status === 'locked',
-          isAbsent: a.status === 'absent',
-          violationsCount: 0,
-          entryTime: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : 'Chưa vào phòng',
-          fps: 0,
-          deviceInfo: 'Thiết bị thí sinh',
-          trustScore: 100,
-          activeApp: 'Oculide Exam IDE',
-          currentFile: 'main.cpp',
-          passedCases: '0 bài đạt',
-          gazeStatus: a.status === 'absent' ? 'Chưa kết nối' : 'Chờ tín hiệu AI',
-          faceDetected: 0,
-          codeSnippet: '// Đang đồng bộ từ trình soạn thảo của thí sinh...',
-          timeline: a.joined_at
-            ? [{ time: new Date(a.joined_at).toLocaleTimeString('vi-VN'), text: 'Đã vào phòng thi', type: 'info' as const }]
-            : [],
-          logs: [],
-        }));
+              : 'Vắng mặt';
+          return {
+            id: String(a.student_id),
+            userId: a.user_id,
+            name: a.student_name,
+            studentClass: data.class_code || 'Lớp học phần',
+            status: (a.status === 'completed' ? 'submitted' : a.status === 'locked' ? 'critical' : a.status === 'pending_late' ? 'warning' : 'normal') as 'normal' | 'warning' | 'critical' | 'submitted',
+            statusText: baseSessionText,
+            sessionStateText: baseSessionText,
+            latestAlertText: null as string | null,
+            isLate: a.status === 'late' || a.status === 'pending_late',
+            isLocked: a.status === 'locked',
+            isAbsent: a.status === 'absent',
+            violationsCount: 0,
+            entryTime: a.joined_at ? new Date(a.joined_at).toLocaleTimeString('vi-VN') : 'Chưa vào phòng',
+            fps: 0,
+            deviceInfo: 'Thiết bị thí sinh',
+            trustScore: 100,
+            activeApp: 'Oculide Exam IDE',
+            currentFile: 'main.cpp',
+            passedCases: '0 bài đạt',
+            gazeStatus: a.status === 'absent' ? 'Chưa kết nối' : 'Chờ tín hiệu AI',
+            faceDetected: 0,
+            codeSnippet: '// Đang đồng bộ từ trình soạn thảo của thí sinh...',
+            timeline: a.joined_at
+              ? [{ time: new Date(a.joined_at).toLocaleTimeString('vi-VN'), text: 'Đã vào phòng thi', type: 'info' as const }]
+              : [],
+            logs: [],
+          };
+        });
 
         const pendingLateFromApi = (data.attendees || [])
           .filter((a: any) => a.status === 'pending_late' && a.user_id)
@@ -237,8 +242,14 @@ function InstructorMonitoringContent() {
             return {
               ...m,
               violationsCount: Math.max(m.violationsCount || 0, old?.violationsCount || 0),
-              status: m.status === 'normal' && old?.status === 'warning' ? 'warning' : m.status,
-              statusText: m.status === 'normal' && old?.status === 'warning' ? old.statusText : m.statusText,
+              status: m.isLocked ? 'critical' : m.status === 'normal' && old?.status === 'warning' ? 'warning' : m.status,
+              sessionStateText: m.sessionStateText,
+              latestAlertText: m.status === 'submitted' ? null : (old?.latestAlertText ?? null),
+              statusText: m.isLocked
+                ? m.sessionStateText
+                : m.status === 'submitted'
+                ? m.sessionStateText
+                : (old?.latestAlertText || m.sessionStateText),
               gazeStatus: liveTelemetry?.gazeStatus || old?.gazeStatus || m.gazeStatus,
               faceDetected: liveTelemetry ? liveTelemetry.faceDetected : (old?.faceDetected ?? m.faceDetected),
               activeApp: liveTelemetry?.activeApp || old?.activeApp || m.activeApp,
@@ -336,6 +347,7 @@ function InstructorMonitoringContent() {
 
   // Filters & Search: Mặc định là 'active' (chỉ hiển thị sinh viên đang làm bài; sinh viên nộp bài xong sẽ ẩn khỏi lưới)
   const [statusFilter, setStatusFilter] = useState<'active' | 'warning' | 'submitted' | 'all'>('active');
+  const [sortOrder, setSortOrder] = useState<'stream' | 'violations_desc'>('stream');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSideTab, setActiveSideTab] = useState<'violations' | 'announcements' | 'chat'>('violations');
   const [realViolations, setRealViolations] = useState<ViolationAlert[] | null>(null);
@@ -395,6 +407,7 @@ function InstructorMonitoringContent() {
       camera_blocked: 'Che hoặc tắt camera',
       no_face_detected: 'Không thấy khuôn mặt',
       multiple_faces: 'Nhiều khuôn mặt',
+      face_mismatch: 'Khuôn mặt không khớp (Nghi vấn thi hộ)',
       tab_switch: 'Chuyển tab / Cửa sổ khác',
       fullscreen_exit: 'Thoát toàn màn hình',
       copy_paste: 'Dán mã nguồn (Paste)',
@@ -429,6 +442,7 @@ function InstructorMonitoringContent() {
           fetchWithAuth<Array<{
             student_id: number;
             solved_questions?: number;
+            total_questions?: number;
             total_submissions?: number;
             score_scale_10?: number;
             last_submission_time?: string | null;
@@ -444,11 +458,20 @@ function InstructorMonitoringContent() {
             const uid = Number(row.student_id);
             if (!uid) continue;
             const solved = Number(row.solved_questions ?? 0);
+            const totalQuestions = Number(row.total_questions ?? 0);
             const totalSubs = Number(row.total_submissions ?? 0);
             const scale10 = Number(row.score_scale_10 ?? 0).toFixed(1);
+            const passedText =
+              totalSubs > 0
+                ? totalQuestions > 0
+                  ? `${solved}/${totalQuestions} câu · ${scale10}đ (${totalSubs} lần)`
+                  : `${solved} câu · ${scale10}đ (${totalSubs} lần)`
+                : totalQuestions > 0
+                ? `0/${totalQuestions} câu đạt`
+                : '0 bài đạt';
             nextSb[uid] = {
-              passedText: totalSubs > 0 ? `${solved} câu (${totalSubs} lần nộp)` : '0 bài đạt',
-              summaryText: `Đã nộp ${totalSubs} lần · Đạt ${solved} câu (${scale10}/10đ)`,
+              passedText,
+              summaryText: `Đã nộp ${totalSubs} lần · Đạt ${solved}${totalQuestions > 0 ? `/${totalQuestions}` : ''} câu (${scale10}/10đ)`,
               lastTime: row.last_submission_time
                 ? new Date(row.last_submission_time).toLocaleTimeString('vi-VN')
                 : undefined,
@@ -612,13 +635,24 @@ function InstructorMonitoringContent() {
                   : cnt > 0
                   ? 'warning'
                   : 'normal';
-                const nextStatusText = hasOpenUnlock
+                const nextSessionState = hasOpenUnlock
                   ? 'Yêu cầu mở khóa'
-                  : cnt > 0 && latestLbl
-                  ? `Cảnh báo: ${latestLbl}`
-                  : cnt === 0 && s.statusText?.startsWith('Cảnh báo:')
-                  ? (s.isAbsent ? 'Vắng mặt' : 'Đang làm bài')
-                  : s.statusText;
+                  : nextLocked
+                  ? 'Đã bị khóa'
+                  : s.status === 'submitted'
+                  ? 'Đã nộp bài'
+                  : s.sessionStateText && !s.sessionStateText.startsWith('Cảnh báo:')
+                  ? s.sessionStateText
+                  : s.isAbsent
+                  ? 'Vắng mặt'
+                  : s.isLate
+                  ? 'Điểm danh muộn'
+                  : 'Đang làm bài';
+                const nextAlertText = cnt > 0 && latestLbl ? `Cảnh báo: ${latestLbl}` : null;
+                const nextStatusText =
+                  hasOpenUnlock || nextLocked || s.status === 'submitted'
+                    ? nextSessionState
+                    : nextAlertText || nextSessionState;
 
                 return {
                   ...s,
@@ -626,6 +660,8 @@ function InstructorMonitoringContent() {
                   violationsCount: cnt,
                   status: nextStatus,
                   statusText: nextStatusText,
+                  sessionStateText: nextSessionState,
+                  latestAlertText: nextAlertText,
                   passedCases: sb?.passedText || s.passedCases,
                   timeline: finalTimeline,
                 };
@@ -749,28 +785,73 @@ function InstructorMonitoringContent() {
                     activeApp: vType === 'tab_switch' ? 'Rời cửa sổ trình duyệt' : 'Thoát Fullscreen',
                   };
                 }
+                const lockNow = Boolean(msg.session_locked) || vType === 'face_mismatch';
                 setRealStudents((prev) =>
                   prev
                     ? prev.map((s) => {
                         if (s.userId !== vStudentId) return s;
                         const mergedTimeline = [nextEvt, ...(s.timeline || [])];
                         timelineByUidRef.current[vStudentId] = mergedTimeline;
+                        const locked = s.isLocked || lockNow;
                         return {
                           ...s,
-                          status: s.isLocked ? 'critical' : 'warning',
-                          statusText: s.isLocked ? s.statusText : `Cảnh báo: ${vLabel}`,
+                          isLocked: locked,
+                          status: locked ? 'critical' : 'warning',
+                          sessionStateText: locked
+                            ? 'Đã bị khóa'
+                            : s.sessionStateText && !s.sessionStateText.startsWith('Cảnh báo:')
+                            ? s.sessionStateText
+                            : s.isLate
+                            ? 'Điểm danh muộn'
+                            : 'Đang làm bài',
+                          latestAlertText: `Cảnh báo: ${vLabel}`,
+                          statusText: locked ? 'Đã bị khóa' : `Cảnh báo: ${vLabel}`,
                           violationsCount: (s.violationsCount || 0) + 1,
                           activeApp:
                             vType === 'tab_switch'
                               ? 'Rời cửa sổ trình duyệt'
                               : vType === 'fullscreen_exit'
                               ? 'Thoát Fullscreen'
+                              : vType === 'face_mismatch'
+                              ? 'Sai khuôn mặt (Đã khóa)'
                               : s.activeApp,
                           timeline: mergedTimeline,
                         };
                       })
                     : prev,
                 );
+                if (lockNow) {
+                  setUnlockNotice(
+                    `Cảnh báo khẩn: Đã tự động tạm khóa bài thi của SV #${vStudentId} (${vLabel})!`
+                  );
+                }
+              } else if (msg.type === 'session_locked' && msg.student_id) {
+                const lockedUid = Number(msg.student_id);
+                const lockText = String(msg.reason || 'Bài thi đã bị tạm khóa tự động do vi phạm quy chế.');
+                const lockEvt = {
+                  time: new Date().toLocaleTimeString('vi-VN'),
+                  text: `Tạm khóa tự động: ${lockText}`,
+                  type: 'critical' as const,
+                };
+                setRealStudents((prev) =>
+                  prev
+                    ? prev.map((s) => {
+                        if (s.userId !== lockedUid) return s;
+                        const mergedTimeline = [lockEvt, ...(s.timeline || [])];
+                        timelineByUidRef.current[lockedUid] = mergedTimeline;
+                        return {
+                          ...s,
+                          isLocked: true,
+                          status: 'critical',
+                          sessionStateText: 'Đã bị khóa',
+                          statusText: 'Đã bị khóa',
+                          latestAlertText: `Tạm khóa: ${lockText}`,
+                          timeline: mergedTimeline,
+                        };
+                      })
+                    : prev,
+                );
+                setUnlockNotice(`Bài thi của SV #${lockedUid} đã bị tạm khóa tự động!`);
               } else if (msg.type === 'support_request_alert' && msg.data) {
                 const req = msg.data;
                 const reqUid = Number(req.student_id);
@@ -808,6 +889,7 @@ function InstructorMonitoringContent() {
                             ...s,
                             isLocked: true,
                             status: 'critical',
+                            sessionStateText: 'Yêu cầu mở khóa',
                             statusText: 'Yêu cầu mở khóa',
                             timeline: mergedTimeline,
                           };
@@ -823,7 +905,14 @@ function InstructorMonitoringContent() {
                   prev
                     ? prev.map((s) =>
                         s.userId === unlockedUid
-                          ? { ...s, isLocked: false, status: 'normal', statusText: 'Đang làm bài (Live)' }
+                          ? {
+                              ...s,
+                              isLocked: false,
+                              status: 'normal',
+                              sessionStateText: 'Đang làm bài',
+                              latestAlertText: null,
+                              statusText: 'Đang làm bài',
+                            }
                           : s,
                       )
                     : prev,
@@ -901,7 +990,14 @@ function InstructorMonitoringContent() {
         prev
           ? prev.map((s) =>
               s.userId === targetUserId
-                ? { ...s, isLocked: false, status: 'normal', statusText: 'Đang làm bài (Live)' }
+                ? {
+                    ...s,
+                    isLocked: false,
+                    status: 'normal',
+                    sessionStateText: 'Đang làm bài',
+                    latestAlertText: null,
+                    statusText: 'Đang làm bài',
+                  }
                 : s,
             )
           : prev,
@@ -1022,11 +1118,26 @@ function InstructorMonitoringContent() {
     if (!realRoomId) return;
     setIsSavingConfig(true);
     try {
+      const payloadToSave = {
+        ...nextConfig,
+        maxViolationsAllowed:
+          nextConfig.autoLock === false
+            ? 999
+            : nextConfig.maxTabSwitches && nextConfig.maxTabSwitches < 999
+            ? nextConfig.maxTabSwitches
+            : 3,
+        maxTabSwitches:
+          nextConfig.autoLock === false
+            ? 999
+            : nextConfig.maxTabSwitches && nextConfig.maxTabSwitches < 999
+            ? nextConfig.maxTabSwitches
+            : 3,
+      };
       const res = await fetchWithAuth<{ proctoring_config?: any }>(
         `/api/v1/rooms/${realRoomId}/proctoring-config`,
         {
           method: 'PATCH',
-          body: JSON.stringify(nextConfig),
+          body: JSON.stringify(payloadToSave),
         }
       );
       setRequireCamera(nextConfig.requireCamera);
@@ -1136,6 +1247,25 @@ function InstructorMonitoringContent() {
 
   const camerasSource = realStudents ?? INITIAL_CAMERAS;
 
+  // Tính thứ hạng vi phạm (#1 = thí sinh có số lần vi phạm nhiều nhất)
+  const violationRankMap = useMemo(() => {
+    const rankMap = new Map<string, number>();
+    const violators = camerasSource
+      .filter((s) => (s.violationsCount || 0) > 0)
+      .sort((a, b) => (b.violationsCount || 0) - (a.violationsCount || 0));
+    let currentRank = 0;
+    let prevCount = -1;
+    violators.forEach((stu, idx) => {
+      const cnt = stu.violationsCount || 0;
+      if (cnt !== prevCount) {
+        currentRank = idx + 1;
+        prevCount = cnt;
+      }
+      rankMap.set(stu.userId ? `u-${stu.userId}` : `s-${stu.id}`, currentRank);
+    });
+    return rankMap;
+  }, [camerasSource]);
+
   const resolveStudentTracks = (student: (StudentDetailInfo & { userId?: number }) | null) => {
     if (!student || student.status === 'submitted') {
       return { camTrack: undefined, screenTrack: undefined };
@@ -1205,9 +1335,15 @@ function InstructorMonitoringContent() {
 
     return matched
       .map((student, index) => ({ student, index, priority: getPriority(student) }))
-      .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.index - b.index))
+      .sort((a, b) => {
+        if (sortOrder === 'violations_desc') {
+          const diffV = (b.student.violationsCount || 0) - (a.student.violationsCount || 0);
+          if (diffV !== 0) return diffV;
+        }
+        return a.priority !== b.priority ? a.priority - b.priority : a.index - b.index;
+      })
       .map((item) => item.student);
-  }, [camerasSource, searchQuery, statusFilter, participantTracks, remoteTracks]);
+  }, [camerasSource, searchQuery, statusFilter, sortOrder, participantTracks, remoteTracks]);
 
   const totalPages = Math.max(1, Math.ceil(filteredCameras.length / GRID_PAGE_SIZE));
   const safeCurrentPage = Math.min(currentPage, totalPages);
@@ -1599,15 +1735,27 @@ function InstructorMonitoringContent() {
               ))}
             </div>
 
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Tìm MSSV hoặc tên..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="h-9 w-full sm:w-56 rounded-md border border-slate-300 bg-slate-50 pl-10 pr-3.5 text-xs outline-none transition-colors focus:border-slate-600 focus:bg-white dark:border-white/10 dark:bg-neutral-950 dark:text-white placeholder:text-slate-400"
-              />
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Sắp xếp thí sinh"
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value as 'stream' | 'violations_desc')}
+                className="h-9 rounded-md border border-slate-300 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 outline-none focus:border-slate-600 focus:bg-white dark:border-white/10 dark:bg-neutral-950 dark:text-stone-200 cursor-pointer"
+              >
+                <option value="stream">Sắp theo tín hiệu Live</option>
+                <option value="violations_desc">Xếp hạng vi phạm (Nhiều nhất #1)</option>
+              </select>
+
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Tìm MSSV hoặc tên..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="h-9 w-full sm:w-56 rounded-md border border-slate-300 bg-slate-50 pl-10 pr-3.5 text-xs outline-none transition-colors focus:border-slate-600 focus:bg-white dark:border-white/10 dark:bg-neutral-950 dark:text-white placeholder:text-slate-400"
+                />
+              </div>
             </div>
           </div>
 
@@ -1757,6 +1905,35 @@ function InstructorMonitoringContent() {
                 student.userId &&
                   (activeRoomSession?.proctoringConfig as any)?.studentOverrides?.[String(student.userId)]?.cameraExempt
               );
+              const hasLiveStream = Boolean(camTrack || screenTrack);
+              const isInRoom = !student.isAbsent || hasLiveStream || Boolean(student.isLocked);
+              const rawSessionState =
+                student.sessionStateText && !student.sessionStateText.startsWith('Cảnh báo:')
+                  ? student.sessionStateText
+                  : student.statusText.startsWith('Cảnh báo:')
+                  ? (student.isLate ? 'Điểm danh muộn' : 'Đang làm bài')
+                  : student.statusText;
+              const effectiveSessionState = student.isLocked
+                ? (rawSessionState === 'Yêu cầu mở khóa' ? 'Yêu cầu mở khóa' : 'Đã bị khóa')
+                : isSubmitted
+                ? 'Đã nộp bài'
+                : !isInRoom
+                ? 'Vắng mặt'
+                : rawSessionState === 'Vắng mặt'
+                ? 'Đang làm bài'
+                : rawSessionState;
+              const latestAlertLabel =
+                student.latestAlertText ||
+                (student.statusText.startsWith('Cảnh báo:') ? student.statusText : null);
+              const sessionBadgeCls = student.isLocked
+                ? 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-700/50'
+                : isSubmitted
+                ? 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-700/50'
+                : !isInRoom
+                ? 'bg-slate-100 text-slate-600 border-slate-300 dark:bg-white/10 dark:text-stone-400 dark:border-white/10'
+                : effectiveSessionState.includes('Chờ duyệt')
+                ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-700/50'
+                : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-700/40';
 
               return (
                 <div
@@ -1828,9 +2005,13 @@ function InstructorMonitoringContent() {
                           <>
                             <Video className="h-8 w-8 text-slate-600 animate-pulse" />
                             <span className="text-[11px] font-mono text-slate-400">
-                              {student.statusText.includes('Live')
-                                ? 'Đang chờ tín hiệu Camera / Màn hình...'
-                                : 'Sinh viên chưa vào phòng'}
+                              {!isInRoom
+                                ? 'Sinh viên chưa vào phòng'
+                                : student.isLocked
+                                ? 'Bài thi đang tạm khóa — Chờ kết nối lại'
+                                : effectiveSessionState.includes('Chờ duyệt')
+                                ? 'Đang chờ giảng viên duyệt vào trễ...'
+                                : 'Đang chờ tín hiệu Camera / Màn hình...'}
                             </span>
                           </>
                         )}
@@ -1878,40 +2059,68 @@ function InstructorMonitoringContent() {
                       <span className="text-[11px] font-medium truncate font-sans">
                         {student.id} • {student.name}
                       </span>
-                      {hasAlert && (
-                        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-mono font-bold text-white shrink-0">
+                      {(student.violationsCount || 0) > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded bg-rose-900/90 px-1.5 py-0.5 text-[9px] font-mono font-bold text-white shrink-0">
+                          {violationRankMap.get(student.userId ? `u-${student.userId}` : `s-${student.id}`)
+                            ? `#${violationRankMap.get(student.userId ? `u-${student.userId}` : `s-${student.id}`)} • `
+                            : ''}
                           {student.violationsCount} vi phạm
                         </span>
                       )}
                     </div>
                   </div>
 
-                  {/* Trạng thái & Tác vụ nhanh */}
+                  {/* Tiến độ & Trạng thái */}
                   <div className="mt-2.5 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
-                      <span className="shrink-0 whitespace-nowrap text-stone-400 dark:text-stone-500 text-[10px]">Tiến độ / Trạng thái:</span>
-                      <div className="flex items-center gap-1.5 min-w-0 max-w-full">
-                        {(student.isLate || student.statusText.includes('muộn')) && (
-                          <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/50">
-                            Muộn
-                          </span>
-                        )}
-                        {isStudentCamExempt && (
-                          <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded bg-sky-100 dark:bg-sky-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-800 dark:text-sky-300 border border-sky-300 dark:border-sky-700/50">
-                            Miễn cam
-                          </span>
-                        )}
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="shrink-0 whitespace-nowrap text-slate-500 dark:text-stone-400 text-[10px]">
+                          Tiến độ:
+                        </span>
                         <span
-                          className={`min-w-0 truncate text-[10px] font-semibold font-mono ${
-                            student.statusText.includes('muộn')
-                              ? 'text-amber-700 dark:text-amber-400 font-bold'
-                              : 'text-slate-700 dark:text-slate-300'
-                          }`}
-                          title={student.statusText}
+                          className="min-w-0 truncate text-[10.5px] font-mono font-bold text-slate-800 dark:text-stone-200"
+                          title={student.passedCases || '0 bài đạt'}
                         >
-                          {student.statusText}
+                          {student.passedCases || '0 bài đạt'}
                         </span>
                       </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="shrink-0 whitespace-nowrap text-slate-500 dark:text-stone-400 text-[10px]">
+                          Trạng thái:
+                        </span>
+                        <div className="flex items-center justify-end gap-1 min-w-0 flex-wrap">
+                          {(student.isLate ||
+                            student.statusText.includes('muộn') ||
+                            effectiveSessionState.includes('muộn')) && (
+                            <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/50">
+                              Muộn
+                            </span>
+                          )}
+                          {isStudentCamExempt && (
+                            <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded bg-sky-100 dark:bg-sky-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-800 dark:text-sky-300 border border-sky-300 dark:border-sky-700/50">
+                              Miễn cam
+                            </span>
+                          )}
+                          <span
+                            className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold border ${sessionBadgeCls}`}
+                            title={effectiveSessionState}
+                          >
+                            {effectiveSessionState}
+                          </span>
+                        </div>
+                      </div>
+
+                      {latestAlertLabel && (
+                        <div className="flex items-center justify-between gap-2 rounded bg-amber-50/90 px-2 py-1 border border-amber-200 dark:bg-amber-950/30 dark:border-amber-500/30">
+                          <span
+                            className="min-w-0 truncate text-[10px] font-mono font-semibold text-amber-800 dark:text-amber-300"
+                            title={latestAlertLabel}
+                          >
+                            {latestAlertLabel}
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     {/* Nút hành động */}
@@ -2588,6 +2797,9 @@ function InstructorMonitoringContent() {
             aiFaceDetection: Boolean((activeRoomSession?.proctoringConfig as any)?.aiFaceDetection),
             aiObjectDetection: Boolean((activeRoomSession?.proctoringConfig as any)?.aiObjectDetection),
             requireScreenShare: Boolean((activeRoomSession?.proctoringConfig as any)?.requireScreenShare),
+            autoLock: (activeRoomSession?.proctoringConfig as any)?.autoLock !== false,
+            maxTabSwitches:
+              Number((activeRoomSession?.proctoringConfig as any)?.maxViolationsAllowed ?? (activeRoomSession?.proctoringConfig as any)?.maxTabSwitches) || 3,
           }}
           exemptStudents={Object.entries(
             ((activeRoomSession?.proctoringConfig as any)?.studentOverrides as Record<string, any>) || {}

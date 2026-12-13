@@ -149,11 +149,22 @@ async def log_violation(
             "type": "violation_alert",
             "room_id": session["room_id"],
             "student_id": session["student_id"],
+            "session_id": violation_data.session_id,
             "violation": {
                 **created,
                 "detected_at": created["detected_at"].isoformat() if created.get("detected_at") else None,
             },
         })
+        if created.get("session_locked"):
+            await manager.broadcast_json(session["room_id"], {
+                "type": "session_locked",
+                "room_id": session["room_id"],
+                "student_id": session["student_id"],
+                "session_id": violation_data.session_id,
+                "violation_type": violation_data.violation_type,
+                "reason": violation_data.description or "Vượt ngưỡng vi phạm quy chế thi.",
+                "snapshot_url": saved_snapshot_url,
+            })
     except Exception:
         pass
     return created
@@ -218,6 +229,9 @@ from pydantic import BaseModel
 
 class VerifyFaceRequest(BaseModel):
     snapshot_data: str
+    room_id: Optional[int] = None
+    session_id: Optional[int] = None
+    enroll: bool = True
 
 
 @router.post("/verify-face")
@@ -225,7 +239,7 @@ async def verify_student_face(
     payload: VerifyFaceRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """Xác thực khuôn mặt thật qua AI Proctoring worker trước khi cho phép vào phòng thi."""
+    """Xác thực khuôn mặt thật qua AI Proctoring worker và lưu mẫu sinh trắc học 1:1 cho phiên thi."""
     if not payload.snapshot_data or len(payload.snapshot_data) < 50:
         return {"verified": False, "face_count": 0, "message": "Không nhận được khung hình từ camera."}
     try:
@@ -293,12 +307,71 @@ async def verify_student_face(
             "message": msg,
         }
 
+    # Khi xác thực chính thức (enroll=True), bắt buộc trích được vector khuôn mặt rõ chính diện
+    face_embedding = res.get("face_embedding")
+    face_quality_ok = res.get("face_quality_ok", True)
+    if payload.enroll and (face_quality_ok is False or ("face_embedding" in res and not face_embedding)):
+        return {
+            "verified": False,
+            "face_count": face_count,
+            "person_count": max(1, person_count),
+            "person_boxes": person_boxes,
+            "message": res.get("face_quality_message") or "Khuôn mặt chưa đủ rõ hoặc chưa nhìn thẳng chính diện. Vui lòng thử lại.",
+        }
+
+    baseline_face_url = None
+    baseline_enrolled = False
+    if payload.enroll and face_embedding:
+        target_session_id: Optional[int] = None
+        if payload.session_id is not None:
+            try:
+                sess = get_session_by_id(int(payload.session_id))
+                if sess and sess.get("student_id") == current_user.get("user_id"):
+                    target_session_id = int(sess["session_id"])
+            except Exception:
+                target_session_id = None
+        elif payload.room_id is not None:
+            try:
+                stu_sessions = get_sessions_by_student(
+                    int(current_user["user_id"]),
+                    room_id=int(payload.room_id),
+                    active_only=False,
+                )
+                for s in stu_sessions:
+                    s_st = str(s.get("status") or "").lower()
+                    if s_st not in ("completed", "da_nop", "submitted", "disqualified", "kicked"):
+                        target_session_id = int(s["session_id"])
+                        break
+            except Exception:
+                target_session_id = None
+
+        baseline_face_url = _persist_snapshot_if_base64(
+            session_id=target_session_id or 0,
+            student_id=int(current_user["user_id"]),
+            snapshot_url=payload.snapshot_data,
+        )
+        from services.face_baseline_service import store_face_baseline
+        stored = store_face_baseline(
+            student_id=int(current_user["user_id"]),
+            embedding=face_embedding,
+            baseline_face_url=baseline_face_url,
+            room_id=payload.room_id,
+            session_id=target_session_id,
+        )
+        baseline_enrolled = bool(stored.get("stored"))
+
     return {
         "verified": True,
         "face_count": 1,
         "person_count": max(1, person_count),
         "person_boxes": person_boxes,
-        "message": "Khuôn mặt & thí sinh hợp lệ - Đã xác thực qua AI YOLO.",
+        "baseline_enrolled": baseline_enrolled,
+        "baseline_face_url": baseline_face_url,
+        "message": (
+            "Đã xác thực và lưu mẫu khuôn mặt sinh trắc học cho phiên thi."
+            if baseline_enrolled
+            else "Khuôn mặt & thí sinh hợp lệ - Đã xác thực qua AI."
+        ),
     }
 
 

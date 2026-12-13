@@ -725,6 +725,8 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
         room_data["is_active"] = bool(room_data["is_active"])
 
         # Lấy danh sách sinh viên thực tế thuộc lớp
+        from database.session_db import ensure_session_proctoring_columns
+        ensure_session_proctoring_columns()
         attendees = []
         real_class_id = room_data.get("class_id")
         room_id = room_data["room_id"]
@@ -745,11 +747,13 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                            ELSE 'absent'
                        END AS status,
                        CONVERT(NVARCHAR(30), pl.start_time, 126) AS joined_at,
-                       COALESCE(kt.camera_status, 0) AS camera_ready
+                       COALESCE(kt.camera_status, 0) AS camera_ready,
+                       CASE WHEN pl.face_verified_at IS NOT NULL THEN 1 ELSE 0 END AS face_verified,
+                       pl.baseline_face_url
                 FROM ClassEnrollments svl
                 JOIN Users u ON svl.student_id = u.user_id
                 OUTER APPLY (
-                    SELECT TOP 1 es.session_id, es.status, es.start_time
+                    SELECT TOP 1 es.session_id, es.status, es.start_time, es.face_verified_at, es.baseline_face_url
                     FROM ExamSessions es
                     WHERE es.room_id = ? AND es.student_id = u.user_id
                     ORDER BY es.session_id DESC
@@ -767,6 +771,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
             for a_row in att_rows:
                 a_dict = dict(zip(att_cols, a_row))
                 a_dict["camera_ready"] = bool(a_dict.get("camera_ready", False))
+                a_dict["face_verified"] = bool(a_dict.get("face_verified", False))
                 attendees.append(a_dict)
         else:
             # Nếu phòng không gắn mã lớp cụ thể, lấy những sinh viên đã từng tham gia
@@ -785,12 +790,16 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                            ELSE 'absent'
                        END AS status,
                        CONVERT(NVARCHAR(30), pl.start_time, 126) AS joined_at,
-                       COALESCE(kt.camera_status, 0) AS camera_ready
+                       COALESCE(kt.camera_status, 0) AS camera_ready,
+                       CASE WHEN pl.face_verified_at IS NOT NULL THEN 1 ELSE 0 END AS face_verified,
+                       pl.baseline_face_url
                 FROM (
                     SELECT es.session_id,
                            es.student_id,
                            es.status,
                            es.start_time,
+                           es.face_verified_at,
+                           es.baseline_face_url,
                            ROW_NUMBER() OVER (
                                PARTITION BY es.room_id, es.student_id
                                ORDER BY es.session_id DESC
@@ -812,6 +821,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
             for a_row in att_rows:
                 a_dict = dict(zip(att_cols, a_row))
                 a_dict["camera_ready"] = bool(a_dict.get("camera_ready", False))
+                a_dict["face_verified"] = bool(a_dict.get("face_verified", False))
                 attendees.append(a_dict)
 
         room_data["attendees"] = attendees
@@ -878,15 +888,22 @@ def update_room_status(
         if db_status in ("in_progress", "dang_dien_ra") and force_close_conflicts and instructor_id:
             cursor.execute("""
                 UPDATE Rooms 
-                SET status = 'completed', updated_at = GETDATE()
+                SET status = 'completed', is_active = 0, updated_at = GETDATE()
                 WHERE creator_id = ? AND status IN ('in_progress', 'dang_dien_ra') AND room_id != ?
             """, (instructor_id, room_id))
 
-        cursor.execute("""
-            UPDATE Rooms 
-            SET status = ?, updated_at = GETDATE()
-            WHERE room_id = ?
-        """, (db_status, room_id))
+        if db_status in ("completed", "cancelled"):
+            cursor.execute("""
+                UPDATE Rooms 
+                SET status = ?, is_active = 0, updated_at = GETDATE()
+                WHERE room_id = ?
+            """, (db_status, room_id))
+        else:
+            cursor.execute("""
+                UPDATE Rooms 
+                SET status = ?, is_active = 1, updated_at = GETDATE()
+                WHERE room_id = ?
+            """, (db_status, room_id))
         conn.commit()
         return get_room_by_id(room_id)
     finally:
@@ -1120,9 +1137,32 @@ def upsert_student_lobby_session(
 
 def get_student_exam_session(room_id: int, student_id: int) -> Optional[Dict]:
     """Lấy thông tin phiên làm bài của sinh viên trong phòng"""
+    from database.session_db import ensure_session_proctoring_columns
+    cols_ready = ensure_session_proctoring_columns()
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
+        if cols_ready:
+            cursor.execute(
+                """
+                SELECT TOP 1 session_id, status, start_time, face_verified_at, baseline_face_url, tab_warned
+                FROM ExamSessions
+                WHERE room_id = ? AND student_id = ?
+                ORDER BY session_id DESC
+                """,
+                (room_id, student_id),
+            )
+            row = cursor.fetchone()
+            if row:
+                return {
+                    "session_id": row[0],
+                    "status": row[1],
+                    "start_time": row[2],
+                    "face_verified_at": row[3] if len(row) > 3 else None,
+                    "baseline_face_url": row[4] if len(row) > 4 else None,
+                    "tab_warned": bool(row[5]) if len(row) > 5 and row[5] is not None else False,
+                }
+            return None
         cursor.execute(
             "SELECT TOP 1 session_id, status, start_time FROM ExamSessions WHERE room_id = ? AND student_id = ? ORDER BY session_id DESC",
             (room_id, student_id),

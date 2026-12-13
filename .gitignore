@@ -83,3 +83,11 @@ docs/domain_classes.txt
 # Runtime session cache & uploaded tutorial videos
 backend/data/active_sessions.json
 docs/demo_videos/
+
+# Colab Dataset & Training Artifacts
+scripts/dataset/
+scripts/oculide_exam_model/
+scripts/oculide_human_eval/
+scripts/oculide_human_lfw_test/
+scripts/exam_dataset.yaml
+scripts/*.zip

@@ -96,6 +96,15 @@ class RoomProctoringConfigPatchRequest(BaseModel):
     requireScreenShare: Optional[bool] = Field(
         None, validation_alias=AliasChoices("requireScreenShare", "require_screen_share")
     )
+    autoLock: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("autoLock", "auto_lock")
+    )
+    maxTabSwitches: Optional[int] = Field(
+        None, ge=1, le=999, validation_alias=AliasChoices("maxTabSwitches", "max_tab_switches", "maxViolationsAllowed", "max_violations_allowed")
+    )
+    maxViolationsAllowed: Optional[int] = Field(
+        None, ge=1, le=999, validation_alias=AliasChoices("maxViolationsAllowed", "max_violations_allowed")
+    )
     student_id: Optional[int] = Field(
         None, validation_alias=AliasChoices("student_id", "studentId")
     )
@@ -212,6 +221,8 @@ class RoomAttendeeResponse(BaseModel):
     status: str = "absent"  # waiting, absent, completed, late
     joined_at: Optional[str] = None
     camera_ready: Optional[bool] = False
+    face_verified: Optional[bool] = False
+    baseline_face_url: Optional[str] = None
 
 class RoomLobbyResponse(BaseModel):
     room_id: int

@@ -17,10 +17,11 @@ def get_online_students_in_room(room_id: int) -> List[Dict[str, Any]]:
         rows = cursor.fetchall()
         return rows_to_dicts(cursor, rows)
 
-def get_room_scoreboard(room_id: int) -> List[Dict[str, Any]]:
+def get_room_scoreboard(room_id: int, sort_by: str = "score") -> List[Dict[str, Any]]:
     """
     Tính toán bảng điểm thời gian thực (Scoreboard) của toàn bộ sinh viên trong phòng:
-    Tổng điểm đạt được, số câu đã giải, số lần nộp bài, thời gian nộp bài cuối cùng.
+    Tổng điểm đạt được, số câu đã giải, số lần nộp bài, thời gian nộp bài cuối cùng,
+    cùng thống kê và thứ hạng theo số lần vi phạm.
     """
     sql = """
         SELECT 
@@ -31,7 +32,11 @@ def get_room_scoreboard(room_id: int) -> List[Dict[str, Any]]:
             COALESCE(sub_summary.total_score, 0) AS total_score,
             COALESCE(sub_summary.solved_questions, 0) AS solved_questions,
             COALESCE(sub_summary.submission_count, 0) AS total_submissions,
-            sub_summary.last_submission_time
+            sub_summary.last_submission_time,
+            COALESCE(vio_summary.violation_count, 0) AS violation_count,
+            COALESCE(vio_summary.confirmed_violation_count, 0) AS confirmed_violation_count,
+            COALESCE(vio_summary.pending_violation_count, 0) AS pending_violation_count,
+            COALESCE(vio_summary.risk_score, 0) AS risk_score
         FROM Users u
         JOIN Roles r ON u.role_id = r.role_id
         JOIN (
@@ -81,43 +86,105 @@ def get_room_scoreboard(room_id: int) -> List[Dict[str, Any]]:
             ) best_per_q
             GROUP BY best_per_q.student_id
         ) sub_summary ON u.user_id = sub_summary.student_id
+        LEFT JOIN (
+            SELECT
+                v.student_id,
+                COUNT(CASE
+                    WHEN (v.review_status IS NULL OR v.review_status != 'rejected')
+                     AND LOWER(COALESCE(v.severity, 'warning')) != 'low'
+                    THEN 1
+                END) AS violation_count,
+                COUNT(CASE WHEN v.review_status = 'confirmed' THEN 1 END) AS confirmed_violation_count,
+                COUNT(CASE WHEN v.review_status IS NULL OR v.review_status = 'pending' THEN 1 END) AS pending_violation_count,
+                COALESCE(SUM(
+                    CASE
+                        WHEN v.review_status = 'rejected' THEN 0
+                        WHEN LOWER(v.severity) = 'critical' THEN 6
+                        WHEN LOWER(v.severity) = 'high' THEN 4
+                        WHEN LOWER(v.severity) IN ('medium', 'warning') THEN 2
+                        ELSE 0
+                    END
+                ), 0) AS risk_score
+            FROM Violations v
+            WHERE v.room_id = ?
+            GROUP BY v.student_id
+        ) vio_summary ON u.user_id = vio_summary.student_id
         WHERE LOWER(r.role_name) = 'student'
         ORDER BY total_score DESC, last_submission_time ASC
     """
     with get_db_cursor(commit=False) as cursor:
         cursor.execute("""
-            SELECT COALESCE(
-                (
-                    SELECT SUM(COALESCE(ctd.points, q.max_points))
-                    FROM Rooms p
-                    JOIN TemplateQuestions ctd ON p.template_id = ctd.template_id
-                    JOIN Questions q ON ctd.question_id = q.question_id
-                    WHERE p.room_id = ?
-                ),
-                (
-                    SELECT SUM(max_points)
-                    FROM Questions
-                    WHERE room_id = ? AND is_active = 1
-                ),
-                0
-            )
+            SELECT COALESCE(q_tpl.max_pts, q_room.max_pts, 0) AS max_room_points,
+                   COALESCE(NULLIF(q_tpl.total_q, 0), NULLIF(q_room.total_q, 0), 0) AS total_questions
+            FROM (SELECT 1 AS dummy) d
+            OUTER APPLY (
+                SELECT SUM(COALESCE(ctd.points, q.max_points)) AS max_pts,
+                       COUNT(*) AS total_q
+                FROM Rooms p
+                JOIN TemplateQuestions ctd ON p.template_id = ctd.template_id
+                JOIN Questions q ON ctd.question_id = q.question_id
+                WHERE p.room_id = ?
+            ) q_tpl
+            OUTER APPLY (
+                SELECT SUM(max_points) AS max_pts,
+                       COUNT(*) AS total_q
+                FROM Questions
+                WHERE room_id = ? AND is_active = 1
+            ) q_room
         """, (room_id, room_id))
         max_pts_row = cursor.fetchone()
         max_room_points = float(max_pts_row[0]) if max_pts_row and max_pts_row[0] is not None else 0.0
+        total_questions = (
+            int(max_pts_row[1])
+            if max_pts_row and len(max_pts_row) > 1 and max_pts_row[1] is not None
+            else 0
+        )
 
-        cursor.execute(sql, (room_id, room_id, room_id))
+        cursor.execute(sql, (room_id, room_id, room_id, room_id))
         rows = cursor.fetchall()
         scoreboard = rows_to_dicts(cursor, rows)
         
-        # Gán thứ hạng (Rank) và điểm quy đổi thang 10
+        # Gán thứ hạng điểm (Rank), tổng số câu, điểm quy đổi thang 10 & chuẩn hóa số vi phạm
         for rank, item in enumerate(scoreboard, start=1):
             item["rank"] = rank
             raw_score = float(item["total_score"]) if item["total_score"] is not None else 0.0
             item["total_score"] = raw_score
             item["max_room_points"] = max_room_points
+            item["total_questions"] = total_questions
             item["score_scale_10"] = (
                 round((raw_score / max_room_points) * 10.0, 1)
                 if max_room_points > 0
                 else raw_score
+            )
+            item["violation_count"] = int(item.get("violation_count") or 0)
+            item["confirmed_violation_count"] = int(item.get("confirmed_violation_count") or 0)
+            item["pending_violation_count"] = int(item.get("pending_violation_count") or 0)
+            item["risk_score"] = int(item.get("risk_score") or 0)
+
+        # Gán hạng vi phạm (#1 = vi phạm nhiều nhất trong phòng; thí sinh 0 vi phạm không gắn hạng vi phạm)
+        violators = sorted(
+            [it for it in scoreboard if it["violation_count"] > 0],
+            key=lambda x: (-x["violation_count"], -x["risk_score"], -x["total_score"]),
+        )
+        prev_key = None
+        current_v_rank = 0
+        v_rank_by_sid: Dict[Any, int] = {}
+        for idx, it in enumerate(violators, start=1):
+            key = (it["violation_count"], it["risk_score"])
+            if key != prev_key:
+                current_v_rank = idx
+                prev_key = key
+            v_rank_by_sid[it["student_id"]] = current_v_rank
+
+        for item in scoreboard:
+            item["violation_rank"] = v_rank_by_sid.get(item["student_id"])
+
+        if sort_by == "violations_desc":
+            scoreboard.sort(
+                key=lambda x: (-x["violation_count"], -x["risk_score"], -x["total_score"])
+            )
+        elif sort_by == "violations_asc":
+            scoreboard.sort(
+                key=lambda x: (x["violation_count"], x["risk_score"], -x["total_score"])
             )
         return scoreboard

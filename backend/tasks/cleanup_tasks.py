@@ -6,11 +6,20 @@ from database.snapshot_db import cleanup_old_snapshots
 
 @celery_app.task(name="tasks.cleanup_tasks.auto_close_expired_rooms")
 def auto_close_expired_rooms() -> int:
-    """Tự động đóng các phòng thi đã vượt quá thời gian end_time"""
+    """Tự động đóng các phòng thi đã vượt quá thời gian end_time và đồng bộ status = 'completed'."""
     sql = """
         UPDATE Rooms
-        SET is_active = 0, updated_at = GETDATE()
-        WHERE is_active = 1 AND end_time < GETDATE()
+        SET is_active = 0,
+            status = CASE
+                WHEN LOWER(COALESCE(status, '')) IN ('cancelled', 'da_huy') THEN status
+                ELSE 'completed'
+            END,
+            updated_at = GETDATE()
+        WHERE end_time < GETDATE()
+          AND (
+              is_active = 1
+              OR LOWER(COALESCE(status, '')) IN ('waiting', 'scheduled', 'chua_mo', 'dang_dien_ra', 'in_progress')
+          )
     """
     closed_count = 0
     try:

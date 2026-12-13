@@ -971,7 +971,10 @@ def get_class_rooms(class_id: Any) -> Dict[str, List[Dict[str, Any]]]:
                 p.status,
                 p.is_active,
                 (SELECT COUNT(DISTINCT bn.student_id) FROM Submissions bn WHERE bn.room_id = p.room_id) AS submission_count,
-                (SELECT COUNT(1) FROM Questions q WHERE q.room_id = p.room_id) AS question_count
+                COALESCE(
+                    NULLIF((SELECT COUNT(1) FROM TemplateQuestions tq WHERE tq.template_id = p.template_id), 0),
+                    (SELECT COUNT(1) FROM Questions q WHERE q.room_id = p.room_id)
+                ) AS question_count
             FROM Rooms p
             WHERE p.class_id = ?
             ORDER BY p.start_time ASC, p.created_at ASC
@@ -993,10 +996,12 @@ def get_class_rooms(class_id: Any) -> Dict[str, List[Dict[str, Any]]]:
             end_dt = r.get("end_time")
             is_active_flag = r.get("is_active")
             is_expired = bool(end_dt and end_dt.replace(tzinfo=None) <= now_vn)
-            is_closed_live = status_db in ("in_progress", "dang_dien_ra") and (
-                is_expired or is_active_flag is False or is_active_flag == 0
+            is_inactive = is_active_flag is False or is_active_flag == 0
+            is_finished = (
+                status_db in ("completed", "da_dong", "ended", "da_ket_thuc", "closed", "cancelled", "da_huy")
+                or is_expired
+                or (status_db in ("in_progress", "dang_dien_ra") and is_inactive)
             )
-            is_finished = status_db in ("completed", "da_dong", "ended", "da_ket_thuc", "closed", "cancelled") or is_closed_live
 
             # Xác định trạng thái thân thiện cho UI
             if r_type == "exam":

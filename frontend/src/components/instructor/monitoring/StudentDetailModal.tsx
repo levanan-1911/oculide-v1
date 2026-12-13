@@ -35,6 +35,8 @@ export interface StudentDetailInfo {
   name: string;
   status: 'normal' | 'warning' | 'critical' | 'submitted';
   statusText: string;
+  sessionStateText?: string;
+  latestAlertText?: string | null;
   isLate?: boolean;
   isLocked?: boolean;
   isAbsent?: boolean;
@@ -190,7 +192,9 @@ export default function StudentDetailModal({
                     : 'Bình thường'}
                 </span>
 
-                {(student.isLate || student.statusText?.includes('muộn')) && (
+                {(student.isLate ||
+                  student.statusText?.includes('muộn') ||
+                  student.sessionStateText?.includes('muộn')) && (
                   <span className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-mono font-bold bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/40">
                     <Clock className="h-2.5 w-2.5" />
                     Điểm danh muộn
@@ -495,8 +499,8 @@ export default function StudentDetailModal({
                 <span className="text-[10px] font-serif font-bold uppercase tracking-wider text-slate-500 dark:text-stone-400">
                   Tiến độ bài làm
                 </span>
-                <p className="mt-1 text-lg font-mono font-bold text-slate-900 dark:text-stone-100">{student.passedCases}</p>
-                <p className="text-[10px] text-slate-500 dark:text-stone-400 mt-0.5">Test case đạt</p>
+                <p className="mt-1 text-base sm:text-lg font-mono font-bold text-slate-900 dark:text-stone-100">{student.passedCases}</p>
+                <p className="text-[10px] text-slate-500 dark:text-stone-400 mt-0.5">Câu đạt / Lần nộp</p>
               </div>
 
               {sessionType === 'EXAM' ? (
@@ -539,6 +543,20 @@ export default function StudentDetailModal({
                 <span className="text-slate-500 dark:text-stone-400 shrink-0">Thời gian vào phòng:</span>
                 <strong className="font-mono text-slate-900 dark:text-stone-200 text-right">{student.entryTime}</strong>
               </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 dark:text-stone-400 shrink-0">Trạng thái phiên:</span>
+                <strong className="font-mono text-slate-900 dark:text-stone-200 text-right">
+                  {student.sessionStateText || student.statusText}
+                </strong>
+              </div>
+              {student.latestAlertText && student.latestAlertText !== (student.sessionStateText || student.statusText) && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-stone-400 shrink-0">Cảnh báo gần nhất:</span>
+                  <strong className="font-mono text-amber-700 dark:text-amber-300 text-right truncate">
+                    {student.latestAlertText}
+                  </strong>
+                </div>
+              )}
             </div>
 
             {/* Header Tabs: Thông tin & Timeline */}

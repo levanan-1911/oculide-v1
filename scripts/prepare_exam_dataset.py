@@ -31,7 +31,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 import requests
-from PIL import Image, ImageOps
+try:
+    from PIL import Image, ImageOps
+except ImportError:
+    Image = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("OculideDatasetBuilder")
@@ -319,6 +323,8 @@ def _download_and_save_single_image(
     boxes: List[Tuple[int, float, float, float, float]],
 ) -> bool:
     """Tải 1 ảnh từ S3 Open Images, chuẩn hóa EXIF, kiểm tra hợp lệ và ghi file nhãn YOLO."""
+    if Image is None or ImageOps is None:
+        raise RuntimeError("Thiếu thư viện Pillow. Hãy cài đặt: pip install pillow")
     if out_img_path.exists() and out_lbl_path.exists() and out_img_path.stat().st_size > 0:
         return True
 

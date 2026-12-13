@@ -31,7 +31,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
@@ -104,6 +107,8 @@ def evaluate_model_on_test_split(
     Đánh giá nhất quán theo từng lớp (Precision, Recall, F1 tại IoU >= 0.50) trên tập kiểm thử.
     Hỗ trợ đánh giá cả trọng số COCO baseline hiện tại (yolov8n.pt) lẫn trọng số fine-tune (best.pt).
     """
+    if yaml is None:
+        raise RuntimeError("Thiếu thư viện PyYAML. Hãy cài đặt: pip install pyyaml")
     from PIL import Image
     from ultralytics import YOLO
 

@@ -31,7 +31,7 @@ from api import (
 )
 from websocket.connection_manager import manager
 from database.chat_db import create_message
-from database.room_db import get_room_by_id, is_student_in_class
+from database.room_db import get_room_by_id, is_student_in_class, resolve_student_in_room
 from database.enrollment_db import is_student_enrolled
 
 
@@ -619,7 +619,36 @@ async def websocket_endpoint(
                             "message": "Chỉ giám thị mới có quyền gửi thông báo trong phòng thi"
                         }))
                         continue
-                    await manager.broadcast_json(room_id, message)
+
+                    target_type = str(message.get("target_type") or "").lower()
+                    if target_type == "individual":
+                        explicit_code = str(message.get("target_id") or "").strip()
+                        explicit_uid = str(message.get("target_user_id") or "").strip()
+                        candidate_student = explicit_code or explicit_uid
+                        resolved_stu = resolve_student_in_room(room_id, candidate_student)
+                        if resolved_stu and explicit_code and explicit_uid and explicit_uid.isdigit():
+                            if int(explicit_uid) != int(resolved_stu["user_id"]):
+                                resolved_stu = None
+                        if not resolved_stu:
+                            await websocket.send_text(json.dumps({
+                                "type": "error",
+                                "message": "Mã số sinh viên không hợp lệ hoặc sinh viên chưa ghi danh vào phòng thi này."
+                            }))
+                            continue
+                        enriched_msg = {
+                            **message,
+                            "target_type": "individual",
+                            "target_user_id": str(resolved_stu["user_id"]),
+                            "target_id": resolved_stu["student_code"],
+                            "target_name": resolved_stu["full_name"],
+                        }
+                        await manager.send_personal_message(
+                            json.dumps(enriched_msg),
+                            room_id,
+                            str(resolved_stu["user_id"]),
+                        )
+                    else:
+                        await manager.broadcast_json(room_id, message)
 
                 elif msg_type == "send_hint":
                     if token_role not in ("instructor", "admin"):

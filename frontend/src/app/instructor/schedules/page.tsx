@@ -297,7 +297,7 @@ function SessionDetailModal({
     }
     let cancelled = false;
     fetchWithAuth<{
-      attendees?: Array<{ status?: string }>;
+      attendees?: Array<{ status?: string; is_late?: boolean }>;
     }>(`/api/v1/rooms/lobby/${encodeURIComponent(session.roomCode)}`)
       .then((res) => {
         if (cancelled || !res || !Array.isArray(res.attendees)) return;
@@ -307,7 +307,7 @@ function SessionDetailModal({
         let absent = 0;
         for (const r of rows) {
           const st = String(r.status || '').toLowerCase();
-          if (st === 'late' || st === 'pending_late') late += 1;
+          if (st === 'late' || st === 'pending_late' || (st !== 'absent' && Boolean(r.is_late))) late += 1;
           else if (st === 'absent') absent += 1;
           else onTime += 1;
         }

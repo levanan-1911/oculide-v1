@@ -42,6 +42,23 @@ def _enrich_session_biometric_state(session_obj: Dict[str, Any], room_id: int, s
     return out
 
 
+async def _broadcast_late_entry_request(room_id: int, session_id: Any, current_user: Dict[str, Any]) -> None:
+    """Phát thông báo WebSocket tới giảng viên khi có sinh viên xin vào phòng muộn."""
+    try:
+        from websocket.connection_manager import manager
+        await manager.broadcast_json(room_id, {
+            "type": "late_entry_request",
+            "room_id": room_id,
+            "session_id": session_id,
+            "student_id": current_user["user_id"],
+            "student_name": current_user.get("full_name") or current_user.get("username") or f"SV #{current_user['user_id']}",
+            "student_code": current_user.get("identifier_code") or current_user.get("username") or str(current_user["user_id"]),
+            "requested_at": datetime.now().isoformat(),
+        })
+    except Exception:
+        pass
+
+
 @router.post("", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
 async def start_session(
     session_data: SessionCreateRequest,
@@ -60,6 +77,8 @@ async def start_session(
     for s in existing_sessions:
         s_status = str(s.get("status") or "").lower()
         if s_status in ("active", "dang_lam", "late", "pending_late", "rejected_late", "locked", "bi_khoa", "disqualified", "kicked"):
+            if s_status == "pending_late":
+                await _broadcast_late_entry_request(session_data.room_id, s.get("session_id"), current_user)
             return _enrich_session_biometric_state(s, session_data.room_id, current_user["user_id"])
 
     # Kiểm tra sinh viên đã ghi danh vào lớp/phòng (và đã vào phòng qua /join nếu có passcode)
@@ -100,19 +119,7 @@ async def start_session(
     created = _enrich_session_biometric_state(created, session_data.room_id, current_user["user_id"])
 
     if is_late_room:
-        try:
-            from websocket.connection_manager import manager
-            await manager.broadcast_json(session_data.room_id, {
-                "type": "late_entry_request",
-                "room_id": session_data.room_id,
-                "session_id": created.get("session_id"),
-                "student_id": current_user["user_id"],
-                "student_name": current_user.get("full_name") or current_user.get("username") or f"SV #{current_user['user_id']}",
-                "student_code": current_user.get("identifier_code") or current_user.get("username") or str(current_user["user_id"]),
-                "requested_at": datetime.now().isoformat(),
-            })
-        except Exception:
-            pass
+        await _broadcast_late_entry_request(session_data.room_id, created.get("session_id"), current_user)
 
     return created
 
@@ -236,11 +243,15 @@ async def unlock_student_exam(
     """Giảng viên mở khóa bài thi cho sinh viên từ xa qua WebSocket và khôi phục trạng thái phiên trong CSDL"""
     verify_room_access(room_id, current_user)
     unlocked_session_ids: List[int] = []
+    unlocked_is_late = False
     try:
         student_sessions = get_sessions_by_student(student_id, room_id=room_id, active_only=False)
         for s in student_sessions:
+            if bool(s.get("is_late")) or str(s.get("status") or "").lower() in ("late", "muon", "diem_danh_muon"):
+                unlocked_is_late = True
             if str(s.get("status") or "").lower() in ("locked", "bi_khoa"):
-                update_session_status(s["session_id"], "active")
+                restored_status = "late" if s.get("is_late") else "active"
+                update_session_status(s["session_id"], restored_status)
                 try:
                     record_session_unlock(int(s["session_id"]))
                 except Exception:
@@ -265,6 +276,8 @@ async def unlock_student_exam(
         "room_id": room_id,
         "student_id": student_id,
         "unlocked_by": current_user["user_id"],
+        "is_late": unlocked_is_late,
+        "status": "late" if unlocked_is_late else "active",
     }
     await manager.send_personal_message(
         json.dumps(unlock_payload),

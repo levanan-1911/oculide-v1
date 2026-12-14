@@ -45,7 +45,7 @@ Tài liệu này hướng dẫn quy trình đầy đủ cho **cả 2 nhánh AI c
 !python prepare_exam_dataset.py \
   --output-dir ./dataset \
   --yaml-path ./exam_dataset.yaml \
-  --train-per-class 250 \
+  --train-per-class 800 \
   --val-per-class 60 \
   --test-per-class 60 \
   --export-zip ./oculide_dataset.zip
@@ -84,4 +84,4 @@ Tài liệu này hướng dẫn quy trình đầy đủ cho **cả 2 nhánh AI c
    `d:\oculide-v1\backend\ai_workers\models\best.pt`
 3. Trong [backend/ai_workers/detector.py](file:///d:/oculide-v1/backend/ai_workers/detector.py):
    - `detect_prohibited_objects()` tự động nạp `best.pt` cho 5 vật thể cấm (`cell_phone`, `earphone`, `smartwatch`, `book`, `laptop`) và **bỏ qua lớp `person`** để không báo nhầm thí sinh là vật cấm.
-   - `detect_people()` tự động dùng lớp `0: person` trong `best.pt` nếu có (hoặc fallback `yolov8n.pt` COCO class `0`) để phát hiện nhiều người trong khung hình.
+   - `detect_people()` ưu tiên `yolov8n.pt` (COCO class `0: person`, cho recall thực nghiệm cao hơn: `0.6393` so với `0.2787` của `best.pt`) để bắt đủ nhiều người trong khung hình, và chỉ fallback sang `best.pt` khi thiếu `yolov8n.pt`.

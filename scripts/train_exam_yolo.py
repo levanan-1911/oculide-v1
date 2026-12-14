@@ -315,6 +315,9 @@ def train_model(
         (out_dir / "evaluation_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         return summary
 
+    out_dir = Path(project_name).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     logger.info("Bắt đầu huấn luyện mô hình dựa trên: %s", resolved_model)
     logger.info("Cấu hình: Epochs=%d, ImageSize=%d, BatchSize=%d", epochs, imgsz, batch_size)
 
@@ -327,7 +330,7 @@ def train_model(
         patience=15,
         save=True,
         save_period=10,
-        project=project_name,
+        project=str(out_dir),
         name="train_run",
         exist_ok=True,
         verbose=True,
@@ -352,7 +355,19 @@ def train_model(
     }
     logger.info("Kết quả Test -> mAP50: %.4f | mAP50-95: %.4f", test_metrics.box.map50, test_metrics.box.map)
 
-    best_pt_path = Path(project_name) / "train_run" / "weights" / "best.pt"
+    trainer_save_dir = getattr(getattr(model, "trainer", None), "save_dir", None)
+    candidates = [
+        (Path(trainer_save_dir) / "weights" / "best.pt") if trainer_save_dir else None,
+        out_dir / "train_run" / "weights" / "best.pt",
+        out_dir / "train_run" / "weights" / "last.pt",
+    ]
+    best_pt_path = next((p for p in candidates if p is not None and p.exists()), out_dir / "train_run" / "weights" / "best.pt")
+    canonical_best = out_dir / "train_run" / "weights" / "best.pt"
+    if best_pt_path.exists() and best_pt_path.resolve() != canonical_best.resolve():
+        import shutil
+        canonical_best.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(best_pt_path, canonical_best)
+        best_pt_path = canonical_best
     if best_pt_path.exists():
         after_eval = evaluate_model_on_test_split(
             model_path=str(best_pt_path),
@@ -372,8 +387,6 @@ def train_model(
         summary["onnx_path"] = str(onnx_path)
         logger.info("Mô hình ONNX đã xuất tại: %s", onnx_path)
 
-    out_dir = Path(project_name)
-    out_dir.mkdir(parents=True, exist_ok=True)
     summary_file = out_dir / "evaluation_summary.json"
     summary_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 

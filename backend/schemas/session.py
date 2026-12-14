@@ -23,3 +23,4 @@ class SessionResponse(BaseModel):
     baseline_face_url: Optional[str] = None
     tab_warned: Optional[bool] = False
     last_unlocked_at: Optional[datetime] = None
+    is_late: Optional[bool] = False

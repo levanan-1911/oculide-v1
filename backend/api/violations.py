@@ -150,6 +150,9 @@ async def log_violation(
             "room_id": session["room_id"],
             "student_id": session["student_id"],
             "session_id": violation_data.session_id,
+            "session_locked": bool(created.get("session_locked")),
+            "effective_violations": created.get("effective_violations"),
+            "max_violations_allowed": created.get("max_violations_allowed"),
             "violation": {
                 **created,
                 "detected_at": created["detected_at"].isoformat() if created.get("detected_at") else None,
@@ -162,6 +165,8 @@ async def log_violation(
                 "student_id": session["student_id"],
                 "session_id": violation_data.session_id,
                 "violation_type": violation_data.violation_type,
+                "effective_violations": created.get("effective_violations"),
+                "max_violations_allowed": created.get("max_violations_allowed"),
                 "reason": violation_data.description or "Vượt ngưỡng vi phạm quy chế thi.",
                 "snapshot_url": saved_snapshot_url,
             })
@@ -214,12 +219,28 @@ async def ingest_ai_violation_event(
             "source": "ai_proctoring",
             "room_id": ai_event.room_id,
             "student_id": ai_event.student_id,
+            "session_id": session_id,
             "confidence": ai_event.confidence,
+            "session_locked": bool(created.get("session_locked")),
+            "effective_violations": created.get("effective_violations"),
+            "max_violations_allowed": created.get("max_violations_allowed"),
             "violation": {
                 **created,
                 "detected_at": created["detected_at"].isoformat() if created.get("detected_at") else None,
             },
         })
+        if created.get("session_locked"):
+            await manager.broadcast_json(ai_event.room_id, {
+                "type": "session_locked",
+                "room_id": ai_event.room_id,
+                "student_id": ai_event.student_id,
+                "session_id": session_id,
+                "violation_type": ai_event.violation_type,
+                "effective_violations": created.get("effective_violations"),
+                "max_violations_allowed": created.get("max_violations_allowed"),
+                "reason": desc or "Vượt ngưỡng vi phạm quy chế thi.",
+                "snapshot_url": saved_snapshot_url,
+            })
     except Exception:
         pass
     return created

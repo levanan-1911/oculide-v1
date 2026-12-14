@@ -1939,7 +1939,10 @@ export default function AdminSystemView() {
                             </div>
                           </td>
 
-                          <td className="px-5 py-3 text-right font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          <td
+                            className="px-5 py-3 text-right font-mono text-[11px] text-slate-600 dark:text-slate-300 max-w-[190px] truncate whitespace-nowrap"
+                            title={formatFriendlyIp(log.ipAddress)}
+                          >
                             {formatFriendlyIp(log.ipAddress)}
                           </td>
 
@@ -2993,11 +2996,11 @@ export default function AdminSystemView() {
                       <h4 className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400">
                         1. Định danh &amp; Hành động
                       </h4>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="min-w-0">
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">Người thực hiện</span>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                            <span className="font-bold text-slate-900 dark:text-white">
+                            <span className="font-bold text-slate-900 dark:text-white break-words">
                               {getFormattedActor(selectedLog.actorName, selectedLog.actorRole)}
                             </span>
                             <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[9px] font-bold text-slate-700 dark:bg-white/10 dark:text-slate-200">
@@ -3005,18 +3008,18 @@ export default function AdminSystemView() {
                             </span>
                           </div>
                           {selectedLog.actorCode && (
-                            <span className="block font-mono text-[10px] text-slate-400 mt-0.5">
+                            <span className="block font-mono text-[10px] text-slate-400 mt-0.5 break-all">
                               Mã định danh: {selectedLog.actorCode}
                             </span>
                           )}
                         </div>
 
-                        <div>
+                        <div className="min-w-0">
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">Sự kiện</span>
-                          <div className="mt-0.5 font-bold text-slate-900 dark:text-white">
+                          <div className="mt-0.5 font-bold text-slate-900 dark:text-white break-words">
                             {selectedLog.actionLabel || selectedLog.action}
                           </div>
-                          <span className="block font-mono text-[10px] text-slate-400 mt-0.5">
+                          <span className="block font-mono text-[10px] text-slate-400 mt-0.5 break-all">
                             {selectedLog.eventCode || 'SYSTEM_EVENT'}
                           </span>
                         </div>
@@ -3038,22 +3041,28 @@ export default function AdminSystemView() {
                       <h4 className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400">
                         2. Ngữ cảnh kỹ thuật &amp; Truy vết
                       </h4>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div className="min-w-0">
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">Địa chỉ IP</span>
-                          <div className="mt-0.5 font-mono font-bold text-slate-900 dark:text-white">
+                          <div
+                            className="mt-0.5 font-mono text-[11px] font-bold leading-relaxed text-slate-900 dark:text-white break-all"
+                            title={formatFriendlyIp(selectedLog.ipAddress)}
+                          >
                             {formatFriendlyIp(selectedLog.ipAddress)}
                           </div>
                         </div>
-                        <div>
+                        <div className="min-w-0">
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">Thiết bị &amp; Trình duyệt</span>
-                          <div className="mt-0.5 font-semibold text-slate-800 dark:text-slate-200">
+                          <div className="mt-0.5 font-semibold leading-relaxed text-slate-800 dark:text-slate-200 break-words">
                             {parseUserAgentShort(selectedLog.userAgent)}
                           </div>
                         </div>
-                        <div>
+                        <div className="min-w-0">
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">Session / Request ID</span>
-                          <div className="mt-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate" title={selectedLog.sessionId || selectedLog.requestId || '—'}>
+                          <div
+                            className="mt-0.5 font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 break-all"
+                            title={selectedLog.sessionId || selectedLog.requestId || '—'}
+                          >
                             {selectedLog.sessionId ? `sess_${selectedLog.sessionId.slice(0, 12)}...` : selectedLog.requestId || '—'}
                           </div>
                         </div>

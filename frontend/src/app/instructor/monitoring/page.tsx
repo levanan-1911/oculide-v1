@@ -66,6 +66,17 @@ function InstructorMonitoringContent() {
   const [selectedRoomNotice, setSelectedRoomNotice] = useState<string | null>(null);
   const [reloadTrigger, setReloadTrigger] = useState<number>(0);
   const hasLoadedRoomRef = useRef<boolean>(false);
+  const realStudentsRef = useRef<(StudentDetailInfo & { userId?: number })[] | null>(null);
+  const [clockNow, setClockNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    realStudentsRef.current = realStudents;
+  }, [realStudents]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNow(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const {
     session,
@@ -178,12 +189,16 @@ function InstructorMonitoringContent() {
           }
         }
         const mappedAttendees = Array.from(uniqueAttendeesMap.values()).map((a: any) => {
+          const isLateFlag =
+            a.status === 'late' ||
+            a.status === 'pending_late' ||
+            (a.status !== 'absent' && Boolean(a.is_late));
           const baseSessionText =
             a.status === 'locked'
               ? 'Đã bị khóa'
               : a.status === 'pending_late'
               ? 'Chờ duyệt vào trễ'
-              : a.status === 'late'
+              : isLateFlag && a.status !== 'completed'
               ? 'Điểm danh muộn'
               : a.status === 'waiting'
               ? 'Đang làm bài'
@@ -199,7 +214,7 @@ function InstructorMonitoringContent() {
             statusText: baseSessionText,
             sessionStateText: baseSessionText,
             latestAlertText: null as string | null,
-            isLate: a.status === 'late' || a.status === 'pending_late',
+            isLate: isLateFlag,
             isLocked: a.status === 'locked',
             isAbsent: a.status === 'absent',
             violationsCount: 0,
@@ -242,7 +257,11 @@ function InstructorMonitoringContent() {
             return {
               ...m,
               violationsCount: Math.max(m.violationsCount || 0, old?.violationsCount || 0),
-              status: m.isLocked ? 'critical' : m.status === 'normal' && old?.status === 'warning' ? 'warning' : m.status,
+              status: m.isLocked
+                ? 'critical'
+                : m.status === 'normal' && old?.status === 'warning' && Boolean(old?.latestAlertText)
+                ? 'warning'
+                : m.status,
               sessionStateText: m.sessionStateText,
               latestAlertText: m.status === 'submitted' ? null : (old?.latestAlertText ?? null),
               statusText: m.isLocked
@@ -283,6 +302,7 @@ function InstructorMonitoringContent() {
           type: data.room_type === 'exam' ? 'exam' : 'lab',
           title: data.room_name,
           durationMinutes: data.duration_minutes || 60,
+          endTime: data.end_time || undefined,
           status: 'in_progress',
           createdAt: data.created_at,
           proctoringConfig: parsedConfig,
@@ -748,14 +768,15 @@ function InstructorMonitoringContent() {
                 }
                 const vType = v.violation_type || msg.violation_type || 'ai_alert';
                 const vStudentId = Number(v.student_id ?? msg.student_id);
+                const matchedStu = realStudentsRef.current?.find((s) => s.userId === vStudentId);
                 const vLabel = violationNameMap[vType] || vType;
                 const alertId = String(v.violation_id || msg.violation_id || Date.now());
                 const timeStr = v.detected_at ? new Date(v.detected_at).toLocaleTimeString('vi-VN') : new Date().toLocaleTimeString('vi-VN');
                 const descStr = v.description || msg.description || vLabel;
                 const newAlert: ViolationAlert = {
                   id: alertId,
-                  studentId: String(vStudentId),
-                  studentName: v.student_name || `Sinh viên #${vStudentId}`,
+                  studentId: matchedStu?.id || String(v.student_code || msg.student_code || vStudentId),
+                  studentName: v.student_name || matchedStu?.name || `Sinh viên #${vStudentId}`,
                   classCode: activeRoomSession?.classId || '',
                   roomCode: chatRoomCode,
                   type: vLabel,
@@ -785,7 +806,7 @@ function InstructorMonitoringContent() {
                     activeApp: vType === 'tab_switch' ? 'Rời cửa sổ trình duyệt' : 'Thoát Fullscreen',
                   };
                 }
-                const lockNow = Boolean(msg.session_locked) || vType === 'face_mismatch';
+                const lockNow = Boolean(msg.session_locked);
                 setRealStudents((prev) =>
                   prev
                     ? prev.map((s) => {
@@ -813,7 +834,9 @@ function InstructorMonitoringContent() {
                               : vType === 'fullscreen_exit'
                               ? 'Thoát Fullscreen'
                               : vType === 'face_mismatch'
-                              ? 'Sai khuôn mặt (Đã khóa)'
+                              ? lockNow
+                                ? 'Sai khuôn mặt (Đã khóa)'
+                                : 'Sai khuôn mặt (Cảnh báo)'
                               : s.activeApp,
                           timeline: mergedTimeline,
                         };
@@ -903,18 +926,20 @@ function InstructorMonitoringContent() {
                 const unlockedUid = Number(msg.student_id);
                 setRealStudents((prev) =>
                   prev
-                    ? prev.map((s) =>
-                        s.userId === unlockedUid
-                          ? {
-                              ...s,
-                              isLocked: false,
-                              status: 'normal',
-                              sessionStateText: 'Đang làm bài',
-                              latestAlertText: null,
-                              statusText: 'Đang làm bài',
-                            }
-                          : s,
-                      )
+                    ? prev.map((s) => {
+                        if (s.userId !== unlockedUid) return s;
+                        const keepLate = Boolean(s.isLate) || Boolean(msg.is_late) || String(msg.status || '').toLowerCase() === 'late';
+                        const nextText = keepLate ? 'Điểm danh muộn' : 'Đang làm bài';
+                        return {
+                          ...s,
+                          isLocked: false,
+                          isLate: keepLate,
+                          status: 'normal',
+                          sessionStateText: nextText,
+                          latestAlertText: null,
+                          statusText: nextText,
+                        };
+                      })
                     : prev,
                 );
                 setUnlockRequests((prev) => prev.filter((r) => Number(r.student_id) !== unlockedUid));
@@ -933,12 +958,46 @@ function InstructorMonitoringContent() {
                   if (prev.some((x) => x.userId === uid)) return prev;
                   return [lateItem, ...prev];
                 });
+                setRealStudents((prev) =>
+                  prev
+                    ? prev.map((s) =>
+                        s.userId === uid
+                          ? {
+                              ...s,
+                              isLate: true,
+                              isAbsent: false,
+                              status: s.isLocked ? 'critical' : 'warning',
+                              sessionStateText: 'Chờ duyệt vào trễ',
+                              statusText: 'Chờ duyệt vào trễ',
+                            }
+                          : s,
+                      )
+                    : prev,
+                );
                 setActiveSideTab('violations');
                 setUnlockNotice(`Sinh viên ${lateItem.studentName} vào phòng trễ và đang chờ duyệt!`);
                 setTimeout(() => setUnlockNotice(null), 5000);
               } else if (msg.type === 'late_entry_resolved' && msg.student_id) {
                 const uid = Number(msg.student_id);
+                const resolvedStatus = String(msg.status || '').toLowerCase();
+                const isApproved = msg.action === 'approve' || resolvedStatus === 'late';
                 setPendingLateRequests((prev) => prev.filter((x) => x.userId !== uid));
+                setRealStudents((prev) =>
+                  prev
+                    ? prev.map((s) =>
+                        s.userId === uid
+                          ? {
+                              ...s,
+                              isLate: isApproved,
+                              isAbsent: !isApproved,
+                              status: 'normal',
+                              sessionStateText: isApproved ? 'Điểm danh muộn' : 'Vắng mặt',
+                              statusText: isApproved ? 'Điểm danh muộn' : 'Vắng mặt',
+                            }
+                          : s,
+                      )
+                    : prev,
+                );
                 setReloadTrigger((n) => n + 1);
               } else if (msg.type === 'room_config_update' && msg.proctoringConfig) {
                 setActiveRoomSession((prev) =>
@@ -947,6 +1006,23 @@ function InstructorMonitoringContent() {
                 if (typeof msg.proctoringConfig.requireCamera === 'boolean') {
                   setRequireCamera(msg.proctoringConfig.requireCamera);
                 }
+              } else if (msg.type === 'room_extended') {
+                setActiveRoomSession((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        durationMinutes:
+                          typeof msg.duration_minutes === 'number'
+                            ? msg.duration_minutes
+                            : prev.durationMinutes + Number(msg.extend_minutes || 0),
+                        endTime: msg.end_time || prev.endTime,
+                      }
+                    : prev
+                );
+                setClockNow(Date.now());
+              } else if (msg.type === 'error' && msg.message) {
+                setUnlockNotice(String(msg.message));
+                setTimeout(() => setUnlockNotice(null), 5000);
               }
             } catch {
               // ignore
@@ -988,18 +1064,18 @@ function InstructorMonitoringContent() {
       });
       setRealStudents((prev) =>
         prev
-          ? prev.map((s) =>
-              s.userId === targetUserId
-                ? {
-                    ...s,
-                    isLocked: false,
-                    status: 'normal',
-                    sessionStateText: 'Đang làm bài',
-                    latestAlertText: null,
-                    statusText: 'Đang làm bài',
-                  }
-                : s,
-            )
+          ? prev.map((s) => {
+              if (s.userId !== targetUserId) return s;
+              const nextText = s.isLate ? 'Điểm danh muộn' : 'Đang làm bài';
+              return {
+                ...s,
+                isLocked: false,
+                status: 'normal',
+                sessionStateText: nextText,
+                latestAlertText: null,
+                statusText: nextText,
+              };
+            })
           : prev,
       );
       const matchingReqs = unlockRequests.filter((r) => Number(r.student_id) === Number(targetUserId));
@@ -1052,6 +1128,43 @@ function InstructorMonitoringContent() {
     setIsSendNoticeModalOpen(true);
   };
 
+  // Gia hạn thời gian phòng (cập nhật DB + push WS thời gian thực cho sinh viên)
+  const handleExtendRoom = async (minutes: number, reason: string, notify: boolean) => {
+    const targetRoomId =
+      realRoomId ?? (session.id && !isNaN(Number(session.id)) ? Number(session.id) : null);
+    if (!targetRoomId) {
+      extendSession(minutes, reason, notify);
+      return;
+    }
+    try {
+      const updated = await fetchWithAuth<{
+        duration_minutes?: number;
+        end_time?: string;
+      }>(`/api/v1/rooms/${targetRoomId}/extend`, {
+        method: 'POST',
+        body: JSON.stringify({
+          extend_minutes: minutes,
+          reason,
+          notify,
+        }),
+      });
+      setActiveRoomSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              durationMinutes: updated?.duration_minutes ?? prev.durationMinutes + minutes,
+              endTime: updated?.end_time ?? prev.endTime,
+            }
+          : prev
+      );
+      setClockNow(Date.now());
+      extendSession(minutes, reason, notify);
+    } catch (err: any) {
+      setUnlockNotice(err?.message || 'Không thể gia hạn thời gian phòng thi.');
+      setTimeout(() => setUnlockNotice(null), 4500);
+    }
+  };
+
   // Gửi thông báo trực tiếp qua WebSocket tới toàn bộ sinh viên trong phòng hoặc sinh viên chỉ định
   const handleSendNotice = (
     targetType: 'all' | 'group' | 'individual',
@@ -1060,10 +1173,30 @@ function InstructorMonitoringContent() {
     type: 'info' | 'warning' | 'time' | 'urgent',
     studentId?: string
   ) => {
-    sendAnnouncement(targetType, targetLabel, message, type, studentId);
-    const targetStudent = realStudents?.find(
-      (s) => s.id === studentId || String(s.userId) === String(studentId)
-    );
+    const normalizedTarget = String(studentId || '').trim().toLowerCase();
+    const targetStudent = normalizedTarget
+      ? realStudents?.find(
+          (s) =>
+            String(s.id).trim().toLowerCase() === normalizedTarget ||
+            (s.userId !== undefined && String(s.userId) === normalizedTarget)
+        )
+      : undefined;
+
+    if (targetType === 'individual' && realStudents && !targetStudent) {
+      setUnlockNotice(
+        `Mã số sinh viên "${studentId || ''}" không hợp lệ hoặc không thuộc phòng thi này.`
+      );
+      setTimeout(() => setUnlockNotice(null), 4500);
+      return;
+    }
+
+    if (realRoomId && (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN)) {
+      setUnlockNotice('Kết nối WebSocket phòng thi chưa sẵn sàng. Vui lòng thử lại sau vài giây.');
+      setTimeout(() => setUnlockNotice(null), 4500);
+      return;
+    }
+
+    sendAnnouncement(targetType, targetLabel, message, type, targetStudent?.id || studentId);
     const targetUserId = targetStudent?.userId
       ? String(targetStudent.userId)
       : studentId && !isNaN(Number(studentId))
@@ -1232,6 +1365,22 @@ function InstructorMonitoringContent() {
         body: JSON.stringify({ action }),
       });
       setPendingLateRequests((prev) => prev.filter((x) => x.userId !== studentUserId));
+      setRealStudents((prev) =>
+        prev
+          ? prev.map((s) =>
+              s.userId === studentUserId
+                ? {
+                    ...s,
+                    isLate: action === 'approve',
+                    isAbsent: action !== 'approve',
+                    status: 'normal',
+                    sessionStateText: action === 'approve' ? 'Điểm danh muộn' : 'Vắng mặt',
+                    statusText: action === 'approve' ? 'Điểm danh muộn' : 'Vắng mặt',
+                  }
+                : s,
+            )
+          : prev,
+      );
       setReloadTrigger((n) => n + 1);
       setUnlockNotice(
         action === 'approve'
@@ -1270,27 +1419,32 @@ function InstructorMonitoringContent() {
     if (!student || student.status === 'submitted') {
       return { camTrack: undefined, screenTrack: undefined };
     }
-    const candidateKeys = [
-      student.userId ? `user_${student.userId}` : '',
-      student.id ? `user_${student.id}` : '',
-      student.userId ? String(student.userId) : '',
-      student.id ? String(student.id) : '',
-    ].filter(Boolean);
+    const candidateKeys = student.userId
+      ? [`user_${student.userId}`, String(student.userId)]
+      : student.id
+      ? [`user_${student.id}`, String(student.id)]
+      : [];
 
     let matchedParticipant: (typeof participantTracks)[string] | undefined;
+    let matchedKey = '';
     for (const key of candidateKeys) {
       if (participantTracks[key]) {
         matchedParticipant = participantTracks[key];
+        matchedKey = key;
         break;
       }
     }
 
     let camTrack = matchedParticipant?.camera;
     if (!camTrack) {
-      for (const key of candidateKeys) {
-        if (remoteTracks[key]) {
-          camTrack = remoteTracks[key];
-          break;
+      if (matchedKey && remoteTracks[matchedKey]) {
+        camTrack = remoteTracks[matchedKey];
+      } else if (!matchedParticipant) {
+        for (const key of candidateKeys) {
+          if (remoteTracks[key]) {
+            camTrack = remoteTracks[key];
+            break;
+          }
         }
       }
     }
@@ -1298,6 +1452,23 @@ function InstructorMonitoringContent() {
     const screenTrack = matchedParticipant?.screen;
     return { camTrack, screenTrack };
   };
+
+  const displayRemainingMinutes = useMemo(() => {
+    if (activeRoomSession?.endTime) {
+      const endMs = new Date(String(activeRoomSession.endTime)).getTime();
+      if (Number.isFinite(endMs)) {
+        return Math.max(0, Math.ceil((endMs - clockNow) / 60000));
+      }
+    }
+    if (
+      typeof activeRoomSession?.durationMinutes === 'number' &&
+      activeRoomSession.durationMinutes > 0 &&
+      session.remainingMinutes <= 0
+    ) {
+      return activeRoomSession.durationMinutes;
+    }
+    return session.remainingMinutes;
+  }, [activeRoomSession?.endTime, activeRoomSession?.durationMinutes, clockNow, session.remainingMinutes]);
 
   const activeCount = camerasSource.filter((c) => {
     if (c.status === 'submitted') return false;
@@ -1356,9 +1527,18 @@ function InstructorMonitoringContent() {
     setCurrentPage(1);
   }, [statusFilter, searchQuery, realRoomId]);
 
+  const findFocusedStudentIndex = () => {
+    if (!focusedStudent) return -1;
+    return filteredCameras.findIndex((c) =>
+      focusedStudent.userId !== undefined && c.userId !== undefined
+        ? c.userId === focusedStudent.userId
+        : c.id === focusedStudent.id
+    );
+  };
+
   const handleNextStudent = () => {
     if (!focusedStudent) return;
-    const currentIndex = filteredCameras.findIndex((c) => c.id === focusedStudent.id);
+    const currentIndex = findFocusedStudentIndex();
     if (currentIndex !== -1 && currentIndex < filteredCameras.length - 1) {
       setFocusedStudent(filteredCameras[currentIndex + 1]);
     } else if (filteredCameras.length > 0) {
@@ -1368,7 +1548,7 @@ function InstructorMonitoringContent() {
 
   const handlePrevStudent = () => {
     if (!focusedStudent) return;
-    const currentIndex = filteredCameras.findIndex((c) => c.id === focusedStudent.id);
+    const currentIndex = findFocusedStudentIndex();
     if (currentIndex > 0) {
       setFocusedStudent(filteredCameras[currentIndex - 1]);
     } else if (filteredCameras.length > 0) {
@@ -1645,25 +1825,18 @@ function InstructorMonitoringContent() {
             {/* Đồng hồ đếm ngược */}
             <div className="flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50 px-3 py-1.5 font-mono text-xs font-bold text-slate-800 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">
               <Clock className="h-3.5 w-3.5 text-slate-500" />
-              <span>{session.remainingMinutes}p</span>
+              <span>{displayRemainingMinutes}p</span>
             </div>
 
-            {/* Nút Gia hạn phòng tùy chỉnh: CẤM gia hạn đối với các kỳ thi theo quy chế */}
-            {session.type === 'EXAM' ? (
-              <span className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-3 text-[11px] font-medium text-slate-500 dark:border-white/10 dark:bg-white/5 dark:text-slate-400" title="Quy chế khảo thí: Kỳ thi không cho phép gia hạn thêm thời gian">
-                <Clock className="h-3.5 w-3.5 text-slate-400" />
-                Thời gian cố định
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setIsExtendModalOpen(true)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 text-xs font-semibold text-[#2A282D] hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-stone-200 transition cursor-pointer shadow-2xs"
-              >
-                <Clock className="h-3.5 w-3.5" />
-                Gia hạn...
-              </button>
-            )}
+            {/* Nút Gia hạn phòng (áp dụng cho cả LAB và EXAM) */}
+            <button
+              type="button"
+              onClick={() => setIsExtendModalOpen(true)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 text-xs font-semibold text-[#2A282D] hover:bg-slate-50 dark:border-white/10 dark:bg-neutral-900 dark:text-stone-200 transition cursor-pointer shadow-2xs"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Gia hạn...
+            </button>
 
             {/* Nút Xem Danh sách Điểm danh 3 trạng thái */}
             {activeRoomSession?.id && (
@@ -1955,6 +2128,7 @@ function InstructorMonitoringContent() {
                       /* Trường hợp có luồng Màn hình: chiếu Màn hình chính + Webcam góc PiP */
                       <div className="relative h-full w-full">
                         <LiveKitVideoFeed
+                          key={`grid-screen-${student.userId ?? student.id}-${screenTrack.sid || 'screen'}`}
                           track={screenTrack}
                           muted
                           className="h-full w-full object-contain bg-black"
@@ -1962,6 +2136,7 @@ function InstructorMonitoringContent() {
                         {camTrack && (
                           <div className="absolute bottom-2 right-2 w-28 aspect-video rounded border border-white/40 shadow-lg overflow-hidden bg-black z-10">
                             <LiveKitVideoFeed
+                              key={`grid-pip-cam-${student.userId ?? student.id}-${camTrack.sid || 'cam'}`}
                               track={camTrack}
                               muted
                               className="h-full w-full object-cover"
@@ -1975,6 +2150,7 @@ function InstructorMonitoringContent() {
                     ) : camTrack ? (
                       /* Trường hợp có Webcam: chiếu Webcam full khung hình */
                       <LiveKitVideoFeed
+                        key={`grid-cam-${student.userId ?? student.id}-${camTrack.sid || 'cam'}`}
                         track={camTrack}
                         muted
                         className="h-full w-full object-cover"
@@ -2092,7 +2268,9 @@ function InstructorMonitoringContent() {
                         <div className="flex items-center justify-end gap-1 min-w-0 flex-wrap">
                           {(student.isLate ||
                             student.statusText.includes('muộn') ||
-                            effectiveSessionState.includes('muộn')) && (
+                            student.statusText.includes('trễ') ||
+                            effectiveSessionState.includes('muộn') ||
+                            effectiveSessionState.includes('trễ')) && (
                             <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/50">
                               Muộn
                             </span>
@@ -2461,7 +2639,12 @@ function InstructorMonitoringContent() {
                 </div>
               ) : (
                 displayViolations.map((vio) => {
-                  const matchedStudent = camerasSource.find((c) => c.id === vio.studentId || String(c.userId) === vio.studentId);
+                  const rawTarget = String(vio.studentId || '').trim();
+                  const matchedStudent = camerasSource.find(
+                    (c) =>
+                      c.id.trim().toLowerCase() === rawTarget.toLowerCase() ||
+                      (c.userId !== undefined && String(c.userId) === rawTarget)
+                  );
                   const isRecorded = vio.status === 'recorded';
                   const isDismissed = vio.status === 'dismissed';
 
@@ -2824,10 +3007,10 @@ function InstructorMonitoringContent() {
       <ExtendSessionModal
         isOpen={isExtendModalOpen}
         onClose={() => setIsExtendModalOpen(false)}
-        roomCode={session.roomCode}
-        currentRemainingMinutes={session.remainingMinutes}
+        roomCode={activeRoomSession?.id || session.roomCode}
+        currentRemainingMinutes={displayRemainingMinutes}
         onConfirm={(minutes, reason, notify) => {
-          extendSession(minutes, reason, notify);
+          void handleExtendRoom(minutes, reason, notify);
         }}
       />
 
@@ -2839,7 +3022,12 @@ function InstructorMonitoringContent() {
         }}
         studentsList={
           realStudents
-            ? realStudents.map((s) => ({ id: s.id, name: s.name }))
+            ? realStudents.map((s) => ({
+                id: s.id,
+                userId: s.userId,
+                studentCode: s.id,
+                name: s.name,
+              }))
             : []
         }
         defaultTarget={

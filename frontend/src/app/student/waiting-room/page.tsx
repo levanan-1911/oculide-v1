@@ -1141,7 +1141,7 @@ export default function StudentWaitingRoomPage() {
                   }
                   return (
                     <>
-                      Nếu vi phạm quá <strong>{lockPol.maxViolationsAllowed} lần</strong> (hoặc phát hiện <strong>khuôn mặt xa lạ</strong> không khớp người đã xác thực), bài thi sẽ bị <strong>Tạm khóa</strong> và cần Giảng viên mở khóa.
+                      Nếu vi phạm quá <strong>{lockPol.maxViolationsAllowed} lần</strong>, bài thi sẽ bị <strong>Tạm khóa</strong> và cần Giảng viên mở khóa.
                     </>
                   );
                 })()}

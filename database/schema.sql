@@ -390,6 +390,7 @@ CREATE TABLE ExamSessions (
     face_verified_at DATETIME2 NULL,
     last_unlocked_at DATETIME2 NULL,
     tab_warned BIT DEFAULT 0 NOT NULL,
+    is_late BIT DEFAULT 0 NOT NULL,
     start_time DATETIME2 DEFAULT GETDATE() NOT NULL,
     submitted_at DATETIME2 NULL,
     end_time DATETIME2 NULL,

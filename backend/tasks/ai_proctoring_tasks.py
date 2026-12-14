@@ -109,10 +109,10 @@ def _load_session_state(r, session_id: int) -> Dict[str, Any]:
     return _LOCAL_SESSION_STATE.get(session_id, {})
 
 def _save_session_state(r, session_id: int, state: Dict[str, Any]):
-    """Lưu trữ trạng thái giám sát chuỗi thời gian (TTL 300 giây)"""
+    """Lưu trữ trạng thái giám sát chuỗi thời gian (TTL 600 giây để giữ đủ chu kỳ 5 phút)."""
     if r:
         try:
-            r.set(f"proctor:state:{session_id}", json.dumps(state), ex=300)
+            r.set(f"proctor:state:{session_id}", json.dumps(state), ex=600)
         except Exception:
             pass
     _LOCAL_SESSION_STATE[session_id] = state
@@ -255,10 +255,7 @@ def analyze_frame(
         detected_objects = result.get("detected_objects", [])
         phone_objs = [
             o for o in detected_objects
-            if (
-                ("phone" in o.get("class_name", "").lower() and "earphone" not in o.get("class_name", "").lower() and "headphone" not in o.get("class_name", "").lower())
-                or "remote" in o.get("class_name", "").lower()
-            )
+            if ("phone" in o.get("class_name", "").lower() and "earphone" not in o.get("class_name", "").lower() and "headphone" not in o.get("class_name", "").lower())
         ]
         phone_history = session_state.get("phone_history", [])
         phone_history.append(1 if phone_objs else 0)
@@ -280,16 +277,25 @@ def analyze_frame(
 
         for obj in detected_objects:
             c_name = obj.get("class_name", "").lower()
-            if any(k in c_name for k in ("book", "laptop", "tv", "monitor", "earphone", "headphone", "smartwatch", "watch")):
+            if any(k in c_name for k in ("earphone", "headphone", "smartwatch", "watch", "book", "laptop", "tv", "monitor")):
                 obj_key = f"obj_{c_name}_start"
+                required_dwell = 5.0 if any(k in c_name for k in ("book", "laptop", "tv", "monitor")) else 3.0
                 if not session_state.get(obj_key):
                     session_state[obj_key] = now
-                elif now - session_state[obj_key] >= 3.0:
+                elif now - session_state[obj_key] >= required_dwell:
                     sev = "high" if any(k in c_name for k in ("laptop", "tv", "monitor", "earphone", "headphone", "smartwatch", "watch")) else "medium"
+                    if "earphone" in c_name or "headphone" in c_name:
+                        obj_desc = "Phát hiện tai nghe / thiết bị âm thanh trong khung hình camera"
+                    elif "smartwatch" in c_name or "watch" in c_name:
+                        obj_desc = "Phát hiện đồng hồ thông minh / thiết bị đeo tay trong khung hình camera"
+                    elif "book" in c_name:
+                        obj_desc = "Phát hiện tài liệu / sách vở xuất hiện liên tục trong khung hình camera"
+                    else:
+                        obj_desc = "Phát hiện thiết bị màn hình / laptop phụ trong khung hình camera"
                     if _add_violation_with_cooldown(
                         "suspicious_object",
                         sev,
-                        f"Phát hiện vật thể khả nghi ({c_name}) duy trì trong khung hình camera",
+                        obj_desc,
                         cooldown_sec=30.0,
                     ):
                         attention_status = "violation"
@@ -476,13 +482,17 @@ def analyze_frame(
         session_state["no_face_start"] = None
         session_state["no_face_violation_triggered"] = False
 
-    # D1. Đối chiếu sinh trắc học 1:1 (chỉ chạy khi có đúng 1 khuôn mặt rõ, chính diện, không bị miễn cam; >=2 mặt cứ cảnh báo multiple_faces bình thường)
+    # D1. Đối chiếu sinh trắc học 1:1 (chỉ chạy khi có đúng 1 khuôn mặt rõ, chính diện, không bị miễn cam; cần xác nhận >= 2 khung hình liên tiếp trước khi ghi vi phạm)
     if face_count == 1 and not is_cam_off_or_covered and ai_face_enabled and not is_camera_exempt:
         frame_emb = result.get("face_embedding")
         is_frontal_face = bool(result.get("face_is_frontal", True))
-        is_pose_clear = abs(raw_yaw) <= 32.0 and -25.0 <= raw_pitch <= 25.0
+        asym_ratio = result.get("face_asym_ratio")
+        is_strictly_frontal = is_frontal_face and (asym_ratio is None or float(asym_ratio) <= 0.38)
+        is_pose_clear = abs(raw_yaw) <= 30.0 and -22.0 <= raw_pitch <= 22.0
+        lap_var = lighting.get("laplacian_var")
+        is_sharp = lap_var is None or float(lap_var) >= 20.0
         is_lighting_usable = (not lighting.get("is_too_dark")) and (not lighting.get("is_overexposed"))
-        if frame_emb and is_frontal_face and is_pose_clear and is_lighting_usable:
+        if frame_emb and is_strictly_frontal and is_pose_clear and is_lighting_usable and is_sharp:
             unlock_grace_active = False
             if r is not None:
                 try:
@@ -506,13 +516,33 @@ def analyze_frame(
                     sim_score = proctor_detector.compare_face_embeddings(baseline_emb, frame_emb)
                     threshold = float(getattr(proctor_detector, "FACE_SIMILARITY_THRESHOLD", FACE_SIMILARITY_THRESHOLD))
                     if sim_score is not None and sim_score < threshold:
-                        if _add_violation_with_cooldown(
-                            "face_mismatch",
-                            "critical",
-                            f"Phát hiện khuôn mặt xa lạ không khớp với thí sinh đã xác thực (Độ tương đồng: {sim_score:.2f} < {threshold:.2f}). Hệ thống đã chụp bằng chứng và tạm khóa bài thi.",
-                            cooldown_sec=10.0,
-                        ):
-                            attention_status = "violation"
+                        mismatch_streak = int(session_state.get("face_mismatch_streak") or 0) + 1
+                        session_state["face_mismatch_streak"] = mismatch_streak
+                        if mismatch_streak == 1:
+                            if attention_status == "normal":
+                                attention_status = "warning"
+                            if gentle_reminder is None:
+                                gentle_reminder = {
+                                    "type": "proctor_reminder",
+                                    "room_id": room_id,
+                                    "student_id": student_id,
+                                    "session_id": session_id,
+                                    "message": "Nhắc nhở: Hệ thống chưa khớp được khuôn mặt của bạn với ảnh xác thực. Vui lòng ngồi thẳng chính diện và đảm bảo đủ ánh sáng.",
+                                    "dwell_seconds": 0.0,
+                                }
+                        elif mismatch_streak >= 2:
+                            if _add_violation_with_cooldown(
+                                "face_mismatch",
+                                "critical",
+                                f"Phát hiện khuôn mặt chưa khớp với thí sinh đã xác thực (Độ tương đồng: {sim_score:.2f} < {threshold:.2f}). Hệ thống đã chụp bằng chứng ghi nhận vi phạm.",
+                                cooldown_sec=30.0,
+                            ):
+                                attention_status = "violation"
+                            session_state["face_mismatch_streak"] = 0
+                    elif sim_score is not None:
+                        session_state["face_mismatch_streak"] = 0
+    else:
+        session_state["face_mismatch_streak"] = 0
 
     # D. Nhiều khuôn mặt trước camera (Dwell >= 3s HOẶC xuất hiện >= 3/5 khung hình gần nhất - chống chập chờn)
     multi_face_history = session_state.get("multi_face_history", [])
@@ -601,17 +631,24 @@ def analyze_frame(
                     + sum((p - pitch_mean) ** 2 for p in pitch_vals)
                 ) / (2 * len(pose_history))
 
-                if ear_variance < 1e-6 and pose_variance < 0.05 and not session_state.get("liveness_violation_triggered", False):
-                    if _add_violation_with_cooldown(
-                        "suspicious_object",
-                        "high",
-                        "Phát hiện hình ảnh bất động tuyệt đối không có chuyển động tự nhiên (Nghi vấn webcam ảo)",
-                        cooldown_sec=60.0,
-                    ):
-                        attention_status = "violation"
-                    session_state["liveness_violation_triggered"] = True
+                if ear_variance < 1e-6 and pose_variance < 0.05:
+                    if not session_state.get("liveness_static_start"):
+                        session_state["liveness_static_start"] = now
+                    elif (now - float(session_state["liveness_static_start"])) >= 300.0 and not session_state.get("liveness_violation_triggered", False):
+                        if _add_violation_with_cooldown(
+                            "suspicious_object",
+                            "high",
+                            "Phát hiện hình ảnh bất động liên tục trên 5 phút không có chuyển động tự nhiên (Nghi vấn webcam ảo)",
+                            cooldown_sec=300.0,
+                        ):
+                            attention_status = "violation"
+                        session_state["liveness_violation_triggered"] = True
+                else:
+                    session_state["liveness_static_start"] = None
+                    session_state["liveness_violation_triggered"] = False
 
     # G. Kiểm tra đóng băng khung hình (Freeze Frame / Static Photo) bằng perceptual dHash chịu nhiễu nhẹ
+    # Chỉ báo vi phạm khi khung hình đóng băng liên tục đủ 5 phút (300 giây)
     if not is_cam_off_or_covered:
         current_dhash = result.get("dhash")
         last_dhash = session_state.get("last_frame_dhash")
@@ -628,18 +665,21 @@ def analyze_frame(
 
         if is_same_frame:
             identical_count += 1
-            # Nếu gửi 6 frame liên tiếp giống nhau (~24s liên tục)
-            if identical_count >= 6 and not session_state.get("frozen_camera_violation_triggered", False):
+            if not session_state.get("frozen_frame_start"):
+                session_state["frozen_frame_start"] = now
+            frozen_elapsed = now - float(session_state["frozen_frame_start"])
+            if frozen_elapsed >= 300.0 and not session_state.get("frozen_camera_violation_triggered", False):
                 if _add_violation_with_cooldown(
                     "suspicious_object",
                     "high",
-                    "Phát hiện khung hình webcam bị đóng băng hoặc sử dụng ảnh tĩnh cố định",
-                    cooldown_sec=60.0,
+                    "Phát hiện khung hình webcam bị đóng băng liên tục trên 5 phút hoặc sử dụng ảnh tĩnh cố định",
+                    cooldown_sec=300.0,
                 ):
                     attention_status = "violation"
                 session_state["frozen_camera_violation_triggered"] = True
         else:
             identical_count = 0
+            session_state["frozen_frame_start"] = None
             session_state["frozen_camera_violation_triggered"] = False
 
         if current_dhash:
@@ -647,6 +687,7 @@ def analyze_frame(
         session_state["identical_frame_count"] = identical_count
     else:
         session_state["identical_frame_count"] = 0
+        session_state["frozen_frame_start"] = None
         session_state["frozen_camera_violation_triggered"] = False
 
     # 4. Quản lý lưu trữ ảnh snapshot & tối ưu DB Snapshots:
@@ -682,6 +723,14 @@ def analyze_frame(
                 message=f"Lỗi khi lưu snapshot phiên {session_id}: {str(db_err)}"
             )
 
+    # Giảm nhiễu nhắc nhở mềm: mỗi 20 giây mới gửi tối đa 1 proctor_reminder cho sinh viên
+    if gentle_reminder:
+        last_rem_ts = float(session_state.get("last_gentle_reminder_ts") or 0.0)
+        if (now - last_rem_ts) >= 20.0:
+            session_state["last_gentle_reminder_ts"] = now
+        else:
+            gentle_reminder = None
+
     # Lưu lại trạng thái phiên thi
     _save_session_state(r, session_id, session_state)
 
@@ -713,6 +762,8 @@ def analyze_frame(
                     "snapshot_url": snapshot_url,
                     "detected_at": detected_iso,
                     "session_locked": bool((created_vio or {}).get("session_locked")),
+                    "effective_violations": (created_vio or {}).get("effective_violations"),
+                    "max_violations_allowed": (created_vio or {}).get("max_violations_allowed"),
                     "violation": {
                         "violation_id": vio_id,
                         "session_id": session_id,

@@ -64,10 +64,15 @@ OPENIMAGES_CLASS_MAP: Dict[str, Tuple[int, str]] = {
 OPENIMAGES_CLASS_DESC_URL = "https://storage.googleapis.com/openimages/v5/class-descriptions-boxable.csv"
 OPENIMAGES_SPLIT_URLS: Dict[str, str] = {
     "train": "https://storage.googleapis.com/openimages/v6/oidv6-train-annotations-bbox.csv",
-    "validation": "https://storage.googleapis.com/openimages/validation/validation-annotations-bbox.csv",
-    "test": "https://storage.googleapis.com/openimages/test/test-annotations-bbox.csv",
+    "validation": "https://storage.googleapis.com/openimages/v5/validation-annotations-bbox.csv",
+    "test": "https://storage.googleapis.com/openimages/v5/test-annotations-bbox.csv",
+}
+OPENIMAGES_SPLIT_FALLBACK_URLS: Dict[str, List[str]] = {
+    "validation": ["https://storage.googleapis.com/openimages/2018_04/validation/validation-annotations-bbox.csv"],
+    "test": ["https://storage.googleapis.com/openimages/2018_04/test/test-annotations-bbox.csv"],
 }
 OPENIMAGES_IMAGE_URL_TEMPLATE = "https://s3.amazonaws.com/open-images-dataset/{split}/{image_id}.jpg"
+OPENIMAGES_IMAGE_FALLBACK_TEMPLATE = "https://open-images-dataset.s3.amazonaws.com/{split}/{image_id}.jpg"
 
 
 def create_exam_dataset_yaml(
@@ -96,21 +101,33 @@ def create_exam_dataset_yaml(
     return yaml_file
 
 
-def _download_file(url: str, dest: Path, timeout: int = 60) -> Path:
+def _download_file(url: str, dest: Path, timeout: int = 60, fallback_urls: Optional[List[str]] = None) -> Path:
     if dest.exists() and dest.stat().st_size > 0:
         logger.info("Dùng cache cục bộ: %s", dest)
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("Đang tải metadata: %s", url)
-    tmp_path = dest.with_suffix(dest.suffix + ".part")
-    with requests.get(url, stream=True, timeout=timeout) as resp:
-        resp.raise_for_status()
-        with open(tmp_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
-    os.replace(tmp_path, dest)
-    return dest
+    candidates = [url] + list(fallback_urls or [])
+    last_exc: Optional[Exception] = None
+    for idx, candidate_url in enumerate(candidates):
+        logger.info("Đang tải metadata: %s", candidate_url)
+        tmp_path = dest.with_suffix(dest.suffix + ".part")
+        try:
+            with requests.get(candidate_url, stream=True, timeout=timeout) as resp:
+                resp.raise_for_status()
+                with open(tmp_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+            os.replace(tmp_path, dest)
+            return dest
+        except Exception as exc:
+            last_exc = exc
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            if idx + 1 < len(candidates):
+                logger.warning("URL %s lỗi (%s), thử mirror dự phòng...", candidate_url, exc)
+    assert last_exc is not None
+    raise last_exc
 
 
 def load_openimages_mid_mapping(cache_dir: Path) -> Dict[str, int]:
@@ -328,8 +345,11 @@ def _download_and_save_single_image(
     if out_img_path.exists() and out_lbl_path.exists() and out_img_path.stat().st_size > 0:
         return True
 
-    url = OPENIMAGES_IMAGE_URL_TEMPLATE.format(split=oi_split, image_id=image_id)
-    for attempt in range(2):
+    urls = [
+        OPENIMAGES_IMAGE_URL_TEMPLATE.format(split=oi_split, image_id=image_id),
+        OPENIMAGES_IMAGE_FALLBACK_TEMPLATE.format(split=oi_split, image_id=image_id),
+    ]
+    for attempt, url in enumerate(urls):
         try:
             resp = session.get(url, timeout=20)
             if resp.status_code != 200 or not resp.content:
@@ -451,8 +471,16 @@ def prepare_openimages_dataset(
 
     mid_to_cls = load_openimages_mid_mapping(cache_dir)
 
-    val_csv = _download_file(OPENIMAGES_SPLIT_URLS["validation"], cache_dir / "validation-annotations-bbox.csv")
-    test_csv = _download_file(OPENIMAGES_SPLIT_URLS["test"], cache_dir / "test-annotations-bbox.csv")
+    val_csv = _download_file(
+        OPENIMAGES_SPLIT_URLS["validation"],
+        cache_dir / "validation-annotations-bbox.csv",
+        fallback_urls=OPENIMAGES_SPLIT_FALLBACK_URLS.get("validation"),
+    )
+    test_csv = _download_file(
+        OPENIMAGES_SPLIT_URLS["test"],
+        cache_dir / "test-annotations-bbox.csv",
+        fallback_urls=OPENIMAGES_SPLIT_FALLBACK_URLS.get("test"),
+    )
 
     val_boxes = collect_boxes_from_local_csv(val_csv, mid_to_cls, val_per_class, seed=seed)
     test_boxes = collect_boxes_from_local_csv(test_csv, mid_to_cls, test_per_class, seed=seed)

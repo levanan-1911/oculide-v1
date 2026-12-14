@@ -115,7 +115,6 @@ export default function InstructorReportsView() {
   const [selectedScoreBand, setSelectedScoreBand] = useState('all');
   const [scoreRangeFilter, setScoreRangeFilter] = useState<'all' | '0-4.9' | '5-7.9' | '8-10'>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'needs-review' | 'confirmed' | 'perfect'>('all');
-  const [scoreSortBy, setScoreSortBy] = useState<'score_desc' | 'violations_desc' | 'violations_asc'>('score_desc');
   const [violationSortBy, setViolationSortBy] = useState<'violations_desc' | 'violations_asc' | 'default'>('violations_desc');
   const [searchQuery, setSearchQuery] = useState('');
   const [reviewingStudent, setReviewingStudent] = useState<StudentReportRecord | null>(null);
@@ -355,9 +354,11 @@ export default function InstructorReportsView() {
 
         const allSessions: Array<{
           session_id: number;
+          room_id?: number;
           student_id: number;
           started_at: string;
           status: string;
+          is_late?: boolean;
         }> = [];
 
         const allSubmissions: Array<{
@@ -410,6 +411,7 @@ export default function InstructorReportsView() {
               student_id: number;
               started_at: string;
               status: string;
+              is_late?: boolean;
             }>>(`/api/v1/sessions/room/${r.room_id}`),
             fetchWithAuth<Array<{
               submission_id: number;
@@ -441,7 +443,7 @@ export default function InstructorReportsView() {
             allViolations.push(...vioRes.value);
           }
           if (sessRes.status === 'fulfilled' && Array.isArray(sessRes.value)) {
-            allSessions.push(...sessRes.value);
+            allSessions.push(...sessRes.value.map((s) => ({ ...s, room_id: r.room_id })));
           }
           if (subRes.status === 'fulfilled' && Array.isArray(subRes.value)) {
             allSubmissions.push(...subRes.value);
@@ -584,16 +586,44 @@ export default function InstructorReportsView() {
         });
 
         const resolveAttendanceStatus = (
-          sess: { status?: string } | undefined,
+          sess: { status?: string; is_late?: boolean } | undefined,
           hasSub: boolean
         ): AttendanceStatus => {
           if (sess) {
             const s = String(sess.status || '').toLowerCase();
-            if (s === 'late' || s === 'muon' || s === 'diem_danh_muon') return 'late';
+            if (s === 'rejected_late') {
+              return hasAnyStartedOrEndedRoom ? 'absent' : 'not_arrived';
+            }
+            if (
+              Boolean(sess.is_late) ||
+              s === 'late' ||
+              s === 'pending_late' ||
+              s === 'muon' ||
+              s === 'diem_danh_muon'
+            ) {
+              return 'late';
+            }
             return 'ontime';
           }
           if (hasSub) return 'ontime';
           return hasAnyStartedOrEndedRoom ? 'absent' : 'not_arrived';
+        };
+
+        const computeLateMinutes = (
+          sess: { room_id?: number; started_at?: string } | undefined,
+          attStatus: AttendanceStatus
+        ): number | null => {
+          if (!sess) return null;
+          if (attStatus !== 'late') return 0;
+          const matchedRoom = activeRoomsToFetch.find((r) => r.room_id === sess.room_id) ?? primaryRoom;
+          if (matchedRoom?.scheduledAt && sess.started_at) {
+            const startMs = new Date(sess.started_at).getTime();
+            const schedMs = new Date(matchedRoom.scheduledAt).getTime();
+            if (!Number.isNaN(startMs) && !Number.isNaN(schedMs) && startMs > schedMs) {
+              return Math.max(1, Math.round((startMs - schedMs) / 60000));
+            }
+          }
+          return 1;
         };
 
         const attendanceList: AttendanceRecord[] = enrolledStudents.map((st) => {
@@ -605,7 +635,7 @@ export default function InstructorReportsView() {
             name: st.full_name || st.username,
             studentClass: className,
             checkInTime: sess ? new Date(sess.started_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) : null,
-            lateMinutes: attStatus === 'late' ? 1 : sess ? 0 : null,
+            lateMinutes: computeLateMinutes(sess, attStatus),
             status: attStatus,
           };
         });
@@ -621,7 +651,7 @@ export default function InstructorReportsView() {
               name: sb.student_name,
               studentClass: className,
               checkInTime: sess ? new Date(sess.started_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) : null,
-              lateMinutes: attStatus === 'late' ? 1 : sess ? 0 : null,
+              lateMinutes: computeLateMinutes(sess, attStatus),
               status: attStatus,
             });
           });
@@ -727,23 +757,11 @@ export default function InstructorReportsView() {
     return rankMap;
   }, [records]);
 
-  // Sắp xếp bảng điểm (mặc định: điểm cao nhất -> hỗ trợ chuyển xếp hạng theo số lần vi phạm)
-  const sortedScoreRecords = useMemo(() => {
-    const copy = [...records];
-    if (scoreSortBy === 'violations_desc') {
-      return copy.sort((a, b) => {
-        const diff = getEffectiveViolationCount(b) - getEffectiveViolationCount(a);
-        return diff !== 0 ? diff : b.finalScore - a.finalScore;
-      });
-    }
-    if (scoreSortBy === 'violations_asc') {
-      return copy.sort((a, b) => {
-        const diff = getEffectiveViolationCount(a) - getEffectiveViolationCount(b);
-        return diff !== 0 ? diff : b.finalScore - a.finalScore;
-      });
-    }
-    return copy.sort((a, b) => b.finalScore - a.finalScore);
-  }, [records, scoreSortBy]);
+  // Sắp xếp bảng điểm theo điểm chính thức từ cao xuống thấp
+  const sortedScoreRecords = useMemo(
+    () => [...records].sort((a, b) => b.finalScore - a.finalScore),
+    [records],
+  );
 
   // Thống kê tổng hợp KPI
   const stats = useMemo(() => {
@@ -1746,17 +1764,7 @@ export default function InstructorReportsView() {
             if (!q) return true;
             return st.name.toLowerCase().includes(q) || st.id.toLowerCase().includes(q);
           })
-          .sort((a, b) => {
-            if (scoreSortBy === 'violations_desc') {
-              const diff = getEffectiveViolationCount(b) - getEffectiveViolationCount(a);
-              return diff !== 0 ? diff : b.finalScore - a.finalScore;
-            }
-            if (scoreSortBy === 'violations_asc') {
-              const diff = getEffectiveViolationCount(a) - getEffectiveViolationCount(b);
-              return diff !== 0 ? diff : b.finalScore - a.finalScore;
-            }
-            return b.finalScore - a.finalScore;
-          });
+          .sort((a, b) => b.finalScore - a.finalScore);
         const maxCount = Math.max(...scoreDistribution.map((item) => item.count), 1);
 
         return (
@@ -1780,7 +1788,7 @@ export default function InstructorReportsView() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
+            <div className="grid grid-cols-1 gap-6 xl:gap-8 xl:grid-cols-12 items-start">
               {/* BÊN TRÁI (7/12): DANH SÁCH BẢNG ĐIỂM SINH VIÊN */}
               <div className="xl:col-span-7 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-md border border-slate-200 bg-white p-3 shadow-2xs dark:border-white/10 dark:bg-slate-900">
@@ -1808,16 +1816,6 @@ export default function InstructorReportsView() {
 
                   <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
                     <select
-                      aria-label="Sắp xếp bảng điểm"
-                      value={scoreSortBy}
-                      onChange={(e) => setScoreSortBy(e.target.value as typeof scoreSortBy)}
-                      className="h-9 rounded-md border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 outline-none transition focus:border-slate-900 dark:focus:border-white focus:ring-1 focus:ring-slate-900 dark:focus:ring-white/20 cursor-pointer dark:border-white/10 dark:bg-neutral-950 dark:text-slate-200"
-                    >
-                      <option value="score_desc">Sắp theo Điểm cao nhất</option>
-                      <option value="violations_desc">Xếp hạng vi phạm (#1 nhiều nhất)</option>
-                      <option value="violations_asc">Ít vi phạm nhất trước</option>
-                    </select>
-                    <select
                       aria-label="Lọc theo khoảng điểm"
                       value={scoreRangeFilter}
                       onChange={(e) => setScoreRangeFilter(e.target.value as typeof scoreRangeFilter)}
@@ -1839,7 +1837,6 @@ export default function InstructorReportsView() {
                           <th className="px-4 py-3">MSSV</th>
                           <th className="px-4 py-3">Họ và Tên</th>
                           <th className="px-4 py-3 text-center">Điểm</th>
-                          <th className="px-4 py-3 text-center">Vi phạm (Hạng)</th>
                           <th className="px-4 py-3 text-center">Công bố</th>
                           <th className="px-4 py-3 text-right">Thao tác</th>
                         </tr>
@@ -1847,15 +1844,13 @@ export default function InstructorReportsView() {
                       <tbody className="divide-y divide-slate-200 dark:divide-white/5">
                         {scoreTableRows.length === 0 ? (
                           <tr>
-                            <td colSpan={6} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
+                            <td colSpan={5} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
                               Không có sinh viên nào phù hợp.
                             </td>
                           </tr>
                         ) : (
                           scoreTableRows.map((st) => {
                             const hasSub = submissions.some((s) => (s.student_code || `SV-${s.student_id}`) === st.id);
-                            const vCount = getEffectiveViolationCount(st);
-                            const vRank = violationRankByStudentId.get(st.id);
                             return (
                               <tr key={st.id} className="transition hover:bg-slate-50/70 dark:hover:bg-white/[0.03]">
                                 <td className="px-4 py-3 font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">{st.id}</td>
@@ -1866,15 +1861,6 @@ export default function InstructorReportsView() {
                                   <span className="rounded px-2 py-0.5 text-xs font-mono font-bold bg-slate-100 text-slate-800 border border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10">
                                     {st.finalScore.toFixed(1)} / 10
                                   </span>
-                                </td>
-                                <td className="px-4 py-3 text-center whitespace-nowrap">
-                                  {vCount > 0 ? (
-                                    <span className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-mono font-bold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30">
-                                      {vRank ? `#${vRank} • ` : ''}{vCount} lỗi
-                                    </span>
-                                  ) : (
-                                    <span className="font-mono text-[11px] text-slate-400">0 lỗi</span>
-                                  )}
                                 </td>
                                 <td className="px-4 py-3 text-center whitespace-nowrap">
                                   <span
@@ -1912,7 +1898,7 @@ export default function InstructorReportsView() {
               </div>
 
               {/* BÊN PHẢI (5/12): BIỂU ĐỒ CỘT PHỔ ĐIỂM */}
-              <div className="xl:col-span-5 rounded-md border border-slate-200 bg-white p-5 shadow-2xs dark:border-white/10 dark:bg-slate-900">
+              <div className="xl:col-span-5 xl:ml-3 rounded-md border border-slate-200 bg-white p-5 shadow-2xs dark:border-white/10 dark:bg-slate-900">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-serif font-bold text-slate-900 dark:text-white">Biểu đồ Phổ điểm</h2>

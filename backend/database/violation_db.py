@@ -199,17 +199,13 @@ def create_violation(
         risk_score = int(risk_row[0]) if risk_row and risk_row[0] is not None else 0
         effective_count = int(risk_row[1]) if risk_row and len(risk_row) > 1 and risk_row[1] is not None else 0
 
-        is_identity_lock = (
-            violation_type == "face_mismatch"
-            and not is_camera_exempt
-            and cfg.get("aiFaceDetection") is not False
-        )
-        should_lock_session = (
-            (allow_auto_lock and (risk_score >= LOCK_RISK_THRESHOLD or effective_count >= max_violations_allowed))
-            or is_identity_lock
+        # Chỉ tự động khóa phiên thi khi chính sách cho phép và vượt ngưỡng số lần / rủi ro cho phép
+        # (không khóa sớm ở lần 1/3 hoặc 2/3 ngay cả với face_mismatch)
+        should_lock_session = bool(
+            allow_auto_lock and (risk_score >= LOCK_RISK_THRESHOLD or effective_count >= max_violations_allowed)
         )
         if should_lock_session:
-            # Tự động khóa phiên thi ngay lập tức khi vượt ngưỡng quy chế hoặc phát hiện khuôn mặt xa lạ
+            # Tự động khóa phiên thi khi đạt ngưỡng vi phạm quy chế
             cursor.execute(
                 "UPDATE ExamSessions SET status = 'locked' WHERE session_id = ? AND status NOT IN ('completed', 'da_nop', 'submitted')",
                 (session_id,)
@@ -231,6 +227,8 @@ def create_violation(
                 "reviewed_by": row[10],
                 "reviewed_at": row[11],
                 "session_locked": bool(should_lock_session),
+                "effective_violations": effective_count,
+                "max_violations_allowed": max_violations_allowed,
             }
         raise Exception("Không thể ghi nhận vi phạm")
     finally:

@@ -3,6 +3,7 @@ import {
   captureScreenSnapshotFromSources,
   countFullscreenExitViolations,
   getViolationStorageKeys,
+  normalizeExamRoomType,
   resolveAutoLockPolicy,
   summarizeCountedViolations,
 } from "@/utils/proctoringCapture";
@@ -58,6 +59,19 @@ describe("Proctoring Violation Policy & Screen Snapshot Capture", () => {
     });
     expect(examDisabledPolicy.isAutoLockEnabled).toBe(false);
     expect(examDisabledPolicy.maxViolationsAllowed).toBe(4);
+
+    const examOpenTabAutoLockPolicy = resolveAutoLockPolicy("exam", {
+      allowTabSwitch: true,
+      autoLock: true,
+      maxTabSwitches: 3,
+    });
+    expect(examOpenTabAutoLockPolicy.isAutoLockEnabled).toBe(true);
+    expect(examOpenTabAutoLockPolicy.maxViolationsAllowed).toBe(3);
+
+    expect(normalizeExamRoomType("MIDTERM", "MIDTERM")).toBe("exam");
+    expect(normalizeExamRoomType("final", "FINAL")).toBe("exam");
+    expect(normalizeExamRoomType("EXAM", undefined)).toBe("exam");
+    expect(normalizeExamRoomType("lab", "LAB")).toBe("lab");
   });
 
   it("ignores rejected and low-severity rows when summarizing server violations", () => {

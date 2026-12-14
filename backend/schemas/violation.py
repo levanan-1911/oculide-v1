@@ -49,6 +49,9 @@ class ViolationResponse(BaseModel):
     reviewed_at: Optional[datetime] = None
     student_name: Optional[str] = None
     student_code: Optional[str] = None
+    session_locked: bool = False
+    effective_violations: Optional[int] = None
+    max_violations_allowed: Optional[int] = None
 
 class ViolationStatsItem(BaseModel):
     violation_type: str

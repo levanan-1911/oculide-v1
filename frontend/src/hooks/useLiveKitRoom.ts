@@ -215,40 +215,64 @@ export function useLiveKitRoom({
           }
         };
 
+        const removeVideoTrack = (
+          identity: string,
+          publication?: RemoteTrackPublication,
+          track?: RemoteTrack | null
+        ) => {
+          const isVideo =
+            track?.kind === Track.Kind.Video ||
+            publication?.kind === Track.Kind.Video ||
+            publication?.source === Track.Source.Camera ||
+            publication?.source === Track.Source.ScreenShare;
+          if (!isVideo) return;
+
+          const isScreen =
+            publication?.source === Track.Source.ScreenShare ||
+            track?.source === Track.Source.ScreenShare ||
+            String(publication?.trackName || '').toLowerCase().includes('screen');
+          if (!isScreen) {
+            setRemoteTracks((prev) => {
+              if (!(identity in prev)) return prev;
+              const next = { ...prev };
+              delete next[identity];
+              return next;
+            });
+          }
+          setParticipantTracks((prev) => {
+            const current = prev[identity] || {};
+            const nextParticipant: ParticipantTracks = {
+              ...current,
+              camera: !isScreen ? undefined : current.camera,
+              screen: isScreen ? undefined : current.screen,
+            };
+            const next = { ...prev };
+            if (!nextParticipant.camera && !nextParticipant.screen) {
+              delete next[identity];
+            } else {
+              next[identity] = nextParticipant;
+            }
+            return next;
+          });
+        };
+
         const handleTrackUnsubscribed = (
           track: RemoteTrack,
           publication: RemoteTrackPublication,
           participant: RemoteParticipant
         ) => {
-          if (track.kind === Track.Kind.Video) {
-            const isScreen =
-              publication.source === Track.Source.ScreenShare ||
-              track.source === Track.Source.ScreenShare ||
-              String(publication.trackName || '').toLowerCase().includes('screen');
-            if (!isScreen) {
-              setRemoteTracks((prev) => {
-                if (!(participant.identity in prev)) return prev;
-                const next = { ...prev };
-                delete next[participant.identity];
-                return next;
-              });
-            }
-            setParticipantTracks((prev) => {
-              const current = prev[participant.identity] || {};
-              const nextParticipant: ParticipantTracks = {
-                ...current,
-                camera: !isScreen ? undefined : current.camera,
-                screen: isScreen ? undefined : current.screen,
-              };
-              const next = { ...prev };
-              if (!nextParticipant.camera && !nextParticipant.screen) {
-                delete next[participant.identity];
-              } else {
-                next[participant.identity] = nextParticipant;
-              }
-              return next;
-            });
-          }
+          removeVideoTrack(participant.identity, publication, track);
+        };
+
+        const handleTrackUnpublished = (
+          publication: RemoteTrackPublication,
+          participant: RemoteParticipant
+        ) => {
+          removeVideoTrack(
+            participant.identity,
+            publication,
+            (publication.track as RemoteTrack | undefined) ?? null
+          );
         };
 
         const handleParticipantDisconnected = (participant: RemoteParticipant) => {
@@ -274,12 +298,14 @@ export function useLiveKitRoom({
 
         room.on(RoomEvent.TrackSubscribed, handleTrackSubscribed);
         room.on(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
+        room.on(RoomEvent.TrackUnpublished, handleTrackUnpublished);
         room.on(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
         room.on(RoomEvent.LocalTrackUnpublished, handleLocalTrackUnpublished);
 
         cleanupRoom = () => {
           room.off(RoomEvent.TrackSubscribed, handleTrackSubscribed);
           room.off(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
+          room.off(RoomEvent.TrackUnpublished, handleTrackUnpublished);
           room.off(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
           room.off(RoomEvent.LocalTrackUnpublished, handleLocalTrackUnpublished);
           room.disconnect();

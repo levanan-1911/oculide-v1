@@ -44,6 +44,29 @@ export function getViolationStorageKeys(sessionId: number): ViolationStorageKeys
 }
 
 /**
+ * Normalizes backend room_type/session_type variants ('EXAM', 'midterm', 'final', etc.) into 'exam' | 'lab'.
+ */
+export function normalizeExamRoomType(
+  roomType?: unknown,
+  sessionType?: unknown,
+): "lab" | "exam" {
+  const rt = String(roomType || "").trim().toLowerCase();
+  const st = String(sessionType || "").trim().toLowerCase();
+  if (
+    rt === "exam" ||
+    rt === "midterm" ||
+    rt === "final" ||
+    rt === "final_exam" ||
+    st === "midterm" ||
+    st === "final" ||
+    st === "exam"
+  ) {
+    return "exam";
+  }
+  return "lab";
+}
+
+/**
  * Computes auto-lock enablement and effective threshold without locking practice lab rooms.
  */
 export function resolveAutoLockPolicy(
@@ -66,7 +89,7 @@ export function resolveAutoLockPolicy(
   const isAutoLockEnabled =
     roomType !== "lab" &&
     config?.autoLock !== false &&
-    config?.allowTabSwitch !== true &&
+    (config?.allowTabSwitch !== true || config?.autoLock === true) &&
     !isDisabledByUnlimitedMax;
 
   return {

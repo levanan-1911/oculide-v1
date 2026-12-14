@@ -647,28 +647,27 @@ class AIProctorDetector:
             return []
 
         use_custom = self.custom_yolo_model is not None
-        # Ngưỡng confidence riêng theo loại vật thể để tránh báo oan mức high cho tv/laptop ở 25-30%
+        # Ngưỡng confidence riêng theo loại vật thể — lọc chặt vật thể nhiễu/không rõ ràng
         coco_min_conf = {
-            67: 0.30,  # cell phone
-            65: 0.35,  # remote
-            73: 0.40,  # book
-            63: 0.50,  # laptop
-            62: 0.50,  # tv/monitor
+            67: 0.35,  # cell phone
+            73: 0.65,  # book (tránh nhận nhầm giấy tờ/áo/kệ)
+            63: 0.65,  # laptop (chỉ bắt thiết bị phụ rõ ràng)
+            62: 0.65,  # tv/monitor
         }
         custom_min_conf = {
-            "cell_phone": 0.30,
-            "cell phone": 0.30,
-            "phone": 0.30,
-            "earphone": 0.35,
-            "earphones": 0.35,
-            "headphone": 0.35,
-            "headphones": 0.35,
-            "smartwatch": 0.35,
-            "watch": 0.35,
-            "book": 0.40,
-            "laptop": 0.50,
-            "tv": 0.50,
-            "monitor": 0.50,
+            "cell_phone": 0.35,
+            "cell phone": 0.35,
+            "phone": 0.35,
+            "earphone": 0.42,
+            "earphones": 0.42,
+            "headphone": 0.42,
+            "headphones": 0.42,
+            "smartwatch": 0.45,
+            "watch": 0.45,
+            "book": 0.65,
+            "laptop": 0.65,
+            "tv": 0.65,
+            "monitor": 0.65,
         }
         frame_h, frame_w = frame.shape[:2]
         frame_area = float(max(1, frame_h * frame_w))
@@ -676,11 +675,11 @@ class AIProctorDetector:
         detected_objects = []
         try:
             predict_kwargs: Dict[str, Any] = {
-                "conf": 0.30,
+                "conf": 0.35,
                 "verbose": False,
             }
             if not use_custom:
-                predict_kwargs["classes"] = [67, 65, 73, 63, 62]  # 67: cell phone, 65: remote, 73: book, 63: laptop, 62: tv/monitor
+                predict_kwargs["classes"] = [67, 73, 63, 62]  # Bỏ COCO 65: remote vì rất hay nhận nhầm vật dụng nhỏ
 
             results = active_model.predict(frame, **predict_kwargs)
             for r in results:
@@ -692,13 +691,18 @@ class AIProctorDetector:
                     # Lớp 0 'person' là con người (do detect_people xử lý riêng), không phải vật thể cấm
                     if use_custom and norm_name in {"person", "human", "people"}:
                         continue
-                    min_conf = custom_min_conf.get(norm_name, 0.35) if use_custom else coco_min_conf.get(cls_id, 0.35)
+                    # Bỏ qua các lớp lạ/không xác định không nằm trong danh sách vật cấm cụ thể
+                    if use_custom and norm_name not in custom_min_conf:
+                        continue
+                    if not use_custom and cls_id not in coco_min_conf:
+                        continue
+                    min_conf = custom_min_conf[norm_name] if use_custom else coco_min_conf[cls_id]
                     if conf < min_conf:
                         continue
                     x1, y1, x2, y2 = [float(coord) for coord in box.xyxy[0].tolist()]
                     box_area_ratio = max(0.0, (x2 - x1) * (y2 - y1)) / frame_area
-                    # Bỏ qua nhận nhầm nền phòng/khung hình thành laptop chiếm >85% khung ảnh
-                    if ("laptop" in norm_name or (not use_custom and cls_id == 63)) and box_area_ratio > 0.85:
+                    # Bỏ qua nhận nhầm nền phòng/màn hình đang làm bài thành laptop/monitor chiếm >65% khung ảnh
+                    if ("laptop" in norm_name or "tv" in norm_name or "monitor" in norm_name or (not use_custom and cls_id in (62, 63))) and box_area_ratio > 0.65:
                         continue
                     
                     detected_objects.append({
@@ -713,13 +717,16 @@ class AIProctorDetector:
         return detected_objects
 
     def detect_people(self, frame: np.ndarray) -> List[Dict[str, Any]]:
-        """Phát hiện người trong khung hình thông qua YOLOv8 (ưu tiên custom best.pt nếu có lớp person, fallback COCO class 0)."""
+        """Phát hiện người trong khung hình thông qua YOLOv8 (ưu tiên yolov8n.pt COCO class 0 có recall cao, fallback custom best.pt)."""
         if frame is None:
             return []
 
         active_model = None
         person_classes: List[int] = [0]
-        if self.custom_yolo_model is not None:
+        if self.yolo_model is not None:
+            active_model = self.yolo_model
+            person_classes = [0]  # 0: person trong COCO (thực nghiệm recall 0.6393 > 0.2787 của best.pt)
+        elif self.custom_yolo_model is not None:
             names_map = getattr(self.custom_yolo_model, "names", None) or {}
             custom_person_ids = [
                 int(cid) for cid, nm in names_map.items()
@@ -730,10 +737,7 @@ class AIProctorDetector:
                 person_classes = custom_person_ids
 
         if active_model is None:
-            if self.yolo_model is None:
-                return []
-            active_model = self.yolo_model
-            person_classes = [0]  # 0: person trong COCO
+            return []
 
         h, w = frame.shape[:2]
         if h <= 0 or w <= 0:
@@ -980,6 +984,7 @@ class AIProctorDetector:
             "dhash": frame_dhash,
             "face_embedding": emb_res.get("embedding"),
             "face_is_frontal": emb_res.get("is_frontal", True),
+            "face_asym_ratio": emb_res.get("asym_ratio"),
             "face_score": emb_res.get("score"),
         }
 

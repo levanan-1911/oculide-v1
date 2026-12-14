@@ -726,13 +726,25 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
 
         # Lấy danh sách sinh viên thực tế thuộc lớp
         from database.session_db import ensure_session_proctoring_columns
-        ensure_session_proctoring_columns()
+        cols_ready = ensure_session_proctoring_columns()
         attendees = []
         real_class_id = room_data.get("class_id")
         room_id = room_data["room_id"]
+        is_late_expr = (
+            "CASE WHEN (COALESCE(pl.is_late, 0) = 1 OR pl.status IN ('pending_late', 'late', 'muon', 'diem_danh_muon')) THEN 1 ELSE 0 END AS is_late"
+            if cols_ready
+            else "CASE WHEN pl.status IN ('pending_late', 'late', 'muon', 'diem_danh_muon') THEN 1 ELSE 0 END AS is_late"
+        )
+        active_late_when = (
+            "WHEN pl.status IN ('active', 'dang_lam') AND COALESCE(pl.is_late, 0) = 1 THEN 'late'\n                           "
+            if cols_ready
+            else ""
+        )
+        pl_late_col_apply = ", es.is_late" if cols_ready else ""
+        pl_late_col_sub = ",\n                           es.is_late" if cols_ready else ""
 
         if real_class_id:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT COALESCE(u.identifier_code, CAST(u.user_id AS NVARCHAR(50))) AS student_id,
                        u.user_id,
                        u.full_name AS student_name,
@@ -743,9 +755,10 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                            WHEN pl.status = 'pending_late' THEN 'pending_late'
                            WHEN pl.status = 'rejected_late' THEN 'absent'
                            WHEN pl.status IN ('late', 'muon', 'diem_danh_muon') THEN 'late'
-                           WHEN pl.status IN ('active', 'dang_lam') THEN 'waiting'
+                           {active_late_when}WHEN pl.status IN ('active', 'dang_lam') THEN 'waiting'
                            ELSE 'absent'
                        END AS status,
+                       {is_late_expr},
                        CONVERT(NVARCHAR(30), pl.start_time, 126) AS joined_at,
                        COALESCE(kt.camera_status, 0) AS camera_ready,
                        CASE WHEN pl.face_verified_at IS NOT NULL THEN 1 ELSE 0 END AS face_verified,
@@ -753,7 +766,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                 FROM ClassEnrollments svl
                 JOIN Users u ON svl.student_id = u.user_id
                 OUTER APPLY (
-                    SELECT TOP 1 es.session_id, es.status, es.start_time, es.face_verified_at, es.baseline_face_url
+                    SELECT TOP 1 es.session_id, es.status, es.start_time, es.face_verified_at, es.baseline_face_url{pl_late_col_apply}
                     FROM ExamSessions es
                     WHERE es.room_id = ? AND es.student_id = u.user_id
                     ORDER BY es.session_id DESC
@@ -772,10 +785,13 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                 a_dict = dict(zip(att_cols, a_row))
                 a_dict["camera_ready"] = bool(a_dict.get("camera_ready", False))
                 a_dict["face_verified"] = bool(a_dict.get("face_verified", False))
+                a_dict["is_late"] = bool(a_dict.get("is_late", False)) or (
+                    str(a_dict.get("status") or "").lower() in ("late", "pending_late")
+                )
                 attendees.append(a_dict)
         else:
             # Nếu phòng không gắn mã lớp cụ thể, lấy những sinh viên đã từng tham gia
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT COALESCE(u.identifier_code, CAST(u.user_id AS NVARCHAR(50))) AS student_id,
                        u.user_id,
                        u.full_name AS student_name,
@@ -786,9 +802,10 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                            WHEN pl.status = 'pending_late' THEN 'pending_late'
                            WHEN pl.status = 'rejected_late' THEN 'absent'
                            WHEN pl.status IN ('late', 'muon', 'diem_danh_muon') THEN 'late'
-                           WHEN pl.status IN ('active', 'dang_lam') THEN 'waiting'
+                           {active_late_when}WHEN pl.status IN ('active', 'dang_lam') THEN 'waiting'
                            ELSE 'absent'
                        END AS status,
+                       {is_late_expr},
                        CONVERT(NVARCHAR(30), pl.start_time, 126) AS joined_at,
                        COALESCE(kt.camera_status, 0) AS camera_ready,
                        CASE WHEN pl.face_verified_at IS NOT NULL THEN 1 ELSE 0 END AS face_verified,
@@ -799,7 +816,7 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                            es.status,
                            es.start_time,
                            es.face_verified_at,
-                           es.baseline_face_url,
+                           es.baseline_face_url{pl_late_col_sub},
                            ROW_NUMBER() OVER (
                                PARTITION BY es.room_id, es.student_id
                                ORDER BY es.session_id DESC
@@ -822,6 +839,9 @@ def get_room_lobby_details(room_identifier: str) -> Optional[Dict]:
                 a_dict = dict(zip(att_cols, a_row))
                 a_dict["camera_ready"] = bool(a_dict.get("camera_ready", False))
                 a_dict["face_verified"] = bool(a_dict.get("face_verified", False))
+                a_dict["is_late"] = bool(a_dict.get("is_late", False)) or (
+                    str(a_dict.get("status") or "").lower() in ("late", "pending_late")
+                )
                 attendees.append(a_dict)
 
         room_data["attendees"] = attendees
@@ -1087,8 +1107,11 @@ def upsert_student_lobby_session(
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,
     is_late: bool = False,
+    pending_late: bool = False,
 ) -> int:
-    """Tạo hoặc kích hoạt lại phiên làm bài (ExamSessions) ở trạng thái active/late khi sinh viên join phòng"""
+    """Tạo hoặc kích hoạt lại phiên làm bài (ExamSessions) khi sinh viên join phòng hoặc check thiết bị."""
+    from database.session_db import ensure_session_proctoring_columns
+    cols_ready = ensure_session_proctoring_columns()
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -1098,36 +1121,71 @@ def upsert_student_lobby_session(
         )
         row = cursor.fetchone()
         ua_trimmed = (user_agent or "")[:250] or None
-        target_status = 'late' if is_late else 'active'
+        if pending_late:
+            target_status = 'pending_late'
+        elif is_late:
+            target_status = 'late'
+        else:
+            target_status = 'active'
+        late_bit = 1 if (pending_late or is_late) else 0
 
         if row:
             session_id = row[0]
             curr_status = str(row[1] or '').lower()
-            # Bảo tồn các trạng thái đã nộp hoặc bị khóa/đình chỉ do vi phạm quy chế
-            if curr_status not in ("completed", "da_nop", "submitted", "locked", "bi_khoa", "disqualified", "kicked"):
-                final_status = 'late' if (is_late or curr_status in ('late', 'muon', 'diem_danh_muon')) else 'active'
-                cursor.execute(
-                    """
-                    UPDATE ExamSessions
-                    SET status = ?,
-                        ip_address = COALESCE(?, ip_address),
-                        user_agent = COALESCE(?, user_agent)
-                    WHERE session_id = ?
-                    """,
-                    (final_status, ip_address, ua_trimmed, session_id),
-                )
+            # Bảo tồn các trạng thái đã nộp, bị khóa/đình chỉ hoặc đã bị từ chối vào muộn
+            if curr_status not in ("completed", "da_nop", "submitted", "locked", "bi_khoa", "disqualified", "kicked", "rejected_late"):
+                if is_late or curr_status in ('late', 'muon', 'diem_danh_muon'):
+                    final_status = 'late'
+                elif curr_status == 'pending_late':
+                    final_status = 'pending_late'
+                else:
+                    final_status = 'active'
+                row_is_late = 1 if (is_late or final_status in ('late', 'pending_late')) else 0
+                if cols_ready and row_is_late:
+                    cursor.execute(
+                        """
+                        UPDATE ExamSessions
+                        SET status = ?,
+                            is_late = 1,
+                            ip_address = COALESCE(?, ip_address),
+                            user_agent = COALESCE(?, user_agent)
+                        WHERE session_id = ?
+                        """,
+                        (final_status, ip_address, ua_trimmed, session_id),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        UPDATE ExamSessions
+                        SET status = ?,
+                            ip_address = COALESCE(?, ip_address),
+                            user_agent = COALESCE(?, user_agent)
+                        WHERE session_id = ?
+                        """,
+                        (final_status, ip_address, ua_trimmed, session_id),
+                    )
                 conn.commit()
             return session_id
 
         now_vn = get_current_vn_time()
-        cursor.execute(
-            """
-            INSERT INTO ExamSessions (room_id, student_id, ip_address, user_agent, status, start_time)
-            OUTPUT INSERTED.session_id
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (room_id, student_id, ip_address, ua_trimmed, target_status, now_vn),
-        )
+        if cols_ready:
+            cursor.execute(
+                """
+                INSERT INTO ExamSessions (room_id, student_id, ip_address, user_agent, status, is_late, start_time)
+                OUTPUT INSERTED.session_id
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (room_id, student_id, ip_address, ua_trimmed, target_status, late_bit, now_vn),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO ExamSessions (room_id, student_id, ip_address, user_agent, status, start_time)
+                OUTPUT INSERTED.session_id
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (room_id, student_id, ip_address, ua_trimmed, target_status, now_vn),
+            )
         new_id = cursor.fetchone()[0]
         conn.commit()
         return new_id
@@ -1187,9 +1245,17 @@ def save_student_device_check(
     network_latency_ms: int = 25,
     os_info: Optional[str] = None,
     browser_info: Optional[str] = None,
+    is_late: bool = False,
+    pending_late: bool = False,
 ) -> Dict:
     """Lưu trạng thái kiểm tra Camera/Mic của sinh viên vào bảng DeviceChecks"""
-    session_id = upsert_student_lobby_session(room_id, student_id, user_agent=browser_info)
+    session_id = upsert_student_lobby_session(
+        room_id,
+        student_id,
+        user_agent=browser_info,
+        is_late=is_late,
+        pending_late=pending_late,
+    )
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -1281,6 +1347,67 @@ def finalize_student_submission(room_id: int, student_id: int) -> bool:
         return cursor.rowcount > 0
     except Exception:
         return False
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def resolve_student_in_room(room_id: int, target_identifier: Any) -> Optional[Dict[str, Any]]:
+    """Kiểm tra MSSV / user_id hợp lệ và thuộc danh sách thí sinh trong phòng thi."""
+    raw = str(target_identifier or "").strip()
+    if not raw:
+        return None
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT class_id FROM Rooms WHERE room_id = ?", (room_id,))
+        room_row = cursor.fetchone()
+        if not room_row:
+            return None
+
+        class_id = room_row[0]
+        uid_candidate = int(raw) if raw.isdigit() else -1
+
+        cursor.execute(
+            """
+            SELECT TOP 1
+                   u.user_id,
+                   COALESCE(NULLIF(LTRIM(RTRIM(u.identifier_code)), ''), CAST(u.user_id AS NVARCHAR(50))) AS student_code,
+                   u.full_name
+            FROM Users u
+            WHERE COALESCE(u.is_active, 1) = 1
+              AND (
+                  LOWER(LTRIM(RTRIM(COALESCE(u.identifier_code, '')))) = LOWER(?)
+                  OR (? > 0 AND u.user_id = ?)
+              )
+              AND (
+                  (? IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM ClassEnrollments ce
+                      WHERE ce.class_id = ? AND ce.student_id = u.user_id
+                  ))
+                  OR EXISTS (
+                      SELECT 1 FROM ExamSessions es
+                      WHERE es.room_id = ? AND es.student_id = u.user_id
+                  )
+              )
+            ORDER BY CASE
+                WHEN LOWER(LTRIM(RTRIM(COALESCE(u.identifier_code, '')))) = LOWER(?) THEN 0
+                ELSE 1
+            END, u.user_id ASC
+            """,
+            (raw, uid_candidate, uid_candidate, class_id, class_id, room_id, raw),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return {
+            "user_id": int(row[0]),
+            "student_code": str(row[1] or row[0]),
+            "full_name": str(row[2] or ""),
+        }
+    except Exception:
+        return None
     finally:
         cursor.close()
         conn.close()

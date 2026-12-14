@@ -505,7 +505,12 @@ def test_no_face_detected_soft_reminder_before_violation():
             out1 = analyze_frame(1, 10, 801, "nf1", False, "periodic")
         assert out1["attention_status"] == "warning"
         assert len(recorded) == 0
-        assert any(msg.get("type") == "proctor_reminder" for _, msg in published)
+        assert sum(1 for _, msg in published if msg.get("type") == "proctor_reminder") == 1
+
+        # Frame liên tiếp ngay sau đó (t=107.0s < 20s cooldown) không được spam proctor_reminder lặp lại
+        with patch("time.time", return_value=107.0):
+            analyze_frame(1, 10, 801, "nf_spam_guard", False, "periodic")
+        assert sum(1 for _, msg in published if msg.get("type") == "proctor_reminder") == 1
 
         with patch("time.time", return_value=113.0):
             out2 = analyze_frame(1, 10, 801, "nf2", False, "periodic")
@@ -652,6 +657,18 @@ def test_custom_yolo_earphone_and_smartwatch_detection():
     assert len(people) == 1
     assert people[0]["confidence"] == 0.91
 
+    # Khi đồng thời có cả yolov8n.pt (COCO) và best.pt (custom), detect_people ưu tiên yolov8n.pt vì recall person cao hơn
+    class _FakeCocoYolo:
+        names = {0: "person"}
+
+        def predict(self, frame, **kwargs):
+            return [SimpleNamespace(boxes=[_FakeBox(0, 0.88, [60, 40, 260, 440])])]
+
+    det.yolo_model = _FakeCocoYolo()
+    people_coco_first = det.detect_people(scene)
+    assert len(people_coco_first) == 1
+    assert people_coco_first[0]["confidence"] == 0.88
+
 
 def test_prepare_exam_dataset_helpers_and_notebook_json(tmp_path):
     prep_path = os.path.abspath(os.path.join(backend_dir, "..", "scripts", "prepare_exam_dataset.py"))
@@ -681,6 +698,10 @@ def test_prepare_exam_dataset_helpers_and_notebook_json(tmp_path):
     assert "4: book" in yaml_text
     assert "5: laptop" in yaml_text
     assert "test: images/test" in yaml_text
+
+    assert prep.OPENIMAGES_SPLIT_URLS["validation"].endswith("/v5/validation-annotations-bbox.csv")
+    assert prep.OPENIMAGES_SPLIT_URLS["test"].endswith("/v5/test-annotations-bbox.csv")
+    assert prep.OPENIMAGES_SPLIT_URLS["train"].endswith("/v6/oidv6-train-annotations-bbox.csv")
 
     nb_path = os.path.abspath(os.path.join(backend_dir, "..", "scripts", "oculide_colab_training.ipynb"))
     nb_raw = open(nb_path, encoding="utf-8").read()
@@ -743,3 +764,308 @@ def test_evaluate_human_proctoring_metrics_and_camera_checks(tmp_path):
     assert split_report["images_evaluated"] == 2
     assert split_report["yolo_person_image_recall"] == 1.0
     assert split_report["yolo_multi_person_recall"] == 1.0
+
+
+def test_extend_exam_room_duration_and_broadcast():
+    import asyncio
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+    from api.rooms import extend_room_duration, _get_current_time
+    from schemas.room import RoomExtendRequest
+
+    now_dt = _get_current_time()
+    future_end = now_dt + timedelta(minutes=45)
+    expected_end = future_end + timedelta(minutes=15)
+
+    fake_exam_room = {
+        "room_id": 88,
+        "room_code": "EXAM88",
+        "room_type": "exam",
+        "instructor_id": 9,
+        "status": "in_progress",
+        "duration_minutes": 60,
+        "start_time": now_dt - timedelta(minutes=15),
+        "end_time": future_end,
+    }
+    updated_room = {
+        **fake_exam_room,
+        "duration_minutes": 75,
+        "end_time": expected_end,
+    }
+    captured = {}
+
+    def _fake_update_room(room_id, **kwargs):
+        captured["room_id"] = room_id
+        captured["payload"] = kwargs
+        return updated_room
+
+    instructor = {"user_id": 9, "role": "instructor", "full_name": "Giảng viên A"}
+    mock_broadcast = AsyncMock()
+
+    with patch("api.rooms.get_room_by_id", return_value=fake_exam_room), \
+         patch("api.rooms.update_room", side_effect=_fake_update_room), \
+         patch("database.system_log_db.create_system_log"), \
+         patch("api.rooms.manager.broadcast_json", mock_broadcast):
+        res = asyncio.run(
+            extend_room_duration(
+                88,
+                RoomExtendRequest(extend_minutes=15, reason="Sự cố mạng", notify=True),
+                current_user=instructor,
+            )
+        )
+
+    assert captured["room_id"] == 88
+    assert captured["payload"]["duration_minutes"] == 75
+    assert captured["payload"]["end_time"] == expected_end
+    assert res["duration_minutes"] == 75
+    mock_broadcast.assert_awaited_once()
+    ws_payload = mock_broadcast.call_args.args[1]
+    assert ws_payload["type"] == "room_extended"
+    assert ws_payload["extend_minutes"] == 15
+    assert ws_payload["duration_minutes"] == 75
+
+
+def test_websocket_individual_announcement_validates_mssv():
+    from unittest.mock import AsyncMock
+    from fastapi.testclient import TestClient
+    import main as backend_main
+
+    personal_mock = AsyncMock()
+
+    def _fake_resolve(room_id, candidate):
+        raw = str(candidate or "").strip().upper()
+        if room_id == 99 and raw in ("29211159451", "201"):
+            return {
+                "user_id": 201,
+                "student_code": "29211159451",
+                "full_name": "Lê Văn An",
+            }
+        return None
+
+    client = TestClient(backend_main.app)
+    with patch("services.session_manager.SessionManager.is_session_valid", return_value=True), \
+         patch("services.session_manager.SessionManager.is_jti_revoked", return_value=False), \
+         patch("services.session_manager.SessionManager.is_token_issued_before_revocation", return_value=False), \
+         patch.object(backend_main, "decode_access_token", return_value={"user_id": 9, "role": "instructor"}), \
+         patch(
+             "core.permissions._fetch_auth_user_by_id",
+             return_value={"user_id": 9, "role": "instructor", "is_active": True, "full_name": "Giảng viên"},
+         ), \
+         patch("core.permissions.verify_room_access"), \
+         patch.object(backend_main, "resolve_student_in_room", side_effect=_fake_resolve), \
+         patch.object(backend_main.manager, "send_personal_message", personal_mock):
+        with client.websocket_connect("/ws/99/proctor_9?token=valid_tok") as ws:
+            # 1. MSSV không tồn tại -> trả error và KHÔNG gửi đi
+            ws.send_text(json.dumps({
+                "type": "announcement",
+                "target_type": "individual",
+                "target_id": "INVALID_MSSV",
+                "message": "Nhắc nhở",
+            }))
+            err_msg = json.loads(ws.receive_text())
+            assert err_msg["type"] == "error"
+            assert "Mã số sinh viên không hợp lệ" in err_msg["message"]
+            assert personal_mock.await_count == 0
+
+            # 2. MSSV hợp lệ -> gửi riêng tới đúng user_id (201) và chuẩn hóa target_id
+            ws.send_text(json.dumps({
+                "type": "announcement",
+                "target_type": "individual",
+                "target_id": "29211159451",
+                "message": "Vui lòng nhìn thẳng camera",
+            }))
+            # Đồng bộ nhận ping/pong để đảm bảo server xử lý xong tin nhắn phía trên trước khi đóng WS
+            ws.send_text(json.dumps({"type": "ping", "timestamp": 12345}))
+            pong_msg = json.loads(ws.receive_text())
+            assert pong_msg["type"] == "pong"
+
+    assert personal_mock.await_count == 1
+    sent_json, sent_room_id, sent_uid = personal_mock.call_args.args
+    assert sent_room_id == 99
+    assert sent_uid == "201"
+    parsed_sent = json.loads(sent_json)
+    assert parsed_sent["target_id"] == "29211159451"
+    assert parsed_sent["target_user_id"] == "201"
+
+
+def test_detector_drops_unknown_and_remote_and_applies_stricter_thresholds():
+    from types import SimpleNamespace
+
+    det = BackendDetector(enable_yolo=False)
+
+    class _Scalar:
+        def __init__(self, v):
+            self._v = v
+
+        def item(self):
+            return self._v
+
+    class _Xyxy:
+        def __init__(self, coords):
+            self._coords = coords
+
+        def tolist(self):
+            return self._coords
+
+    class _FakeBox:
+        def __init__(self, cls_id, conf, coords):
+            self.cls = [_Scalar(cls_id)]
+            self.conf = [_Scalar(conf)]
+            self.xyxy = [_Xyxy(coords)]
+
+    # 1. Custom model: từ chối nhãn lạ ngoài allow-list và lọc ngưỡng thấp của book/laptop/earphone
+    class _FakeCustomYolo:
+        names = {
+            0: "person",
+            1: "cell_phone",
+            2: "earphone",
+            3: "smartwatch",
+            4: "book",
+            5: "laptop",
+            6: "unknown_object",
+        }
+
+        def predict(self, frame, **kwargs):
+            return [SimpleNamespace(boxes=[
+                _FakeBox(6, 0.85, [10, 10, 80, 80]),    # unknown class -> bị bỏ
+                _FakeBox(4, 0.52, [20, 20, 140, 120]),  # book < 0.65 -> bị bỏ
+                _FakeBox(5, 0.58, [30, 30, 160, 150]),  # laptop < 0.65 -> bị bỏ
+                _FakeBox(2, 0.36, [40, 40, 90, 90]),    # earphone < 0.42 -> bị bỏ
+                _FakeBox(2, 0.50, [50, 50, 100, 100]),  # earphone >= 0.42 -> giữ
+                _FakeBox(1, 0.48, [120, 40, 190, 130]), # cell_phone >= 0.35 -> giữ
+            ])]
+
+    det.custom_yolo_model = _FakeCustomYolo()
+    scene = _make_scene(120, 50, seed=21)
+    objs = det.detect_prohibited_objects(scene)
+    assert [o["class_name"] for o in objs] == ["earphone", "cell_phone"]
+
+    # 2. COCO fallback: không còn bắt remote (65) hay book/laptop dưới ngưỡng 0.65
+    det.custom_yolo_model = None
+
+    class _FakeCocoObjects:
+        names = {65: "remote", 73: "book", 67: "cell phone"}
+
+        def predict(self, frame, **kwargs):
+            all_b = [
+                _FakeBox(65, 0.90, [10, 10, 90, 90]),
+                _FakeBox(73, 0.55, [20, 20, 120, 120]),
+                _FakeBox(67, 0.46, [150, 50, 220, 140]),
+            ]
+            cls_filter = kwargs.get("classes") or []
+            return [SimpleNamespace(boxes=[b for b in all_b if b.cls[0].item() in cls_filter])]
+
+    det.yolo_model = _FakeCocoObjects()
+    coco_objs = det.detect_prohibited_objects(scene)
+    assert [o["class_name"] for o in coco_objs] == ["cell phone"]
+
+
+def test_freeze_frame_and_static_liveness_require_5_minutes():
+    from tasks.ai_proctoring_tasks import analyze_frame, _LOCAL_SESSION_STATE
+
+    _LOCAL_SESSION_STATE.clear()
+    recorded = []
+
+    def _res_frozen():
+        return {
+            "success": True,
+            "face_detected": True,
+            "face_count": 1,
+            "looking_at_screen": True,
+            "head_on_screen": True,
+            "head_pose": {"pitch": 0.0, "yaw": 0.0, "roll": 0.0},
+            "gaze": {"gaze_direction": "center", "is_deviated": False},
+            "liveness": {"ear": 0.28, "eyes_closed": False},
+            "lighting": {"camera_status": "normal", "is_camera_off": False, "is_camera_covered": False},
+            "detected_objects": [],
+            "violations": [],
+            "confidence_score": 0.95,
+            "method": "mediapipe_facemesh",
+            "dhash": "aaaaaaaaaaaaaaaa",
+        }
+
+    with patch("tasks.ai_proctoring_tasks._save_snapshot_image", return_value="/uploads/frozen.jpg"), \
+         patch("tasks.ai_proctoring_tasks.create_snapshot"), \
+         patch("tasks.ai_proctoring_tasks.create_violation", side_effect=lambda **k: recorded.append(k)), \
+         patch("tasks.ai_proctoring_tasks.create_system_log"), \
+         patch("tasks.ai_proctoring_tasks._get_redis_client", return_value=None):
+
+        # Frame 0 (t=5000) thiết lập dhash; Frame 1 (t=5030) bắt đầu đếm frozen_frame_start=5030.0.
+        # Tại 5329.0 (299s sau Frame 1, > 6 frames giống nhau) vẫn CHƯA được cảnh báo đóng băng/bất động.
+        t = 5000.0
+        for step in range(9):
+            with patch("time.time", return_value=t), \
+                 patch("tasks.ai_proctoring_tasks.proctor_detector.process_frame", return_value=_res_frozen()):
+                analyze_frame(1, 10, 601, f"frz{step}", False, "periodic")
+            t += 30.0
+        with patch("time.time", return_value=5329.0), \
+             patch("tasks.ai_proctoring_tasks.proctor_detector.process_frame", return_value=_res_frozen()):
+            analyze_frame(1, 10, 601, "frz_299s", False, "periodic")
+        assert recorded == []
+
+        # Đạt mốc >= 300s liên tục (t=5331.0 -> 301s sau Frame 1) -> mới cảnh báo đóng băng màn hình / camera
+        with patch("time.time", return_value=5331.0), \
+             patch("tasks.ai_proctoring_tasks.proctor_detector.process_frame", return_value=_res_frozen()):
+            analyze_frame(1, 10, 601, "frz_final", False, "periodic")
+
+        assert any(v["violation_type"] == "suspicious_object" and "5 phút" in v["description"] for v in recorded)
+
+
+def test_three_violations_lock_response_and_ai_broadcast():
+    import asyncio
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+    from api.violations import log_violation, ingest_ai_violation_event
+    from schemas.violation import ViolationCreateRequest, AIViolationHookRequest, ViolationResponse
+
+    fake_sess = {"session_id": 500, "room_id": 16, "student_id": 201, "started_at": datetime.now()}
+    fake_room = {"room_id": 16, "room_type": "exam", "instructor_id": 9}
+    fake_created = {
+        "violation_id": 999,
+        "session_id": 500,
+        "student_id": 201,
+        "violation_type": "tab_switch",
+        "severity": "high",
+        "description": "Rời cửa sổ lần 3",
+        "snapshot_url": None,
+        "detected_at": datetime.now(),
+        "is_reviewed": False,
+        "review_status": "pending",
+        "reviewed_by": None,
+        "reviewed_at": None,
+        "session_locked": True,
+        "effective_violations": 3,
+        "max_violations_allowed": 3,
+    }
+    broadcast_mock = AsyncMock()
+    student = {"user_id": 201, "role": "student"}
+    instructor = {"user_id": 9, "role": "instructor"}
+
+    with patch("api.violations.get_session_by_id", return_value=fake_sess), \
+         patch("api.violations.get_room_by_id", return_value=fake_room), \
+         patch("api.violations.create_violation", return_value=fake_created), \
+         patch("api.violations.manager.broadcast_json", broadcast_mock):
+        raw_out = asyncio.run(
+            log_violation(
+                ViolationCreateRequest(session_id=500, violation_type="tab_switch", severity="high", description="Lần 3"),
+                current_user=student,
+            )
+        )
+        validated = ViolationResponse.model_validate(raw_out)
+        assert validated.session_locked is True
+        assert validated.effective_violations == 3
+        assert validated.max_violations_allowed == 3
+        assert any(call.args[1].get("type") == "session_locked" for call in broadcast_mock.call_args_list)
+
+    broadcast_mock.reset_mock()
+    ai_created = {**fake_created, "violation_type": "phone_detected"}
+    with patch("api.violations.verify_room_access"), \
+         patch("api.violations.create_violation", return_value=ai_created), \
+         patch("api.violations.manager.broadcast_json", broadcast_mock):
+        asyncio.run(
+            ingest_ai_violation_event(
+                AIViolationHookRequest(room_id=16, student_id=201, session_id=500, violation_type="phone_detected", severity="high"),
+                current_user=instructor,
+            )
+        )
+        assert any(call.args[1].get("type") == "session_locked" for call in broadcast_mock.call_args_list)

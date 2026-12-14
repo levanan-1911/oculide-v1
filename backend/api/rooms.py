@@ -7,7 +7,8 @@ from schemas.room import (
     RoomDashboardResponse, RoomDashboardStudentItem, RoomEnrollmentRequest,
     RoomStatusUpdateRequest, RoomLobbyResponse, RoomManualAttendanceRequest,
     StudentJoinRoomResponse, DeviceCheckRequest, StudentRoomStatusResponse,
-    RoomTemplateAssignRequest, RoomPublishStateUpdateRequest, RoomProctoringConfigPatchRequest
+    RoomTemplateAssignRequest, RoomPublishStateUpdateRequest, RoomProctoringConfigPatchRequest,
+    RoomExtendRequest
 )
 from schemas.auth import JoinRoomRequest
 from core.permissions import (
@@ -431,6 +432,9 @@ async def save_device_check_endpoint(
         verify_student_room_access(room, current_user)
 
     browser_info = payload.browser_info or request.headers.get("user-agent")
+    r_status = str(room.get("status") or "").lower()
+    is_student_user = current_user.get("role") == "student"
+    room_in_progress = r_status in ("dang_dien_ra", "in_progress")
     device_res = save_student_device_check(
         room_id=room_id,
         student_id=current_user["user_id"],
@@ -439,14 +443,14 @@ async def save_device_check_endpoint(
         network_latency_ms=payload.network_latency_ms,
         os_info=payload.os_info,
         browser_info=browser_info,
+        pending_late=(is_student_user and room_in_progress),
     )
 
     session_id = device_res.get("session_id") if isinstance(device_res, dict) else None
-    if current_user.get("role") == "student":
-        r_status = str(room.get("status") or "").lower()
+    if is_student_user:
         # Sinh viên đi đúng giờ (vào phòng chờ) mới điểm danh tại bước vào phòng chờ;
-        # sinh viên đi trễ (phòng đã đang diễn ra, bỏ qua phòng chờ) chỉ điểm danh khi vào tới IDE (/api/v1/sessions).
-        if r_status not in ("dang_dien_ra", "in_progress"):
+        # sinh viên đi trễ (phòng đã đang diễn ra, bỏ qua phòng chờ) được đánh dấu pending_late để chờ duyệt.
+        if not room_in_progress:
             session_id = upsert_student_lobby_session(
                 room_id=room_id,
                 student_id=current_user["user_id"],
@@ -644,18 +648,87 @@ async def update_room_details(
             detail="Phòng học không nhận session_type",
         )
 
-    # Quy chế khảo thí: Các kỳ thi không cho phép gia hạn thêm thời gian làm bài
-    if "duration_minutes" in dumped and room.get("room_type") == "exam":
-        new_dur = dumped["duration_minutes"]
-        old_dur = room.get("duration_minutes") or 0
-        if new_dur > old_dur:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Quy chế khảo thí: Các kỳ thi không cho phép gia hạn thêm thời gian làm bài."
-            )
-
     updated = update_room(room_id, **dumped)
     return updated
+
+
+@router.post("/{room_id}/extend")
+async def extend_room_duration(
+    room_id: int,
+    payload: RoomExtendRequest,
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required),
+):
+    """Gia hạn thời gian làm bài cho phòng thi / phòng thực hành và đồng bộ thời gian thực qua WebSocket."""
+    room = get_room_by_id(room_id)
+    if not room:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy phòng")
+    if current_user.get("role") != "admin" and room.get("instructor_id") != current_user.get("user_id"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền gia hạn phòng này")
+
+    cur_status = str(room.get("status") or "").lower()
+    if cur_status in ("da_dong", "da_huy", "da_ket_thuc", "closed", "completed", "ended", "cancelled", "canceled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Phòng thi đã kết thúc, không thể gia hạn thêm thời gian.",
+        )
+
+    cur_end = room.get("end_time")
+    if isinstance(cur_end, str):
+        try:
+            cur_end = datetime.fromisoformat(cur_end.replace("Z", "+00:00"))
+        except ValueError:
+            cur_end = None
+
+    now = _get_current_time(cur_end.tzinfo if isinstance(cur_end, datetime) else None)
+    base_end = cur_end if (isinstance(cur_end, datetime) and cur_end > now) else now
+    new_end_time = base_end + timedelta(minutes=payload.extend_minutes)
+    new_duration = int(room.get("duration_minutes") or 60) + payload.extend_minutes
+
+    updated = update_room(room_id, duration_minutes=new_duration, end_time=new_end_time)
+
+    notice_msg = (
+        f"Giảng viên đã gia hạn thêm {payload.extend_minutes} phút làm bài. Lý do: {payload.reason}"
+        if payload.reason
+        else f"Giảng viên đã gia hạn thêm {payload.extend_minutes} phút làm bài cho cả phòng."
+    )
+    try:
+        from database.system_log_db import create_system_log
+        create_system_log(
+            log_level="info",
+            action="ROOM_EXTEND",
+            message=f"Gia hạn phòng {room.get('room_code')} thêm +{payload.extend_minutes} phút (tổng {new_duration} phút)",
+            user_id=current_user.get("user_id"),
+        )
+    except Exception:
+        pass
+
+    try:
+        await manager.broadcast_json(
+            room_id,
+            {
+                "type": "room_extended",
+                "room_id": room_id,
+                "room_code": room.get("room_code"),
+                "extend_minutes": payload.extend_minutes,
+                "duration_minutes": new_duration,
+                "end_time": new_end_time.isoformat(),
+                "reason": payload.reason,
+                "notify": bool(payload.notify),
+                "message": notice_msg,
+            },
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "room_id": room_id,
+        "extend_minutes": payload.extend_minutes,
+        "duration_minutes": new_duration,
+        "end_time": new_end_time.isoformat(),
+        "message": f"Đã gia hạn thêm +{payload.extend_minutes} phút thành công.",
+        "room": updated,
+    }
 
 def _verify_template_assignable(
     template_id: Optional[Union[int, str]],

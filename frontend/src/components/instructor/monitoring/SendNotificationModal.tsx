@@ -15,10 +15,17 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 
+export interface NoticeStudentOption {
+  id: string;
+  userId?: number;
+  studentCode?: string;
+  name: string;
+}
+
 interface SendNotificationModalProps {
   isOpen: boolean;
   onClose: () => void;
-  studentsList?: Array<{ id: string; name: string }>;
+  studentsList?: NoticeStudentOption[];
   defaultTarget?: {
     type: 'all' | 'group' | 'individual';
     studentId?: string;
@@ -84,25 +91,60 @@ export default function SendNotificationModal({
   const [targetType, setTargetType] = useState<'all' | 'group' | 'individual'>('all');
   const [selectedGroup, setSelectedGroup] = useState<string>(PREDEFINED_GROUPS[0].id);
   const [selectedStudentId, setSelectedStudentId] = useState<string>(activeStudents[0]?.id || '');
+  const [manualStudentCode, setManualStudentCode] = useState<string>(
+    activeStudents[0]?.studentCode || activeStudents[0]?.id || ''
+  );
+  const [studentValidationError, setStudentValidationError] = useState<string | null>(null);
   const [noticeType, setNoticeType] = useState<'info' | 'warning' | 'time' | 'urgent'>('info');
   const [message, setMessage] = useState<string>('');
 
-  useEffect(() => {
-    if (activeStudents.length > 0 && !activeStudents.some((s) => s.id === selectedStudentId)) {
-      setSelectedStudentId(activeStudents[0].id);
-    }
-  }, [activeStudents, selectedStudentId]);
+  const findMatchingStudent = (rawQuery: string): NoticeStudentOption | undefined => {
+    const q = String(rawQuery || '').trim().toLowerCase();
+    if (!q) return undefined;
+    return (
+      activeStudents.find(
+        (s) =>
+          String(s.studentCode || s.id).trim().toLowerCase() === q ||
+          String(s.id).trim().toLowerCase() === q
+      ) ||
+      activeStudents.find((s) => s.userId !== undefined && String(s.userId) === q)
+    );
+  };
 
   useEffect(() => {
+    if (!isOpen) return;
     if (defaultTarget) {
       setTargetType(defaultTarget.type);
       if (defaultTarget.studentId) {
-        setSelectedStudentId(defaultTarget.studentId);
+        const matched = findMatchingStudent(defaultTarget.studentId);
+        if (matched) {
+          setSelectedStudentId(matched.id);
+          setManualStudentCode(matched.studentCode || matched.id);
+          setStudentValidationError(null);
+        } else {
+          setSelectedStudentId('');
+          setManualStudentCode(defaultTarget.studentId);
+          setStudentValidationError(
+            `Mã số sinh viên "${defaultTarget.studentId}" không hợp lệ hoặc không thuộc phòng thi này.`
+          );
+        }
+        return;
       }
     }
-  }, [defaultTarget]);
+
+    if (activeStudents.length > 0 && !findMatchingStudent(selectedStudentId || manualStudentCode)) {
+      const first = activeStudents[0];
+      setSelectedStudentId(first.id);
+      setManualStudentCode(first.studentCode || first.id);
+      setStudentValidationError(null);
+    }
+  }, [isOpen, defaultTarget, activeStudents]);
 
   if (!isOpen) return null;
+
+  const trimmedLookup = (manualStudentCode || selectedStudentId).trim();
+  const matchedPreviewStudent =
+    targetType === 'individual' ? findMatchingStudent(trimmedLookup) : undefined;
 
   const handleApplyTemplate = (tmpl: typeof TEMPLATES[0]) => {
     setMessage(tmpl.text);
@@ -120,9 +162,20 @@ export default function SendNotificationModal({
       const g = PREDEFINED_GROUPS.find((grp) => grp.id === selectedGroup);
       targetLabel = g ? g.label : 'Nhóm sinh viên được chọn';
     } else if (targetType === 'individual') {
-      const s = activeStudents.find((st) => st.id === selectedStudentId) || activeStudents[0];
-      targetLabel = s ? `Sinh viên: ${s.name} (${s.id})` : selectedStudentId;
-      studentId = s ? s.id : selectedStudentId;
+      if (!trimmedLookup) {
+        setStudentValidationError('Vui lòng nhập hoặc chọn mã số sinh viên hợp lệ.');
+        return;
+      }
+      const matched = findMatchingStudent(trimmedLookup);
+      if (!matched) {
+        setStudentValidationError(
+          `Mã số sinh viên "${trimmedLookup}" không hợp lệ hoặc không thuộc phòng thi này.`
+        );
+        return;
+      }
+      setStudentValidationError(null);
+      targetLabel = `Sinh viên: ${matched.name} (${matched.studentCode || matched.id})`;
+      studentId = matched.id;
     }
 
     onSend(targetType, targetLabel, message.trim(), noticeType, studentId);
@@ -230,24 +283,71 @@ export default function SendNotificationModal({
             </div>
           )}
 
-          {/* Nếu chọn Cá nhân: Dropdown danh sách SV */}
+          {/* Nếu chọn Cá nhân: Dropdown danh sách SV + ô nhập/kiểm tra MSSV */}
           {targetType === 'individual' && (
-            <div>
-              <label className="block text-xs font-serif font-bold text-stone-700 dark:text-stone-300 mb-1.5">
-                Chọn sinh viên nhận cảnh báo / nhắc nhở
+            <div className="space-y-2.5">
+              <label className="block text-xs font-serif font-bold text-stone-700 dark:text-stone-300">
+                Chọn hoặc nhập MSSV sinh viên nhận cảnh báo / nhắc nhở
               </label>
               {activeStudents.length > 0 ? (
-                <select
-                  value={selectedStudentId}
-                  onChange={(e) => setSelectedStudentId(e.target.value)}
-                  className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-serif font-bold text-stone-800 outline-none transition focus:border-brand-600 dark:border-white/10 dark:bg-neutral-950 dark:text-stone-100"
-                >
-                  {activeStudents.map((st) => (
-                    <option key={st.id} value={st.id}>
-                      {st.name} ({st.id})
-                    </option>
-                  ))}
-                </select>
+                <>
+                  <select
+                    value={matchedPreviewStudent?.id || ''}
+                    onChange={(e) => {
+                      const chosen = activeStudents.find((st) => st.id === e.target.value);
+                      setSelectedStudentId(e.target.value);
+                      setManualStudentCode(chosen ? chosen.studentCode || chosen.id : e.target.value);
+                      setStudentValidationError(null);
+                    }}
+                    className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-serif font-bold text-stone-800 outline-none transition focus:border-brand-600 dark:border-white/10 dark:bg-neutral-950 dark:text-stone-100"
+                  >
+                    {!matchedPreviewStudent && (
+                      <option value="" disabled>
+                        -- Chọn sinh viên trong phòng thi --
+                      </option>
+                    )}
+                    {activeStudents.map((st) => (
+                      <option key={`${st.userId ?? st.id}-${st.id}`} value={st.id}>
+                        {st.name} ({st.studentCode || st.id})
+                      </option>
+                    ))}
+                  </select>
+
+                  <div>
+                    <input
+                      type="text"
+                      aria-label="Mã số sinh viên"
+                      value={manualStudentCode}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setManualStudentCode(val);
+                        const matched = findMatchingStudent(val);
+                        setSelectedStudentId(matched ? matched.id : '');
+                        setStudentValidationError(null);
+                      }}
+                      placeholder="Nhập MSSV để kiểm tra (VD: 20110001)..."
+                      className="w-full rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs text-stone-800 outline-none transition focus:border-brand-600 dark:border-white/10 dark:bg-neutral-950 dark:text-stone-100"
+                    />
+                    {studentValidationError ? (
+                      <p className="mt-1 flex items-center gap-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{studentValidationError}</span>
+                      </p>
+                    ) : matchedPreviewStudent ? (
+                      <p className="mt-1 flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          Hợp lệ: {matchedPreviewStudent.name} (MSSV: {matchedPreviewStudent.studentCode || matchedPreviewStudent.id})
+                        </span>
+                      </p>
+                    ) : trimmedLookup ? (
+                      <p className="mt-1 flex items-center gap-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>Mã số sinh viên &quot;{trimmedLookup}&quot; không hợp lệ hoặc chưa có trong phòng thi.</span>
+                      </p>
+                    ) : null}
+                  </div>
+                </>
               ) : (
                 <div className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">
                   Chưa có sinh viên nào trong phòng thi để gửi cảnh báo riêng.

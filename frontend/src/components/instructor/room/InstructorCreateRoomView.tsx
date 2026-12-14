@@ -638,7 +638,7 @@ export default function InstructorCreateRoomView() {
           allowTabSwitch: !blockTabSwitch,
           maxTabSwitches: autoLockOnExceed && roomType !== 'lab' ? Math.max(1, Math.min(20, maxTabSwitches || 3)) : 999,
           maxViolationsAllowed: autoLockOnExceed && roomType !== 'lab' ? Math.max(1, Math.min(20, maxTabSwitches || 3)) : 999,
-          autoLock: roomType !== 'lab' && autoLockOnExceed && blockTabSwitch,
+          autoLock: roomType !== 'lab' && autoLockOnExceed,
           requireCamera,
           autoPublishResults,
           results_published: autoPublishResults,

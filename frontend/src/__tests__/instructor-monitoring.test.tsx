@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import StudentDetailModal, { StudentDetailInfo } from '@/components/instructor/monitoring/StudentDetailModal';
+import SendNotificationModal from '@/components/instructor/monitoring/SendNotificationModal';
 import { MonitoringProvider, useMonitoring } from '@/components/instructor/monitoring/MonitoringContext';
 import InstructorMonitoringPage from '@/app/instructor/monitoring/page';
 
@@ -530,5 +531,154 @@ describe('Instructor Monitoring & Vietnamese Violation Labels', () => {
 
     expect(screen.queryByText('Sinh viên chưa vào phòng')).not.toBeInTheDocument();
     expect(screen.getByText('Đang chờ tín hiệu Camera / Màn hình...')).toBeInTheDocument();
+  });
+
+  it('SendNotificationModal resolves numeric userId target to MSSV and validates MSSV before sending', async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn();
+
+    render(
+      <SendNotificationModal
+        isOpen={true}
+        onClose={vi.fn()}
+        studentsList={[
+          { id: '29201155630', userId: 101, studentCode: '29201155630', name: 'Nguyễn Văn A' },
+          { id: '29211159451', userId: 201, studentCode: '29211159451', name: 'Lê Văn An' },
+        ]}
+        defaultTarget={{ type: 'individual', studentId: '201', studentName: 'Lê Văn An' }}
+        onSend={onSend}
+      />
+    );
+
+    const mssvInput = screen.getByLabelText('Mã số sinh viên') as HTMLInputElement;
+    expect(mssvInput.value).toBe('29211159451');
+    expect(screen.getByText(/Hợp lệ: Lê Văn An/)).toBeInTheDocument();
+
+    // Nhập MSSV không thuộc phòng -> chặn gửi và hiện thông báo lỗi
+    await user.clear(mssvInput);
+    await user.type(mssvInput, 'SV_INVALID');
+    await user.type(screen.getByPlaceholderText(/Nhập nội dung muốn thông báo/), 'Kiểm tra lại camera');
+    await user.click(screen.getByRole('button', { name: /Gửi thông báo ngay/i }));
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByText(/không hợp lệ hoặc không thuộc phòng thi này/i)).toBeInTheDocument();
+
+    // Nhập lại đúng MSSV hợp lệ -> gửi đúng cho Lê Văn An
+    await user.clear(mssvInput);
+    await user.type(mssvInput, '29211159451');
+    await user.click(screen.getByRole('button', { name: /Gửi thông báo ngay/i }));
+
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith(
+      'individual',
+      'Sinh viên: Lê Văn An (29211159451)',
+      'Kiểm tra lại camera',
+      'info',
+      '29211159451'
+    );
+  });
+
+  it('InstructorMonitoringPage enables extending duration on EXAM rooms and calls backend /extend API', async () => {
+    const user = userEvent.setup();
+    const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+    const payload = btoa(
+      JSON.stringify({
+        sub: '9',
+        role: 'instructor',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      })
+    );
+    localStorage.setItem('oculide_token', `${header}.${payload}.sig`);
+
+    const nowIso = new Date().toISOString();
+    const endIso = new Date(Date.now() + 45 * 60 * 1000).toISOString();
+    const extendBodies: any[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/v1/rooms/99/extend')) {
+        extendBodies.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(
+          JSON.stringify({
+            room_id: 99,
+            duration_minutes: 75,
+            end_time: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/rooms/lobby/ROOM99')) {
+        return new Response(
+          JSON.stringify({
+            room_id: 99,
+            room_code: 'ROOM99',
+            room_name: 'Kỳ thi giữa kỳ',
+            room_type: 'exam',
+            status: 'in_progress',
+            is_active: true,
+            duration_minutes: 60,
+            start_time: nowIso,
+            end_time: endIso,
+            class_code: 'CS224',
+            class_name: 'Kỹ thuật lập trình',
+            proctoring_config: { requireCamera: false },
+            attendees: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/rooms')) {
+        return new Response(
+          JSON.stringify([
+            {
+              room_id: 99,
+              room_code: 'ROOM99',
+              room_name: 'Kỳ thi giữa kỳ',
+              room_type: 'exam',
+              status: 'in_progress',
+              is_active: true,
+              duration_minutes: 60,
+              start_time: nowIso,
+              end_time: endIso,
+              class_code: 'CS224',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/me')) {
+        return new Response(JSON.stringify({ user_id: 9, role: 'instructor' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    render(
+      <MonitoringProvider>
+        <InstructorMonitoringPage />
+      </MonitoringProvider>
+    );
+
+    const extendBtn = await screen.findByRole('button', { name: /Gia hạn\.\.\./i });
+    expect(extendBtn).toBeInTheDocument();
+    expect(screen.queryByText('Thời gian cố định')).not.toBeInTheDocument();
+
+    await user.click(extendBtn);
+    expect(screen.getByText('Gia hạn thời gian phòng thi')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Xác nhận gia hạn/i }));
+
+    await waitFor(() => {
+      expect(extendBodies).toHaveLength(1);
+    });
+    expect(extendBodies[0]).toMatchObject({
+      extend_minutes: 15,
+      notify: true,
+    });
   });
 });

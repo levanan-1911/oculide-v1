@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import LiveKitVideoFeed from '@/components/livekit/LiveKitVideoFeed';
 import { captureScreenSnapshotFromSources } from '@/utils/proctoringCapture';
 import {
@@ -102,7 +102,13 @@ export default function StudentDetailModal({
   const mainStreamContainerRef = useRef<HTMLDivElement | null>(null);
   const splitCamContainerRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    setSnapshotStatus('idle');
+  }, [student?.userId, student?.id]);
+
   if (!isOpen || !student) return null;
+
+  const studentStreamKey = String(student.userId ?? student.id);
 
   const handleTakeSnapshot = async () => {
     const mainVideos = mainStreamContainerRef.current?.querySelectorAll('video') || [];
@@ -296,6 +302,7 @@ export default function StudentDetailModal({
               {screenTrack ? (
                 /* Có luồng Màn hình LiveKit thật */
                 <LiveKitVideoFeed
+                  key={`detail-main-screen-${studentStreamKey}-${screenTrack.sid || 'screen'}`}
                   track={screenTrack}
                   muted
                   className="h-full w-full object-contain bg-black"
@@ -303,6 +310,7 @@ export default function StudentDetailModal({
               ) : videoTrack && viewMode === 'screen-only' ? (
                 /* Nếu chọn chỉ xem và chỉ có webcam */
                 <LiveKitVideoFeed
+                  key={`detail-main-cam-${studentStreamKey}-${videoTrack.sid || 'cam'}`}
                   track={videoTrack}
                   muted
                   className="h-full w-full object-cover"
@@ -352,6 +360,7 @@ export default function StudentDetailModal({
                 <div className="absolute bottom-3 right-3 w-44 sm:w-52 aspect-video rounded-md bg-stone-950 border border-white/20 shadow-2xl overflow-hidden group/cam">
                   {videoTrack ? (
                     <LiveKitVideoFeed
+                      key={`detail-pip-cam-${studentStreamKey}-${videoTrack.sid || 'cam'}`}
                       track={videoTrack}
                       muted
                       className="h-full w-full object-cover"
@@ -402,6 +411,7 @@ export default function StudentDetailModal({
               <div ref={splitCamContainerRef} className="aspect-video w-full rounded-md bg-stone-950 border border-white/10 relative overflow-hidden flex items-center justify-center">
                 {videoTrack ? (
                   <LiveKitVideoFeed
+                    key={`detail-split-cam-${studentStreamKey}-${videoTrack.sid || 'cam'}`}
                     track={videoTrack}
                     muted
                     className="h-full w-full object-cover"

@@ -42,9 +42,9 @@ export default function RoomAttendanceModal({
   const [filter, setFilter] = useState<'all' | 'present' | 'late' | 'absent'>('all');
   const [search, setSearch] = useState('');
 
-  const loadAttendance = async () => {
+  const loadAttendance = async (silent = false) => {
     if (!roomCode) return;
-    setIsLoading(true);
+    if (!silent) setIsLoading(true);
     setErrorMsg(null);
     try {
       const data = await fetchWithAuth<any>(`/api/v1/rooms/lobby/${encodeURIComponent(roomCode)}`);
@@ -55,7 +55,7 @@ export default function RoomAttendanceModal({
           const normalized: AttendanceRow['status'] =
             rawStatus === 'pending_late'
               ? 'pending_late'
-              : rawStatus === 'late'
+              : rawStatus === 'late' || (rawStatus !== 'absent' && Boolean(a.is_late))
               ? 'late'
               : rawStatus === 'waiting' || rawStatus === 'completed' || rawStatus === 'locked'
               ? 'present'
@@ -71,18 +71,23 @@ export default function RoomAttendanceModal({
         })
       );
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Không thể tải danh sách điểm danh từ máy chủ.');
+      if (!silent) {
+        setErrorMsg(err?.message || 'Không thể tải danh sách điểm danh từ máy chủ.');
+      }
     } finally {
-      setIsLoading(false);
+      if (!silent) setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    if (isOpen && roomCode) {
-      setFilter('all');
-      setSearch('');
-      void loadAttendance();
-    }
+    if (!isOpen || !roomCode) return;
+    setFilter('all');
+    setSearch('');
+    void loadAttendance(false);
+    const timer = setInterval(() => {
+      void loadAttendance(true);
+    }, 5000);
+    return () => clearInterval(timer);
   }, [isOpen, roomCode]);
 
   const counts = useMemo(() => {

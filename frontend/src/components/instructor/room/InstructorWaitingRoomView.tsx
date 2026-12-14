@@ -182,7 +182,7 @@ export default function InstructorWaitingRoomView({
           status:
             a.status === 'pending_late'
               ? 'pending_late'
-              : a.status === 'late'
+              : a.status === 'late' || (a.status !== 'absent' && Boolean(a.is_late))
               ? 'late'
               : a.status === 'waiting' || a.status === 'completed' || a.status === 'locked'
               ? 'waiting'

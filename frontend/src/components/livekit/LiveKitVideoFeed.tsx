@@ -18,11 +18,22 @@ export default function LiveKitVideoFeed({
 
   useEffect(() => {
     const el = videoRef.current;
-    if (!track || !el) return;
+    if (!el) return;
 
+    if (!track) {
+      el.srcObject = null;
+      return;
+    }
+
+    el.srcObject = null;
     track.attach(el);
     return () => {
-      track.detach(el);
+      try {
+        track.detach(el);
+      } catch {
+        // Ignore detach errors when track was already torn down
+      }
+      el.srcObject = null;
     };
   }, [track]);
 

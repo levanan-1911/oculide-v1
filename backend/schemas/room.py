@@ -56,6 +56,17 @@ class RoomUpdateRequest(BaseModel):
             raise ValueError("Thời gian kết thúc phải sau thời gian bắt đầu")
         return self
 
+
+class RoomExtendRequest(BaseModel):
+    extend_minutes: int = Field(
+        ...,
+        ge=1,
+        le=360,
+        validation_alias=AliasChoices("extend_minutes", "extendMinutes", "minutes"),
+    )
+    reason: Optional[str] = Field(None, max_length=300)
+    notify: bool = True
+
 class RoomTemplateAssignRequest(BaseModel):
     template_id: Optional[Union[int, str]] = Field(
         None,
@@ -219,6 +230,7 @@ class RoomAttendeeResponse(BaseModel):
     student_name: str
     student_email: Optional[str] = None
     status: str = "absent"  # waiting, absent, completed, late
+    is_late: bool = False
     joined_at: Optional[str] = None
     camera_ready: Optional[bool] = False
     face_verified: Optional[bool] = False

@@ -768,12 +768,12 @@ def test_evaluate_human_proctoring_metrics_and_camera_checks(tmp_path):
 
 def test_extend_exam_room_duration_and_broadcast():
     import asyncio
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from unittest.mock import AsyncMock
-    from api.rooms import extend_room_duration
+    from api.rooms import extend_room_duration, _get_current_time
     from schemas.room import RoomExtendRequest
 
-    now_dt = datetime.now()
+    now_dt = _get_current_time()
     future_end = now_dt + timedelta(minutes=45)
     expected_end = future_end + timedelta(minutes=15)
 

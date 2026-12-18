@@ -430,8 +430,8 @@ export default function StudentDeviceCheckPage() {
             mic_ready: true,
             screen_ready: screenStatus === "success",
             network_latency_ms: 25,
-            os_info: typeof navigator !== "undefined" ? navigator.platform : "Web",
-            browser_info: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 120) : "Browser",
+            os_info: typeof navigator !== "undefined" ? String(navigator.platform || "Web").slice(0, 100) : "Web",
+            browser_info: typeof navigator !== "undefined" ? String(navigator.userAgent || "Browser").slice(0, 100) : "Browser",
           }),
         });
 

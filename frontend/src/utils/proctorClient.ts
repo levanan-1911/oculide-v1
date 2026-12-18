@@ -221,21 +221,24 @@ export class ProctoringClient {
   private scheduleNextCapture(delayMs: number) {
     if (!this.isRunning) return;
     this.timerId = setTimeout(async () => {
-      await this.captureAndSendPeriodic();
-      // Tiếp tục lập lịch khung hình kế tiếp
-      this.scheduleNextCapture(this.currentIntervalMs);
+      const captured = await this.captureAndSendPeriodic();
+      // Nếu camera vừa gắn chưa giải mã xong khung hình, thử lại nhanh sau 1 giây
+      this.scheduleNextCapture(captured ? this.currentIntervalMs : 1000);
     }, delayMs);
   }
 
-  private async captureAndSendPeriodic() {
-    if (!this.isRunning) return;
+  private async captureAndSendPeriodic(): Promise<boolean> {
+    if (!this.isRunning) return false;
     if (!this.isCameraActive) {
       this.sendCameraOffEvent();
-      return;
+      return true;
     }
-    if (!this.videoElement) return;
+    if (!this.videoElement) return false;
+    if (this.videoElement.paused && this.videoElement.srcObject) {
+      await this.videoElement.play?.().catch(() => {});
+    }
     const b64 = captureAndCompressFrame(this.videoElement);
-    if (!b64) return;
+    if (!b64) return false;
 
     // B9: Kiểm tra màn hình mở rộng (Extended Display) tối đa 1 lần / 60 giây
     const isExtended =
@@ -258,6 +261,7 @@ export class ProctoringClient {
     if (res && res.status === "queued") {
       this.currentIntervalMs = 2000;
     }
+    return true;
   }
 
   private getActiveToken(): string {

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import InstructorSchedulesPage from '@/app/instructor/schedules/page';
+import { computeScheduleStats } from '@/utils/scheduleStats';
 
 function makeValidInstructorJwt(): string {
   const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
@@ -126,5 +127,127 @@ describe('InstructorSchedulesPage Room History & Conflict Handling', () => {
     await waitFor(() => {
       expect(screen.getByText('buổi test số 3')).toBeInTheDocument();
     });
+  });
+
+  it('does not repeat student counts when the same class has 3 rooms (26 students instead of 78)', async () => {
+    localStorage.setItem('oculide_token', makeValidInstructorJwt());
+
+    const endedStart = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const endedEnd = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/rooms/summary')) {
+        return new Response(
+          JSON.stringify({ unique_enrolled_students: 26, unique_classes: 1 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/rooms')) {
+        return new Response(
+          JSON.stringify([
+            {
+              room_id: 1,
+              room_code: '9MGH62N3',
+              room_name: 'Lab 1',
+              room_type: 'lab',
+              status: 'completed',
+              is_active: false,
+              start_time: endedStart,
+              end_time: endedEnd,
+              duration_minutes: 60,
+              class_id: 101,
+              class_code: 'IS-CS 211 A',
+              class_name: 'IS-CS 211 A',
+              total_students: 26,
+              attended_students: 0,
+            },
+            {
+              room_id: 2,
+              room_code: '8ABC12D4',
+              room_name: 'Lab 2',
+              room_type: 'lab',
+              status: 'completed',
+              is_active: false,
+              start_time: endedStart,
+              end_time: endedEnd,
+              duration_minutes: 60,
+              class_id: 101,
+              class_code: 'IS-CS 211 A',
+              class_name: 'IS-CS 211 A',
+              total_students: 26,
+              attended_students: 0,
+            },
+            {
+              room_id: 3,
+              room_code: '7XYZ56E8',
+              room_name: 'Exam 1',
+              room_type: 'exam',
+              status: 'completed',
+              is_active: false,
+              start_time: endedStart,
+              end_time: endedEnd,
+              duration_minutes: 60,
+              class_id: 101,
+              class_code: 'IS-CS 211 A',
+              class_name: 'IS-CS 211 A',
+              total_students: 26,
+              attended_students: 0,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    render(<InstructorSchedulesPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('9MGH62N3')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('26')).toBeInTheDocument();
+    expect(screen.queryByText('78')).not.toBeInTheDocument();
+    expect(screen.getByText('0/0 sinh viên đã vào')).toBeInTheDocument();
+    expect(screen.getByText(/Trên 1 lớp học phần/i)).toBeInTheDocument();
+  });
+
+  it('deduplicates fallback stats by classId/classCode when server summary is absent and tracks active attendance separately', () => {
+    const stats = computeScheduleStats([
+      {
+        id: '1',
+        classId: 10,
+        classCode: 'IS-CS 211 A',
+        status: 'Đã kết thúc',
+        enrolledStudents: 26,
+        attendedStudents: 24,
+        isAiProctored: true,
+      },
+      {
+        id: '2',
+        classId: 10,
+        classCode: 'IS-CS 211 A',
+        status: 'Đã kết thúc',
+        enrolledStudents: 26,
+        attendedStudents: 25,
+        isAiProctored: false,
+      },
+      {
+        id: '3',
+        classId: 10,
+        classCode: 'IS-CS 211 A',
+        status: 'Đang diễn ra',
+        enrolledStudents: 26,
+        attendedStudents: 19,
+        isAiProctored: true,
+      },
+    ]);
+
+    expect(stats.totalEnrolled).toBe(26);
+    expect(stats.uniqueClassCount).toBe(1);
+    expect(stats.activeEnrolled).toBe(26);
+    expect(stats.activeAttended).toBe(19);
+    expect(stats.totalAttended).toBe(68);
   });
 });

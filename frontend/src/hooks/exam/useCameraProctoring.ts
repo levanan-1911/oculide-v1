@@ -86,12 +86,13 @@ export function useCameraProctoring({
     if (!videoEl) return;
     if (localVideoTrack) {
       localVideoTrack.attach(videoEl);
+      videoEl.play?.().catch(() => {});
       return () => {
         localVideoTrack.detach(videoEl);
       };
     } else if (localStream) {
       videoEl.srcObject = localStream;
-      videoEl.play().catch(() => {});
+      videoEl.play?.().catch(() => {});
     }
   }, [localVideoTrack, localStream, localVideoRef, reattachKey]);
 

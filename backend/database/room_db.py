@@ -355,6 +355,71 @@ def get_all_rooms(skip: int = 0, limit: int = 100, room_type: Optional[str] = No
         cursor.close()
         conn.close()
 
+
+def get_rooms_student_summary(
+    instructor_id: Optional[int] = None,
+    room_type: Optional[str] = None,
+) -> Dict[str, int]:
+    """Đếm số sinh viên duy nhất (không lặp lại theo số phòng) và số lớp học phần qua các phòng của giảng viên."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        where: List[str] = []
+        params: List[Any] = []
+        if instructor_id is not None:
+            where.append("p.creator_id = ?")
+            params.append(instructor_id)
+        if room_type:
+            where.append("p.room_type = ?")
+            params.append(room_type)
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        and_sql = f"AND {' AND '.join(where)}" if where else ""
+        cls_where_sql = f"WHERE {' AND '.join(where + ['p.class_id IS NOT NULL'])}"
+
+        cursor.execute(
+            f"""
+            SELECT COUNT(DISTINCT s.student_id) AS unique_enrolled_students
+            FROM (
+                SELECT ce.student_id
+                FROM ClassEnrollments ce
+                INNER JOIN Rooms p ON (
+                    (p.class_id IS NOT NULL AND ce.class_id = p.class_id)
+                    OR ce.room_id = p.room_id
+                )
+                {where_sql}
+                UNION
+                SELECT es.student_id
+                FROM ExamSessions es
+                INNER JOIN Rooms p ON es.room_id = p.room_id
+                WHERE p.class_id IS NULL
+                  {and_sql}
+            ) s
+            """,
+            tuple(params + params),
+        )
+        row = cursor.fetchone()
+        unique_students = int(row[0] or 0) if row else 0
+
+        cursor.execute(
+            f"""
+            SELECT COUNT(DISTINCT p.class_id)
+            FROM Rooms p
+            {cls_where_sql}
+            """,
+            tuple(params),
+        )
+        cls_row = cursor.fetchone()
+        unique_classes = int(cls_row[0] or 0) if cls_row else 0
+        return {
+            "unique_enrolled_students": unique_students,
+            "unique_classes": unique_classes,
+        }
+    finally:
+        cursor.close()
+        conn.close()
+
+
 def get_rooms_for_student(student_id: int, skip: int = 0, limit: int = 100, room_type: Optional[str] = None) -> List[Dict]:
     skip = max(0, int(skip))
     limit = max(1, min(int(limit), 100))
@@ -1249,10 +1314,13 @@ def save_student_device_check(
     pending_late: bool = False,
 ) -> Dict:
     """Lưu trạng thái kiểm tra Camera/Mic của sinh viên vào bảng DeviceChecks"""
+    safe_os_info = os_info[:100] if isinstance(os_info, str) else os_info
+    safe_browser_info = browser_info[:100] if isinstance(browser_info, str) else browser_info
+    safe_user_agent = browser_info[:255] if isinstance(browser_info, str) else browser_info
     session_id = upsert_student_lobby_session(
         room_id,
         student_id,
-        user_agent=browser_info,
+        user_agent=safe_user_agent,
         is_late=is_late,
         pending_late=pending_late,
     )
@@ -1281,7 +1349,7 @@ def save_student_device_check(
                     checked_at = GETDATE()
                 WHERE check_id = ?
                 """,
-                (cam_bit, mic_bit, network_latency_ms, os_info, browser_info, du_dieu_kien, existing[0]),
+                (cam_bit, mic_bit, network_latency_ms, safe_os_info, safe_browser_info, du_dieu_kien, existing[0]),
             )
         else:
             cursor.execute(
@@ -1293,7 +1361,7 @@ def save_student_device_check(
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, GETDATE())
                 """,
-                (session_id, student_id, cam_bit, mic_bit, network_latency_ms, os_info, browser_info, du_dieu_kien),
+                (session_id, student_id, cam_bit, mic_bit, network_latency_ms, safe_os_info, safe_browser_info, du_dieu_kien),
             )
         conn.commit()
         return {

@@ -8,7 +8,7 @@ from schemas.room import (
     RoomStatusUpdateRequest, RoomLobbyResponse, RoomManualAttendanceRequest,
     StudentJoinRoomResponse, DeviceCheckRequest, StudentRoomStatusResponse,
     RoomTemplateAssignRequest, RoomPublishStateUpdateRequest, RoomProctoringConfigPatchRequest,
-    RoomExtendRequest
+    RoomExtendRequest, RoomStudentSummaryResponse
 )
 from schemas.auth import JoinRoomRequest
 from core.permissions import (
@@ -21,7 +21,7 @@ from core.permissions import (
 )
 from database.room_db import (
     create_room, get_room_by_id, get_room_by_code, get_rooms_by_instructor,
-    get_all_rooms, get_rooms_for_student, update_room, delete_room, get_room_dashboard_data,
+    get_all_rooms, get_rooms_for_student, get_rooms_student_summary, update_room, delete_room, get_room_dashboard_data,
     get_exam_templates, get_room_lobby_details, check_instructor_active_room,
     update_room_status, toggle_manual_attendance,
     is_student_in_class, get_class_metadata, upsert_student_lobby_session, get_student_exam_session,
@@ -568,6 +568,16 @@ async def list_rooms(
         # Sinh viên: Lấy danh sách phòng theo lớp học phần / phiên thi của sinh viên (ẩn passcode)
         student_rooms = get_rooms_for_student(current_user["user_id"], skip=skip, limit=limit, room_type=room_type)
         return [sanitize_room_for_role(r, "student") for r in student_rooms]
+
+
+@router.get("/summary", response_model=RoomStudentSummaryResponse)
+async def get_rooms_summary(
+    room_type: Optional[str] = None,
+    current_user: Dict[str, Any] = Depends(instructor_or_admin_required),
+):
+    """Lấy thống kê tổng số sinh viên duy nhất (không lặp lại giữa nhiều phòng của cùng một lớp)."""
+    instructor_id = None if current_user["role"] == "admin" else current_user["user_id"]
+    return get_rooms_student_summary(instructor_id=instructor_id, room_type=room_type)
 
 @router.get("/public/{room_code}", response_model=PublicRoomResponse)
 async def get_public_room_info(room_code: str):

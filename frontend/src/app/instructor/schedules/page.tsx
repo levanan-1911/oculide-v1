@@ -22,10 +22,12 @@ import {
 } from 'lucide-react';
 import ExtendSessionModal from '@/components/instructor/monitoring/ExtendSessionModal';
 import { fetchWithAuth } from '@/services/apiClient';
+import { computeScheduleStats, type RoomStudentSummaryResponse } from '@/utils/scheduleStats';
 
 interface InstructorSession {
   id: string;
   roomId?: number;
+  classId?: number | null;
   sortTimestamp: number;
   classCode: string;
   className: string;
@@ -251,6 +253,7 @@ function mapBackendRoomToScheduleSession(room: any): InstructorSession {
   return {
     id: String(room.room_id || room.room_code),
     roomId: room.room_id,
+    classId: room.class_id ?? null,
     sortTimestamp: Number.isFinite(parsedSortTimestamp) ? parsedSortTimestamp : startD.getTime(),
     classCode: room.class_code || 'Lớp HP',
     className: room.class_name || room.room_name || 'Phòng học',
@@ -559,6 +562,7 @@ function SessionDetailModal({
 
 export default function InstructorSchedulesPage() {
   const [sessions, setSessions] = useState<InstructorSession[]>([]);
+  const [roomSummary, setRoomSummary] = useState<RoomStudentSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [listTab, setListTab] = useState<'current' | 'history'>('current');
   const hasManualTabChoiceRef = React.useRef(false);
@@ -583,10 +587,16 @@ export default function InstructorSchedulesPage() {
   const loadSessions = useCallback(async () => {
     try {
       setLoading(true);
-      const data = await fetchWithAuth<any[]>('/api/v1/rooms');
+      const [data, summary] = await Promise.all([
+        fetchWithAuth<any[]>('/api/v1/rooms'),
+        fetchWithAuth<RoomStudentSummaryResponse>('/api/v1/rooms/summary').catch(() => null),
+      ]);
       if (Array.isArray(data)) {
         const mapped = data.map(mapBackendRoomToScheduleSession);
         setSessions(mapped);
+        setRoomSummary(
+          summary && !Array.isArray(summary) && typeof summary === 'object' ? summary : null
+        );
         if (!hasManualTabChoiceRef.current) {
           const hasCurrent = mapped.some((s) => s.status !== 'Đã kết thúc');
           const hasHistory = mapped.some((s) => s.status === 'Đã kết thúc');
@@ -597,6 +607,7 @@ export default function InstructorSchedulesPage() {
       }
     } catch {
       setSessions([]);
+      setRoomSummary(null);
     } finally {
       setLoading(false);
     }
@@ -710,6 +721,14 @@ export default function InstructorSchedulesPage() {
       }
 
       setSessions((prev) => prev.filter((s) => s.roomCode.toLowerCase() !== sessionItem.roomCode.toLowerCase()));
+      setRoomSummary(null);
+      fetchWithAuth<RoomStudentSummaryResponse>('/api/v1/rooms/summary')
+        .then((summary) => {
+          if (summary && !Array.isArray(summary) && typeof summary === 'object') {
+            setRoomSummary(summary);
+          }
+        })
+        .catch(() => {});
 
       if (selectedSession && selectedSession.roomCode.toLowerCase() === sessionItem.roomCode.toLowerCase()) {
         setSelectedSession(null);
@@ -757,32 +776,10 @@ export default function InstructorSchedulesPage() {
     return ids;
   }, [sessions]);
 
-  const stats = useMemo(() => {
-    const active = sessions.filter((s) => s.status === 'Đang diễn ra').length;
-    const upcoming = sessions.filter((s) => s.status === 'Sắp diễn ra').length;
-    const completed = sessions.filter((s) => s.status === 'Đã kết thúc').length;
-    const aiEnabled = sessions.filter((s) => s.isAiProctored).length;
-
-    const totalEnrolled = sessions.reduce(
-      (sum, session) => sum + session.enrolledStudents,
-      0
-    );
-
-    const totalAttended = sessions.reduce(
-      (sum, session) => sum + session.attendedStudents,
-      0
-    );
-
-    return {
-      total: sessions.length,
-      active,
-      upcoming,
-      completed,
-      aiEnabled,
-      totalEnrolled,
-      totalAttended,
-    };
-  }, [sessions]);
+  const stats = useMemo(
+    () => computeScheduleStats(sessions, roomSummary),
+    [sessions, roomSummary]
+  );
 
   const filteredSessions = useMemo(() => {
     const todayKey = getLocalDateKey();
@@ -968,7 +965,7 @@ export default function InstructorSchedulesPage() {
             <span className="text-xs font-semibold text-slate-500">phòng hoạt động</span>
           </div>
           <p className="mt-1 text-xs text-slate-500">
-            {stats.totalAttended}/{stats.totalEnrolled} sinh viên đã vào
+            {stats.activeAttended}/{stats.activeEnrolled} sinh viên đã vào
           </p>
         </div>
 
@@ -983,9 +980,13 @@ export default function InstructorSchedulesPage() {
           </div>
           <div className="mt-3 flex items-baseline gap-2">
             <span className="font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-white">{stats.totalEnrolled}</span>
-            <span className="text-xs font-semibold text-slate-500">lượt đăng ký</span>
+            <span className="text-xs font-semibold text-slate-500">sinh viên</span>
           </div>
-          <p className="mt-1 text-xs text-slate-500">Điểm danh tự động qua MSSV</p>
+          <p className="mt-1 text-xs text-slate-500">
+            {stats.uniqueClassCount > 0
+              ? `Trên ${stats.uniqueClassCount} lớp học phần • Điểm danh qua MSSV`
+              : 'Điểm danh tự động qua MSSV'}
+          </p>
         </div>
 
         <div className="rounded-md border border-slate-300 bg-white p-5 shadow-2xs dark:border-white/10 dark:bg-neutral-900 flex flex-col justify-between">

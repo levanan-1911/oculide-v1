@@ -180,6 +180,11 @@ class RoomResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+
+class RoomStudentSummaryResponse(BaseModel):
+    unique_enrolled_students: int = 0
+    unique_classes: int = 0
+
 class PublicRoomResponse(BaseModel):
     room_id: int
     room_code: str

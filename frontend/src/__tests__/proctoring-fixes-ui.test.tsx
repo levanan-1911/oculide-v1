@@ -574,4 +574,192 @@ describe('Proctoring Fixes UI (Lock Threshold, Tab Switch & Non-Overlapping Dock
     await screen.findByText(/Bài nộp của thí sinh \(SE101\)/i);
     expect(screen.getByText('int main() { return 0; }')).toBeInTheDocument();
   });
+
+  it('ExamWorkspacePage mounts video cleanly across late approval and triggers analyze + displays proctor_reminder', async () => {
+    vi.useFakeTimers();
+    const apiClient = await import('@/services/apiClient');
+    vi.mocked(apiClient.ensureValidAccessToken).mockResolvedValue('mock-token');
+    const OrigWS = globalThis.WebSocket;
+    const sockets: any[] = [];
+    class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor() {
+        sockets.push(this);
+        setTimeout(() => this.onopen?.(), 0);
+      }
+    }
+    vi.stubGlobal('WebSocket', MockWS);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/violations/analyze')) {
+        return new Response(JSON.stringify({ status: 'queued' }), { status: 202 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage: vi.fn(),
+      fillStyle: '#000',
+      fillRect: vi.fn(),
+    } as any);
+    const toDataUrlSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/jpeg;base64,/9j/4AAQSkZJRg==');
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue(undefined);
+    const stopTrackMock = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({
+          getTracks: () => [{ stop: stopTrackMock }],
+        }),
+        getDisplayMedia: vi.fn().mockRejectedValue(new Error('No screen in test')),
+      },
+    });
+
+    try {
+      sessionStorage.setItem(
+        'oculide_student_pending_exam',
+        JSON.stringify({
+          roomId: 22,
+          roomCode: 'EXAM22',
+          roomType: 'exam',
+          proctoringConfig: {
+            requireCamera: true,
+            aiFaceDetection: true,
+            aiObjectDetection: true,
+            lockdownFullscreen: false,
+            allowTabSwitch: true,
+            requireScreenShare: false,
+            maxTabSwitches: 3,
+            autoLock: true,
+          },
+        })
+      );
+      localStorage.setItem('oculide_user', JSON.stringify({ user_id: 3, role: 'student' }));
+      localStorage.setItem('oculide_token', 'mock-token');
+
+      let lateApproved = false;
+      fetchWithAuthMock.mockImplementation(async (url: string) => {
+        if (url.includes('/exam-content')) {
+          if (!lateApproved) {
+            const err: any = new Error('Pending late approval');
+            err.code = 'LATE_APPROVAL_PENDING';
+            throw err;
+          }
+          return {
+            room_id: 22,
+            room_code: 'EXAM22',
+            room_name: 'Thi thử AI Proctoring',
+            room_type: 'exam',
+            duration_minutes: 60,
+            proctoring_config: {
+              requireCamera: true,
+              aiFaceDetection: true,
+              aiObjectDetection: true,
+              lockdownFullscreen: false,
+              allowTabSwitch: true,
+              requireScreenShare: false,
+              maxTabSwitches: 3,
+              autoLock: true,
+            },
+            questions: [
+              {
+                question_id: 1,
+                title: 'Câu AI 1',
+                max_points: 10,
+                programming_language: 'cpp',
+                description: 'Solve it',
+                test_cases: [{ input: '1', expectedOutput: '1' }],
+              },
+            ],
+          };
+        }
+        if (url === '/api/v1/sessions') {
+          return { session_id: 922, status: 'pending_late', tab_warned: false };
+        }
+        if (url === '/api/v1/auth/me') {
+          return { user_id: 3, role: 'student' };
+        }
+        if (url.includes('/api/v1/violations/session/')) {
+          return [];
+        }
+        return { success: true };
+      });
+
+      const ExamWorkspacePage = (await import('@/app/student/exam-room/page')).default;
+      const { container } = render(<ExamWorkspacePage />);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      // Thẻ video ẩn đã phải được gắn trong DOM ngay cả khi đang chờ duyệt đi muộn (!currentProblem)
+      const videoEl = container.querySelector('video[aria-hidden="true"]') as HTMLVideoElement | null;
+      expect(videoEl).not.toBeNull();
+      Object.defineProperty(videoEl!, 'videoWidth', { configurable: true, value: 640 });
+      Object.defineProperty(videoEl!, 'videoHeight', { configurable: true, value: 480 });
+
+      expect(sockets.length).toBeGreaterThan(0);
+      lateApproved = true;
+      await act(async () => {
+        sockets[0].onmessage?.({ data: JSON.stringify({ type: 'late_entry_approved' }) });
+        await vi.advanceTimersByTimeAsync(200);
+      });
+
+      expect(screen.getByText('Câu AI 1')).toBeInTheDocument();
+
+      // Cho phép React flush các effect sau khi duyệt đi muộn (nạp đề + warmup camera)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+
+      const analyzeCalls = fetchSpy.mock.calls.filter(([u]) =>
+        String(u).includes('/api/v1/violations/analyze')
+      );
+      expect(analyzeCalls.length).toBeGreaterThan(0);
+      const analyzeBody = JSON.parse(String(analyzeCalls[0][1]?.body || '{}'));
+      expect(analyzeBody.session_id).toBe(922);
+      expect(analyzeBody.client_event).toBe('periodic');
+
+      // Giả lập nhận proctor_reminder qua WebSocket từ AI Worker khi rời màn hình > 4s
+      await act(async () => {
+        sockets[0].onmessage?.({
+          data: JSON.stringify({
+            type: 'proctor_reminder',
+            student_id: 3,
+            message: 'Nhắc nhở: Camera chưa nhận diện được khuôn mặt của bạn.',
+          }),
+        });
+      });
+
+      expect(screen.getByText('Nhắc nhở từ AI Giám sát')).toBeInTheDocument();
+      expect(
+        screen.getByText('Nhắc nhở: Camera chưa nhận diện được khuôn mặt của bạn.')
+      ).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+      playSpy.mockRestore();
+      getContextSpy.mockRestore();
+      toDataUrlSpy.mockRestore();
+      fetchSpy.mockRestore();
+      vi.stubGlobal('WebSocket', OrigWS);
+    }
+  });
 });

@@ -486,3 +486,146 @@ def test_late_device_check_creates_pending_late_and_unlock_preserves_late():
     assert "'pending_late'" in repr(insert_calls[0][1])
     assert insert_calls[0][1][4] == "pending_late"
     assert insert_calls[0][1][5] == 1
+
+
+def test_rooms_summary_deduplicates_students_across_rooms():
+    from database.room_db import get_rooms_student_summary
+
+    queries = []
+
+    class _FakeSummaryCursor:
+        def __init__(self):
+            self._idx = 0
+
+        def execute(self, sql, params=()):
+            queries.append((sql, params))
+
+        def fetchone(self):
+            self._idx += 1
+            return (26,) if self._idx == 1 else (1,)
+
+        def close(self):
+            pass
+
+    class _FakeSummaryConn:
+        def cursor(self):
+            return _FakeSummaryCursor()
+
+        def close(self):
+            pass
+
+    with patch("database.room_db.get_db_connection", return_value=_FakeSummaryConn()):
+        summary = get_rooms_student_summary(instructor_id=2, room_type="exam")
+    assert summary == {"unique_enrolled_students": 26, "unique_classes": 1}
+    assert len(queries) == 2
+    assert "COUNT(DISTINCT s.student_id)" in queries[0][0]
+    assert queries[0][1] == (2, "exam", 2, "exam")
+    assert "COUNT(DISTINCT p.class_id)" in queries[1][0]
+    assert queries[1][1] == (2, "exam")
+
+    with patch("api.rooms.get_rooms_student_summary", return_value={"unique_enrolled_students": 26, "unique_classes": 1}) as mock_sum:
+        res_student = client.get("/api/v1/rooms/summary", headers=STUDENT_HDR)
+        assert res_student.status_code == 403
+        res_inst = client.get("/api/v1/rooms/summary", headers=INSTRUCTOR_HDR)
+        assert res_inst.status_code == 200
+        assert res_inst.json() == {"unique_enrolled_students": 26, "unique_classes": 1}
+        mock_sum.assert_called_once_with(instructor_id=2, room_type=None)
+
+
+def test_no_face_gt_5s_emits_proctor_reminder_and_device_check_truncates():
+    from tasks.ai_proctoring_tasks import analyze_frame, _LOCAL_SESSION_STATE
+    from database.room_db import save_student_device_check
+
+    sid = 99502
+    _LOCAL_SESSION_STATE.pop(sid, None)
+    published_msgs = []
+
+    class _FakeRedis:
+        def set(self, *args, **kwargs):
+            return True
+
+        def get(self, key):
+            return None
+
+        def publish(self, channel, payload):
+            published_msgs.append((channel, payload))
+
+        def close(self):
+            pass
+
+    no_face_result = {
+        "success": True,
+        "face_detected": False,
+        "face_count": 0,
+        "looking_at_screen": False,
+        "head_on_screen": False,
+        "head_pose": {"pitch": 0.0, "yaw": 0.0, "roll": 0.0},
+        "gaze": {"gaze_direction": "center", "horizontal_ratio": 0.5, "is_deviated": False},
+        "liveness": {"ear": None, "eyes_closed": True},
+        "lighting": {
+            "is_camera_off": False,
+            "is_camera_covered": False,
+            "camera_status": "normal",
+            "is_too_dark": False,
+            "is_overexposed": False,
+        },
+        "detected_objects": [],
+        "violations": [{"type": "no_face_detected", "severity": "medium", "description": "Không có mặt"}],
+        "confidence_score": 0.65,
+        "method": "none",
+        "dhash": "aaaaaaaaaaaaaaaa",
+        "face_embedding": None,
+    }
+
+    try:
+        with patch("tasks.ai_proctoring_tasks._get_redis_client", return_value=_FakeRedis()), \
+             patch("tasks.ai_proctoring_tasks.proctor_detector.process_frame", return_value=no_face_result), \
+             patch("tasks.ai_proctoring_tasks.create_snapshot"), \
+             patch("tasks.ai_proctoring_tasks.create_violation", return_value={"violation_id": 1}), \
+             patch("tasks.ai_proctoring_tasks.time.time", side_effect=[1000.0, 1005.5]):
+            analyze_frame(99, 3, sid, "dummy_b64", False, "periodic", {"aiFaceDetection": True, "requireCamera": True})
+            res2 = analyze_frame(99, 3, sid, "dummy_b64", False, "periodic", {"aiFaceDetection": True, "requireCamera": True})
+        assert res2["attention_status"] == "warning"
+        assert any('"type": "proctor_reminder"' in payload for _, payload in published_msgs)
+    finally:
+        _LOCAL_SESSION_STATE.pop(sid, None)
+
+    captured_params = []
+
+    class _FakeDCur:
+        def execute(self, sql, params=()):
+            if "INSERT INTO DeviceChecks" in sql:
+                captured_params.append(params)
+
+        def fetchone(self):
+            return None
+
+        def close(self):
+            pass
+
+    class _FakeDConn:
+        def cursor(self):
+            return _FakeDCur()
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    long_ua = "Mozilla/5.0 " + ("X" * 160)
+    long_os = "Windows_NT_" + ("Y" * 120)
+    with patch("database.room_db.upsert_student_lobby_session", return_value=777), \
+         patch("database.room_db.get_db_connection", return_value=_FakeDConn()):
+        res_dc = save_student_device_check(
+            room_id=99,
+            student_id=3,
+            camera_ready=True,
+            mic_ready=True,
+            os_info=long_os,
+            browser_info=long_ua,
+        )
+    assert res_dc["success"] is True
+    assert len(captured_params) == 1
+    assert len(captured_params[0][5]) <= 100
+    assert len(captured_params[0][6]) <= 100

@@ -597,7 +597,7 @@ export default function ExamWorkspacePage() {
     isUserCameraOff,
     setIsUserCameraOff,
     toggleCamera,
-    reattachKey: isCameraExpanded,
+    reattachKey: `${isCameraExpanded}:${examState}`,
   });
 
   useEffect(() => {
@@ -981,6 +981,7 @@ export default function ExamWorkspacePage() {
     isUserCameraOff,
     isCameraExplicitlyRequired,
     proctoringConfig,
+    examData.problems.length,
   ]);
 
   // YOLOv8 AI Proctoring State - Khởi tạo sạch sẽ, không giả lập tĩnh cứng
@@ -1617,6 +1618,13 @@ export default function ExamWorkspacePage() {
                     confidence: 0.0,
                     bbox: { x: 0, y: 0, w: 0, h: 0 },
                     status: "warning",
+                  });
+                } else if (msg.face_count > 1) {
+                  setYoloDetections({
+                    label: `${msg.face_count} khuôn mặt`,
+                    confidence: msg.confidence_score || 0.95,
+                    bbox: { x: 10, y: 10, w: 80, h: 80 },
+                    status: "danger",
                   });
                 } else if (msg.face_count === 1) {
                   setYoloDetections({
@@ -2835,7 +2843,43 @@ export default function ExamWorkspacePage() {
       {/* KHÔNG GIAN LÀM BÀI: 2 CỘT CÂN ĐỐI TUYỆT ĐỐI (ĐỀ BÀI vs IDE) */}
       {/* ------------------------------------------------------------------ */}
       {examState === "doing" && (
-        !currentProblem ? (
+        <>
+          {/* THẺ VIDEO DUY TRÌ LIÊN TỤC TRONG VIEWPORT CHO PROCTORING CLIENT CHỤP FRAME PHÂN TÍCH */}
+          <video
+            ref={localVideoRef}
+            autoPlay
+            playsInline
+            muted
+            style={{
+              position: "fixed",
+              bottom: 0,
+              right: 0,
+              width: 160,
+              height: 120,
+              opacity: 0.001,
+              pointerEvents: "none",
+              zIndex: -1,
+            }}
+            aria-hidden="true"
+          />
+          <video
+            ref={localScreenRef}
+            autoPlay
+            playsInline
+            muted
+            style={{
+              position: "fixed",
+              bottom: 0,
+              right: 0,
+              width: 160,
+              height: 90,
+              opacity: 0.001,
+              pointerEvents: "none",
+              zIndex: -1,
+            }}
+            aria-hidden="true"
+          />
+          {!currentProblem ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-white dark:bg-neutral-900">
             {isLoadingExam ? (
               <div className="space-y-4">
@@ -3231,24 +3275,6 @@ export default function ExamWorkspacePage() {
               </div>
             )}
 
-            {/* THẺ VIDEO ẨN DUY TRÌ LIÊN TỤC CHO PROCTORING CLIENT CHỤP FRAME PHÂN TÍCH */}
-            <video
-              ref={localVideoRef}
-              autoPlay
-              playsInline
-              muted
-              style={{ position: "fixed", left: -9999, top: -9999, width: 320, height: 240, opacity: 0, pointerEvents: "none" }}
-              aria-hidden="true"
-            />
-            <video
-              ref={localScreenRef}
-              autoPlay
-              playsInline
-              muted
-              style={{ position: "fixed", left: -9999, top: -9999, width: 640, height: 360, opacity: 0, pointerEvents: "none" }}
-              aria-hidden="true"
-            />
-
             {/* CONSOLE & TESTCASE RUNNER PANEL */}
             <div className={`${isConsoleExpanded ? "h-[46vh]" : "h-64"} shrink-0 border-t border-slate-300 bg-white flex flex-col dark:border-white/10 dark:bg-neutral-900 transition-all duration-150`}>
               {/* Header của Console */}
@@ -3426,7 +3452,8 @@ export default function ExamWorkspacePage() {
 
           </div>
         </div>
-        )
+        )}
+        </>
       )}
 
       {/* ------------------------------------------------------------------ */}
